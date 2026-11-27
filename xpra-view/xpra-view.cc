@@ -1,0 +1,1239 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+//
+// xpra-view: a small Xpra client for X11.
+//
+// Every window of an Xpra session (a stock xpra server, or TightVNC's
+// Xvnc -xpra) becomes a window on this display.  One process, one thread,
+// one loop over two file descriptors: the X connection and the server's.
+// A window here is an X window with a pixmap behind it that holds what the
+// server has sent; exposures are answered from the pixmap.
+
+#include "xv.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <map>
+
+#include <X11/Xatom.h>
+#include <X11/XKBlib.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/Xrender.h>
+#include <X11/keysym.h>
+
+namespace {
+
+struct Win {
+    int wid = 0;
+    Window xw = None;
+    Pixmap backing = None;
+    bool popup = false;         // override redirect: a menu, a tooltip
+    int w = 0, h = 0;           // of the window and of the pixmap
+    int x = 0, y = 0;           // of its inside on the root, as the server was told
+    bool mapped = false;        // MapNotify has come
+    bool told = false;          // the server knows it is shown, and where
+};
+
+Display *dpy;
+int screenNum;
+Window root;
+Visual *visual;
+int depth;
+GC gc;
+bool haveRender;
+Cursor cursor = None;
+
+Atom aWmProtocols, aWmDeleteWindow, aNetWmName, aNetWmIconName, aUtf8String, aNetWmWindowType;
+Atom aNetWmPid, aNetWmIcon, aWmClientMachine;
+
+Conn conn;
+std::map<int, Win> wins;
+std::map<Window, int> byXid;
+
+bool verbose = false;
+bool showPackets = false;
+bool allowJpeg = false;         // --jpeg: lossy pictures are acceptable
+volatile sig_atomic_t quitRequested = 0;
+
+// what the server said in its hello
+bool newPointerPackets = false;
+bool relativePointer = false;
+bool helloDone = false;
+std::string serverVersion;
+
+int focusWid = 0;               // the window of ours with the keyboard focus
+bool focusDirty = false;
+unsigned focusState = 0;
+int pointerSeq = 0;
+
+// the last pointer motion, sent once per batch of events
+bool motionPending = false;
+int motionWid, motionRx, motionRy, motionXr, motionYr;
+unsigned motionState;
+
+long long lastPingSent = 0, lastEcho = 0;
+
+void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("xpra-view: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+long long nowMs()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+std::string str(const XwValue *v)
+{
+    if (!v || (v->type != XW_STR && v->type != XW_BYTES))
+        return "";
+    return std::string((const char *)v->s, v->n);
+}
+
+Win *findWin(int wid)
+{
+    auto it = wins.find(wid);
+    return it == wins.end() ? nullptr : &it->second;
+}
+
+Win *findXid(Window xw)
+{
+    auto it = byXid.find(xw);
+    return it == byXid.end() ? nullptr : findWin(it->second);
+}
+
+// ---------------------------------------------------------------------------
+// to the server
+
+void putModifiers(XwBuf *b, unsigned state)
+{
+    static const struct { unsigned mask; const char *name; } names[] = {
+        {ShiftMask, "shift"}, {LockMask, "lock"}, {ControlMask, "control"}, {Mod1Mask, "mod1"},
+        {Mod2Mask, "mod2"}, {Mod3Mask, "mod3"}, {Mod4Mask, "mod4"}, {Mod5Mask, "mod5"},
+    };
+    xwListOpen(b);
+    for (const auto &n : names)
+        if (state & n.mask)
+            xwPutStr(b, n.name);
+    xwClose(b);
+}
+
+void putButtons(XwBuf *b, unsigned state)
+{
+    static const unsigned masks[] = {Button1Mask, Button2Mask, Button3Mask, Button4Mask, Button5Mask};
+    xwListOpen(b);
+    for (int i = 0; i < 5; i++)
+        if (state & masks[i])
+            xwPutInt(b, i + 1);
+    xwClose(b);
+}
+
+// where the pointer is: on the screen, and in the window when the server
+// can use that
+void putPosition(XwBuf *b, int xr, int yr, int rx, int ry)
+{
+    xwListOpen(b);
+    xwPutInt(b, xr);
+    xwPutInt(b, yr);
+    if (relativePointer) {
+        xwPutInt(b, rx);
+        xwPutInt(b, ry);
+    }
+    xwClose(b);
+}
+
+void putPointerProps(XwBuf *b, unsigned state)
+{
+    xwDictOpen(b);
+    xwPutStr(b, "modifiers");
+    putModifiers(b, state);
+    xwPutStr(b, "buttons");
+    putButtons(b, state);
+    xwClose(b);
+}
+
+void sendPointer(int wid, int rx, int ry, int xr, int yr, unsigned state)
+{
+    if (!helloDone)
+        return;
+    if (newPointerPackets) {
+        XwBuf *b = conn.begin("pointer");
+        xwPutInt(b, 0);
+        xwPutInt(b, ++pointerSeq);
+        xwPutInt(b, wid);
+        putPosition(b, xr, yr, rx, ry);
+        putPointerProps(b, state);
+    } else {
+        XwBuf *b = conn.begin("pointer-position");
+        xwPutInt(b, wid);
+        putPosition(b, xr, yr, rx, ry);
+        putModifiers(b, state);
+        putButtons(b, state);
+    }
+    conn.send();
+}
+
+void flushMotion()
+{
+    if (!motionPending)
+        return;
+    motionPending = false;
+    sendPointer(motionWid, motionRx, motionRy, motionXr, motionYr, motionState);
+}
+
+void sendButton(int wid, int button, bool pressed, int rx, int ry, int xr, int yr, unsigned state)
+{
+    if (!helloDone)
+        return;
+    flushMotion();
+    if (newPointerPackets) {
+        XwBuf *b = conn.begin("pointer-button");
+        xwPutInt(b, 0);
+        xwPutInt(b, ++pointerSeq);
+        xwPutInt(b, wid);
+        xwPutInt(b, button);
+        xwPutBool(b, pressed);
+        putPosition(b, xr, yr, rx, ry);
+        putPointerProps(b, state);
+    } else {
+        XwBuf *b = conn.begin("button-action");
+        xwPutInt(b, wid);
+        xwPutInt(b, button);
+        xwPutBool(b, pressed);
+        putPosition(b, xr, yr, rx, ry);
+        putModifiers(b, state);
+        putButtons(b, state);
+    }
+    conn.send();
+}
+
+void sendFocus()
+{
+    if (!focusDirty || !helloDone)
+        return;
+    focusDirty = false;
+    XwBuf *b = conn.begin("focus");
+    xwPutInt(b, focusWid);
+    putModifiers(b, focusState);
+    conn.send();
+}
+
+// the place of a window's inside on the root window
+void rootPosition(Win &w, int &x, int &y)
+{
+    Window child;
+    x = y = 0;
+    XTranslateCoordinates(dpy, w.xw, root, 0, 0, &x, &y, &child);
+}
+
+// map-window when it is first shown, configure-window after that
+void tellGeometry(Win &w)
+{
+    if (w.popup || !w.mapped || !helloDone)
+        return;
+    int x, y;
+    rootPosition(w, x, y);
+    if (w.told && x == w.x && y == w.y)
+        return;
+    w.x = x;
+    w.y = y;
+    XwBuf *b = conn.begin(w.told ? "configure-window" : "map-window");
+    xwPutInt(b, w.wid);
+    xwPutInt(b, x);
+    xwPutInt(b, y);
+    xwPutInt(b, w.w);
+    xwPutInt(b, w.h);
+    xwDictOpen(b);              // client properties
+    xwClose(b);
+    if (w.told) {
+        xwPutInt(b, 0);         // resize counter
+        xwDictOpen(b);          // state
+        xwClose(b);
+        xwPutBool(b, 0);        // "skip geometry": no, this is the geometry
+        // The packet may go on with where the pointer is.  It ends here:
+        // a stock server (6.5) that is given an empty position there
+        // throws the whole packet away, the geometry with it.
+    } else {
+        xwDictOpen(b);          // state
+        xwClose(b);
+    }
+    conn.send();
+    w.told = true;
+}
+
+// ---------------------------------------------------------------------------
+// windows
+
+void setText(Window xw, Atom prop, const std::string &text)
+{
+    XChangeProperty(dpy, xw, prop, aUtf8String, 8, PropModeReplace, (const unsigned char *)text.data(),
+                    (int)text.size());
+}
+
+bool pair(const XwValue *v, int &a, int &b)
+{
+    if (!v || v->type != XW_LIST || v->n < 2)
+        return false;
+    a = (int)xwInt(xwItem(v, 0), 0);
+    b = (int)xwInt(xwItem(v, 1), 0);
+    return true;
+}
+
+// what the server says about a window, onto the X window: all of it when
+// the window is made, the entries that changed afterwards
+void applyMetadata(Win &w, const XwValue *meta, bool initial, int x, int y)
+{
+    if (!meta || meta->type != XW_DICT)
+        return;
+    if (const XwValue *v = xwGet(meta, "title")) {
+        std::string title = str(v);
+        setText(w.xw, aNetWmName, title);
+        // the old property, for window managers that read no other: Latin-1
+        // at best, so what is not ASCII becomes a question mark
+        std::string plain;
+        for (unsigned char c : title)
+            if (c < 0x80)
+                plain += (char)c;
+            else if ((c & 0xc0) == 0xc0)
+                plain += '?';
+        XStoreName(dpy, w.xw, plain.c_str());
+    }
+    if (const XwValue *v = xwGet(meta, "icon-title")) {
+        setText(w.xw, aNetWmIconName, str(v));
+    }
+    if (const XwValue *v = xwGet(meta, "class-instance")) {
+        std::string inst = str(xwItem(v, 0)), cls = str(xwItem(v, 1));
+        XClassHint hint;
+        hint.res_name = (char *)inst.c_str();
+        hint.res_class = (char *)cls.c_str();
+        XSetClassHint(dpy, w.xw, &hint);
+    }
+    if (const XwValue *v = xwGet(meta, "transient-for")) {
+        Win *parent = findWin((int)xwInt(v, 0));
+        if (parent)
+            XSetTransientForHint(dpy, w.xw, parent->xw);
+    }
+    if (const XwValue *v = xwGet(meta, "window-type")) {
+        std::vector<Atom> types;
+        for (const XwValue *t = v->type == XW_LIST ? v->first : nullptr; t; t = t->next) {
+            std::string name = str(t);
+            bool ok = !name.empty() && name.size() < 40;
+            for (char c : name)
+                ok = ok && ((c >= 'A' && c <= 'Z') || c == '_');
+            if (ok)
+                types.push_back(XInternAtom(dpy, ("_NET_WM_WINDOW_TYPE_" + name).c_str(), False));
+        }
+        if (!types.empty())
+            XChangeProperty(dpy, w.xw, aNetWmWindowType, XA_ATOM, 32, PropModeReplace,
+                            (unsigned char *)types.data(), (int)types.size());
+    }
+    const XwValue *sc = xwGet(meta, "size-constraints");
+    if (sc || initial) {
+        XSizeHints hints;
+        memset(&hints, 0, sizeof(hints));
+        int a, b;
+        if (pair(xwGet(sc, "minimum-size"), a, b) && a >= 0 && b >= 0) {
+            hints.flags |= PMinSize;
+            hints.min_width = a;
+            hints.min_height = b;
+        }
+        if (pair(xwGet(sc, "maximum-size"), a, b) && a > 0 && b > 0) {
+            hints.flags |= PMaxSize;
+            hints.max_width = a;
+            hints.max_height = b;
+        }
+        if (pair(xwGet(sc, "base-size"), a, b) && a >= 0 && b >= 0) {
+            hints.flags |= PBaseSize;
+            hints.base_width = a;
+            hints.base_height = b;
+        }
+        if (pair(xwGet(sc, "increment"), a, b) && a > 0 && b > 0) {
+            hints.flags |= PResizeInc;
+            hints.width_inc = a;
+            hints.height_inc = b;
+        }
+        // where it goes is this desktop's business unless the application
+        // asked for a place
+        if (initial && xwBool(xwGet(meta, "set-initial-position"), 0)) {
+            hints.flags |= USPosition;
+            hints.x = x;
+            hints.y = y;
+        }
+        XSetWMNormalHints(dpy, w.xw, &hints);
+    }
+}
+
+void makeBacking(Win &w, int width, int height)
+{
+    Pixmap fresh = XCreatePixmap(dpy, w.xw, (unsigned)width, (unsigned)height, (unsigned)depth);
+    XSetForeground(dpy, gc, BlackPixel(dpy, screenNum));
+    XFillRectangle(dpy, fresh, gc, 0, 0, (unsigned)width, (unsigned)height);
+    if (w.backing != None) {
+        XCopyArea(dpy, w.backing, fresh, gc, 0, 0, (unsigned)(w.w < width ? w.w : width),
+                  (unsigned)(w.h < height ? w.h : height), 0, 0);
+        XFreePixmap(dpy, w.backing);
+    }
+    w.backing = fresh;
+    w.w = width;
+    w.h = height;
+}
+
+void destroyWin(int wid)
+{
+    Win *w = findWin(wid);
+    if (!w)
+        return;
+    if (focusWid == wid) {
+        focusWid = 0;
+        focusDirty = true;
+    }
+    if (motionPending && motionWid == wid)
+        motionPending = false;
+    byXid.erase(w->xw);
+    if (w->backing != None)
+        XFreePixmap(dpy, w->backing);
+    XDestroyWindow(dpy, w->xw);
+    wins.erase(wid);
+}
+
+void destroyAll()
+{
+    while (!wins.empty())
+        destroyWin(wins.begin()->first);
+}
+
+// new-window and new-override-redirect: wid, x, y, w, h, metadata
+void handleNewWindow(const XwValue *p, bool popup)
+{
+    int wid = (int)xwInt(xwItem(p, 1), 0);
+    int x = (int)xwInt(xwItem(p, 2), 0), y = (int)xwInt(xwItem(p, 3), 0);
+    int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
+    const XwValue *meta = xwItem(p, 6);
+
+    if (wid <= 0 || findWin(wid)) {
+        say("the server announced window %d twice", wid);
+        return;
+    }
+    if (width < 1 || height < 1 || width > 32767 || height > 32767) {
+        say("window %d of %d by %d: not shown", wid, width, height);
+        return;
+    }
+    if (x < -32768 || x > 32767 || y < -32768 || y > 32767)
+        x = y = 0;
+    popup = popup || xwBool(xwGet(meta, "override-redirect"), 0);
+
+    XSetWindowAttributes attrs;
+    attrs.background_pixmap = None;
+    attrs.border_pixel = 0;
+    attrs.bit_gravity = NorthWestGravity;
+    attrs.override_redirect = popup ? True : False;
+    attrs.colormap = DefaultColormap(dpy, screenNum);
+    attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
+                       ButtonPressMask | ButtonReleaseMask | PointerMotionMask | EnterWindowMask |
+                       FocusChangeMask;
+    Win w;
+    w.wid = wid;
+    w.popup = popup;
+    w.x = x;
+    w.y = y;
+    w.xw = XCreateWindow(dpy, root, x, y, (unsigned)width, (unsigned)height, 0, depth, InputOutput, visual,
+                         CWBackPixmap | CWBorderPixel | CWBitGravity | CWOverrideRedirect | CWColormap |
+                             CWEventMask,
+                         &attrs);
+    makeBacking(w, width, height);
+
+    Atom protocols[] = {aWmDeleteWindow};
+    XSetWMProtocols(dpy, w.xw, protocols, 1);
+    XWMHints wm;
+    wm.flags = InputHint;
+    wm.input = True;
+    XSetWMHints(dpy, w.xw, &wm);
+    unsigned long pid = (unsigned long)getpid();
+    XChangeProperty(dpy, w.xw, aNetWmPid, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1);
+    char host[256] = "";
+    gethostname(host, sizeof(host) - 1);
+    XChangeProperty(dpy, w.xw, aWmClientMachine, XA_STRING, 8, PropModeReplace, (unsigned char *)host,
+                    (int)strlen(host));
+    if (cursor != None)
+        XDefineCursor(dpy, w.xw, cursor);
+
+    wins[wid] = w;
+    byXid[w.xw] = wid;
+    applyMetadata(wins[wid], meta, true, x, y);
+    if (popup)
+        XMapRaised(dpy, w.xw);
+    else
+        XMapWindow(dpy, w.xw);
+    if (verbose)
+        say("window %d: %dx%d%s \"%s\"", wid, width, height, popup ? " (popup)" : "",
+            str(xwGet(meta, "title")).c_str());
+}
+
+// the server wants a window at another size, or a popup somewhere else
+void handleMoveResize(const XwValue *p, bool move)
+{
+    Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+    if (!w)
+        return;
+    int i = 2;
+    int x = 0, y = 0;
+    if (move) {
+        x = (int)xwInt(xwItem(p, 2), 0);
+        y = (int)xwInt(xwItem(p, 3), 0);
+        i = 4;
+    }
+    int width = (int)xwInt(xwItem(p, i), 0), height = (int)xwInt(xwItem(p, i + 1), 0);
+    if (width < 1 || height < 1 || width > 32767 || height > 32767)
+        return;
+    if (move && w->popup && x >= -32768 && x <= 32767 && y >= -32768 && y <= 32767)
+        XMoveResizeWindow(dpy, w->xw, x, y, (unsigned)width, (unsigned)height);
+    else
+        XResizeWindow(dpy, w->xw, (unsigned)width, (unsigned)height);
+}
+
+// draw: wid, x, y, w, h, coding, data, sequence, rowstride, options
+void handleDraw(const XwValue *p)
+{
+    int wid = (int)xwInt(xwItem(p, 1), 0);
+    int x = (int)xwInt(xwItem(p, 2), 0), y = (int)xwInt(xwItem(p, 3), 0);
+    int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
+    std::string coding = str(xwItem(p, 6));
+    const XwValue *data = xwItem(p, 7);
+    long long seq = xwInt(xwItem(p, 8), 0);
+    int rowstride = (int)xwInt(xwItem(p, 9), 0);
+    const XwValue *options = xwItem(p, 10);
+
+    if (showPackets) {
+        std::string opts;
+        for (const XwValue *k = options && options->type == XW_DICT ? options->first : nullptr; k;
+             k = k->next ? k->next->next : nullptr)
+            opts += " " + str(k);
+        say("  draw %d: %dx%d at %d,%d as %s, %zu bytes, options:%s", wid, width, height, x, y, coding.c_str(),
+            data ? data->n : (size_t)0, opts.c_str());
+    }
+    long long t0 = nowMs();
+    std::string err;
+    Win *w = findWin(wid);
+    bool ok = false;
+    if (!w) {
+        err = "no such window";          // closed here while this was on its way
+    } else if (!data || (data->type != XW_BYTES && data->type != XW_STR)) {
+        err = "no pixels";
+    } else {
+        static Pixels pic;
+        ok = decodePicture(coding.c_str(), data->s, data->n, width, height, rowstride, options, pic, err);
+        if (ok) {
+            XImage *img = XCreateImage(dpy, visual, (unsigned)depth, ZPixmap, 0, (char *)pic.bgra.data(),
+                                       (unsigned)width, (unsigned)height, 32, width * 4);
+            if (img) {
+                img->byte_order = LSBFirst;
+                XPutImage(dpy, w->backing, gc, img, 0, 0, x, y, (unsigned)width, (unsigned)height);
+                img->data = nullptr;
+                XDestroyImage(img);
+                XCopyArea(dpy, w->backing, w->xw, gc, x, y, (unsigned)width, (unsigned)height, x, y);
+            } else {
+                ok = false;
+                err = "XCreateImage failed";
+            }
+        }
+    }
+    if (!ok && w)
+        say("window %d: %s", wid, err.c_str());
+
+    // every draw is answered: the server paces itself by it, and a
+    // negative time asks for the window again
+    XwBuf *b = conn.begin("damage-sequence");
+    xwPutInt(b, seq);
+    xwPutInt(b, wid);
+    xwPutInt(b, width);
+    xwPutInt(b, height);
+    xwPutInt(b, ok ? (nowMs() - t0) * 1000 : -1);
+    xwPutStr(b, ok ? "" : err.c_str());
+    conn.send();
+}
+
+// A pointer shape from pixels: blue, green, red, alpha with the colours
+// already multiplied by the alpha, which is what the X server wants too.
+void setCursor(const Pixels &pic, int xhot, int yhot)
+{
+    if (!haveRender || pic.w < 1 || pic.h < 1 || pic.w > 512 || pic.h > 512)
+        return;
+    XRenderPictFormat *fmt = XRenderFindStandardFormat(dpy, PictStandardARGB32);
+    if (!fmt)
+        return;
+    Pixmap pm = XCreatePixmap(dpy, root, (unsigned)pic.w, (unsigned)pic.h, 32);
+    GC gc32 = XCreateGC(dpy, pm, 0, nullptr);
+    XImage *img = XCreateImage(dpy, visual, 32, ZPixmap, 0, (char *)pic.bgra.data(), (unsigned)pic.w,
+                               (unsigned)pic.h, 32, pic.w * 4);
+    Cursor fresh = None;
+    if (img) {
+        img->byte_order = LSBFirst;
+        XPutImage(dpy, pm, gc32, img, 0, 0, 0, 0, (unsigned)pic.w, (unsigned)pic.h);
+        img->data = nullptr;
+        XDestroyImage(img);
+        Picture picture = XRenderCreatePicture(dpy, pm, fmt, 0, nullptr);
+        if (xhot < 0 || xhot >= pic.w)
+            xhot = 0;
+        if (yhot < 0 || yhot >= pic.h)
+            yhot = 0;
+        fresh = XRenderCreateCursor(dpy, picture, (unsigned)xhot, (unsigned)yhot);
+        XRenderFreePicture(dpy, picture);
+    }
+    XFreeGC(dpy, gc32);
+    XFreePixmap(dpy, pm);
+    if (fresh == None)
+        return;
+    for (auto &it : wins)
+        XDefineCursor(dpy, it.second.xw, fresh);
+    if (cursor != None)
+        XFreeCursor(dpy, cursor);
+    cursor = fresh;
+}
+
+// cursor: "" for the default one, or
+// coding, x, y, w, h, xhot, yhot, serial, pixels, name
+void handleCursor(const XwValue *p)
+{
+    if (p->n < 10) {
+        for (auto &it : wins)
+            XUndefineCursor(dpy, it.second.xw);
+        if (cursor != None)
+            XFreeCursor(dpy, cursor);
+        cursor = None;
+        return;
+    }
+    std::string coding = str(xwItem(p, 1));
+    int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
+    int xhot = (int)xwInt(xwItem(p, 6), 0), yhot = (int)xwInt(xwItem(p, 7), 0);
+    const XwValue *data = xwItem(p, 9);
+    if (!data || (data->type != XW_BYTES && data->type != XW_STR))
+        return;
+    Pixels pic;
+    std::string err;
+    if (coding == "raw") {
+        if (width < 1 || height < 1 || width > 512 || height > 512 ||
+            data->n < (size_t)width * height * 4)
+            return;
+        pic.w = width;
+        pic.h = height;
+        pic.bgra.assign(data->s, data->s + (size_t)width * height * 4);
+    } else if (coding == "png") {
+        if (!decodePng(data->s, data->n, pic, err))
+            return;
+        for (size_t i = 0; i + 3 < pic.bgra.size(); i += 4) {
+            unsigned a = pic.bgra[i + 3];
+            pic.bgra[i] = (uint8_t)(pic.bgra[i] * a / 255);
+            pic.bgra[i + 1] = (uint8_t)(pic.bgra[i + 1] * a / 255);
+            pic.bgra[i + 2] = (uint8_t)(pic.bgra[i + 2] * a / 255);
+        }
+    } else {
+        return;
+    }
+    setCursor(pic, xhot, yhot);
+}
+
+// window-icon: wid, w, h, coding, data
+void handleIcon(const XwValue *p)
+{
+    Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+    const XwValue *data = xwItem(p, 5);
+    if (!w || !data || (data->type != XW_BYTES && data->type != XW_STR))
+        return;
+    Pixels pic;
+    std::string err;
+    if (str(xwItem(p, 4)) != "png" || !decodePng(data->s, data->n, pic, err))
+        return;
+    if (pic.w > 256 || pic.h > 256)
+        return;
+    // _NET_WM_ICON: width, height, then a pixel to a long, alpha on top
+    std::vector<unsigned long> icon;
+    icon.push_back((unsigned long)pic.w);
+    icon.push_back((unsigned long)pic.h);
+    for (size_t i = 0; i + 3 < pic.bgra.size(); i += 4)
+        icon.push_back((unsigned long)pic.bgra[i] | ((unsigned long)pic.bgra[i + 1] << 8) |
+                       ((unsigned long)pic.bgra[i + 2] << 16) | ((unsigned long)pic.bgra[i + 3] << 24));
+    XChangeProperty(dpy, w->xw, aNetWmIcon, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)icon.data(),
+                    (int)icon.size());
+}
+
+void sendHello()
+{
+    char host[256] = "";
+    gethostname(host, sizeof(host) - 1);
+    const char *user = getenv("USER");
+    char uuid[40];
+    snprintf(uuid, sizeof(uuid), "%08lx%08lx%08lx%08lx", (unsigned long)getpid(), (unsigned long)time(nullptr),
+             (unsigned long)nowMs() & 0xffffffffUL, (unsigned long)random() & 0xffffffffUL);
+
+    XwBuf *b = conn.begin("hello");
+    xwDictOpen(b);
+    xwKeyStr(b, "version", XV_PROTOCOL_VERSION);
+    xwKeyStr(b, "client_type", "xpra-view");
+    xwKeyStr(b, "uuid", uuid);
+    xwKeyStr(b, "username", user ? user : "");
+    xwKeyStr(b, "hostname", host);
+    xwKeyBool(b, "rencodeplus", 1);
+    xwPutStr(b, "encoders");
+    xwListOpen(b);
+    xwPutStr(b, "rencodeplus");
+    xwClose(b);
+    xwPutStr(b, "compressors");
+    xwListOpen(b);
+    xwPutStr(b, "lz4");
+    xwPutStr(b, "none");
+    xwClose(b);
+    xwPutStr(b, "lz4");
+    xwDictOpen(b);
+    xwKeyBool(b, "", 1);
+    xwClose(b);
+    xwKeyBool(b, "windows", 1);
+    xwKeyBool(b, "keyboard", 1);
+    xwKeyBool(b, "bell", 1);
+    xwKeyBool(b, "cursors", haveRender);
+    xwPutStr(b, "cursor");
+    xwDictOpen(b);
+    xwPutStr(b, "encodings");
+    xwListOpen(b);
+    xwPutStr(b, "raw");
+    xwPutStr(b, "png");
+    xwClose(b);
+    xwClose(b);
+    xwKeyBool(b, "clipboard", 0);
+    xwKeyBool(b, "notifications", 0);
+    xwKeyBool(b, "share", 0);
+    // A stock server builds its side of the connection from what the hello
+    // asks for: without these it takes no pings, and drops every pointer
+    // packet without a word.
+    xwKeyBool(b, "ping", 1);
+    xwKeyBool(b, "ping-echo-sourceid", 1);
+    xwKeyBool(b, "mouse", 1);
+    xwPutStr(b, "pointer");
+    xwDictOpen(b);
+    xwKeyBool(b, "relative", 1);
+    xwClose(b);
+    // with --jpeg: a lossy picture is followed by an exact one once the
+    // window has been still for this many milliseconds
+    if (allowJpeg)
+        xwKeyInt(b, "auto_refresh_delay", 150);
+    xwKeyPair(b, "desktop_size", DisplayWidth(dpy, screenNum), DisplayHeight(dpy, screenNum));
+    // how pictures may arrive: which layouts of raw pixels, compressed
+    // with lz4, and jpeg decoded to four bytes a pixel
+    xwPutStr(b, "encoding");
+    xwDictOpen(b);
+    xwKeyBool(b, "rgb_lz4", 1);
+    xwPutStr(b, "rgb_formats");
+    xwListOpen(b);
+    for (const char *f : {"BGRX", "BGRA", "RGBX", "RGBA", "RGB", "BGR"})
+        xwPutStr(b, f);
+    xwClose(b);
+    if (allowJpeg) {
+        xwPutStr(b, "full_csc_modes");
+        xwDictOpen(b);
+        xwPutStr(b, "jpeg");
+        xwListOpen(b);
+        xwPutStr(b, "BGRX");
+        xwPutStr(b, "BGRA");
+        xwClose(b);
+        xwClose(b);
+    }
+    xwPutStr(b, "window-icon");
+    xwListOpen(b);
+    xwPutStr(b, "png");
+    xwClose(b);
+    xwClose(b);
+    xwPutStr(b, "encodings");
+    xwListOpen(b);
+    // Exact pictures only, unless told otherwise: a stock server that may
+    // send jpeg does so at any quality it likes, and what it calls good
+    // enough it never follows with the exact picture.
+    for (int i = 0; pictureCodings[i]; i++)
+        if (allowJpeg || strcmp(pictureCodings[i], "jpeg") != 0)
+            xwPutStr(b, pictureCodings[i]);
+    xwClose(b);
+    xwPutStr(b, "encodings.rgb_formats");
+    xwListOpen(b);
+    for (const char *f : {"BGRX", "BGRA", "RGBX", "RGBA", "RGB", "BGR"})
+        xwPutStr(b, f);
+    xwClose(b);
+    xwPutStr(b, "metadata.supported");
+    xwListOpen(b);
+    for (const char *m : {"title", "icon-title", "size-constraints", "class-instance", "transient-for",
+                          "window-type", "override-redirect", "set-initial-position", "client-machine",
+                          "pid", "parent", "relative-position"})
+        xwPutStr(b, m);
+    xwClose(b);
+    xwClose(b);
+    conn.send();
+}
+
+// returns false when the session is over; why says so
+bool handlePacket(const XwValue *p, std::string &why)
+{
+    const XwValue *type = xwItem(p, 0);
+    if (showPackets)
+        say("< %s (%d items)", str(type).c_str(), (int)p->n);
+
+    if (xwIsStr(type, "draw")) {
+        handleDraw(p);
+    } else if (xwIsStr(type, "hello")) {
+        const XwValue *caps = xwItem(p, 1);
+        helloDone = true;
+        serverVersion = str(xwGet(caps, "version"));
+        relativePointer = xwBool(xwGet(caps, "pointer.relative"), 0);
+        newPointerPackets = xwListHas(xwGet(caps, "packet-types"), "pointer-button");
+        std::string mode = str(xwGet(caps, "server.mode"));
+        std::string name = str(xwGet(caps, "session_name"));
+        say("connected to %s%s%s (protocol %s)", mode.empty() ? "a server" : mode.c_str(),
+            name.empty() ? "" : " ", name.c_str(), serverVersion.c_str());
+    } else if (xwIsStr(type, "new-window") || xwIsStr(type, "window-create")) {
+        handleNewWindow(p, false);
+    } else if (xwIsStr(type, "new-override-redirect")) {
+        handleNewWindow(p, true);
+    } else if (xwIsStr(type, "lost-window") || xwIsStr(type, "window-destroy")) {
+        destroyWin((int)xwInt(xwItem(p, 1), 0));
+    } else if (xwIsStr(type, "window-metadata")) {
+        Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+        if (w)
+            applyMetadata(*w, xwItem(p, 2), false, 0, 0);
+    } else if (xwIsStr(type, "window-resized")) {
+        handleMoveResize(p, false);
+    } else if (xwIsStr(type, "window-move-resize") || xwIsStr(type, "configure-override-redirect")) {
+        handleMoveResize(p, true);
+    } else if (xwIsStr(type, "raise-window") || xwIsStr(type, "window-raise")) {
+        Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+        if (w)
+            XRaiseWindow(dpy, w->xw);
+    } else if (xwIsStr(type, "cursor")) {
+        handleCursor(p);
+    } else if (xwIsStr(type, "window-icon")) {
+        handleIcon(p);
+    } else if (xwIsStr(type, "bell")) {
+        XBell(dpy, 0);
+    } else if (xwIsStr(type, "ping")) {
+        XwBuf *b = conn.begin("ping_echo");
+        xwPutInt(b, xwInt(xwItem(p, 1), 0));
+        xwPutInt(b, 0);
+        xwPutInt(b, 0);
+        xwPutInt(b, 0);
+        xwPutInt(b, -1);
+        conn.send();
+    } else if (xwIsStr(type, "ping_echo")) {
+        lastEcho = nowMs();
+    } else if (xwIsStr(type, "disconnect")) {
+        why = "the server disconnected:";
+        for (const XwValue *v = type->next; v; v = v->next)
+            why += " " + str(v);
+        return false;
+    }
+    // the rest (startup-complete, encodings, setting-change, events) needs no answer
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// from the X server
+
+void handleKey(Win &w, XKeyEvent &ev)
+{
+    char text[32];
+    KeySym sym = NoSymbol;
+    int n = XLookupString(&ev, text, sizeof(text) - 1, &sym, nullptr);
+    if (n < 0)
+        n = 0;
+    text[n] = '\0';
+    if (sym == NoSymbol)
+        return;
+    const char *name = XKeysymToString(sym);
+    flushMotion();
+    sendFocus();
+    XwBuf *b = conn.begin("key-action");
+    xwPutInt(b, w.wid);
+    xwPutStr(b, name ? name : "");
+    xwPutBool(b, ev.type == KeyPress);
+    putModifiers(b, ev.state);
+    xwPutInt(b, (long long)sym);
+    // what the key types, as UTF-8 (XLookupString gives Latin-1)
+    std::string utf8;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) {
+            utf8 += (char)c;
+        } else {
+            utf8 += (char)(0xc0 | (c >> 6));
+            utf8 += (char)(0x80 | (c & 0x3f));
+        }
+    }
+    xwPutStrN(b, utf8.data(), utf8.size());
+    xwPutInt(b, ev.keycode);
+    xwPutInt(b, XkbGroupForCoreState(ev.state));
+    conn.send();
+}
+
+void handleConfigure(Win &w, XConfigureEvent &ev)
+{
+    if (ev.width != w.w || ev.height != w.h) {
+        makeBacking(w, ev.width, ev.height);
+        // the server is told of the new size with the place
+        w.x = w.y = -100000;
+    }
+    tellGeometry(w);
+}
+
+void handleXEvent(XEvent &ev)
+{
+    Win *w = findXid(ev.xany.window);
+    if (!w)
+        return;
+    switch (ev.type) {
+    case Expose:
+        XCopyArea(dpy, w->backing, w->xw, gc, ev.xexpose.x, ev.xexpose.y, (unsigned)ev.xexpose.width,
+                  (unsigned)ev.xexpose.height, ev.xexpose.x, ev.xexpose.y);
+        break;
+    case MapNotify:
+        w->mapped = true;
+        tellGeometry(*w);
+        break;
+    case UnmapNotify:
+        w->mapped = false;
+        if (w->told && !w->popup && helloDone) {
+            // iconified, or on another desktop: the server need not send it
+            XwBuf *b = conn.begin("unmap-window");
+            xwPutInt(b, w->wid);
+            xwPutBool(b, 1);
+            conn.send();
+            w->told = false;
+        }
+        break;
+    case ConfigureNotify:
+        handleConfigure(*w, ev.xconfigure);
+        break;
+    case ReparentNotify:
+        // a window manager has taken it: where it is comes with ConfigureNotify
+        break;
+    case ClientMessage:
+        if (ev.xclient.message_type == aWmProtocols && (Atom)ev.xclient.data.l[0] == aWmDeleteWindow &&
+            helloDone) {
+            XwBuf *b = conn.begin("close-window");
+            xwPutInt(b, w->wid);
+            conn.send();
+        }
+        break;
+    case FocusIn:
+        if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab || w->popup)
+            break;
+        if (focusWid != w->wid) {
+            focusWid = w->wid;
+            focusDirty = true;
+        }
+        break;
+    case FocusOut:
+        if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab || w->popup)
+            break;
+        if (focusWid == w->wid) {
+            focusWid = 0;
+            focusDirty = true;
+        }
+        break;
+    case KeyPress:
+    case KeyRelease: {
+        // keys go to the window with the focus; in a popup that is its owner
+        Win *target = w->popup && focusWid ? findWin(focusWid) : w;
+        handleKey(target ? *target : *w, ev.xkey);
+        break;
+    }
+    case ButtonPress:
+    case ButtonRelease:
+        sendFocus();
+        sendButton(w->wid, (int)ev.xbutton.button, ev.type == ButtonPress, ev.xbutton.x, ev.xbutton.y,
+                   ev.xbutton.x_root, ev.xbutton.y_root, ev.xbutton.state);
+        break;
+    case MotionNotify:
+        motionPending = true;
+        motionWid = w->wid;
+        motionRx = ev.xmotion.x;
+        motionRy = ev.xmotion.y;
+        motionXr = ev.xmotion.x_root;
+        motionYr = ev.xmotion.y_root;
+        motionState = ev.xmotion.state;
+        break;
+    case EnterNotify:
+        motionPending = true;
+        motionWid = w->wid;
+        motionRx = ev.xcrossing.x;
+        motionRy = ev.xcrossing.y;
+        motionXr = ev.xcrossing.x_root;
+        motionYr = ev.xcrossing.y_root;
+        motionState = ev.xcrossing.state;
+        break;
+    }
+}
+
+int onXError(Display *, XErrorEvent *ev)
+{
+    // a window of ours can be gone by the time a request about it arrives
+    if (verbose) {
+        char text[128];
+        XGetErrorText(dpy, ev->error_code, text, sizeof(text));
+        say("X error: %s (request %d)", text, ev->request_code);
+    }
+    return 0;
+}
+
+void onSignal(int)
+{
+    quitRequested = 1;
+}
+
+// One connection, from hello to the end of it.  Returns 0 when the user
+// ended it, 1 when the server did, 2 when the connection was lost.
+int session(std::string &why)
+{
+    helloDone = false;
+    focusWid = 0;
+    focusDirty = false;
+    motionPending = false;
+    lastPingSent = lastEcho = nowMs();
+    sendHello();
+
+    int xfd = ConnectionNumber(dpy);
+    for (;;) {
+        std::string err;
+        // what was asked of either side goes out before waiting
+        flushMotion();
+        sendFocus();
+        if (!conn.flush(err)) {
+            why = err;
+            return 2;
+        }
+        XFlush(dpy);
+
+        if (quitRequested) {
+            XwBuf *b = conn.begin("disconnect");
+            xwPutStr(b, "client exit");
+            conn.send();
+            conn.flush(err);
+            why = "interrupted";
+            return 0;
+        }
+
+        long long now = nowMs();
+        if (helloDone && now - lastPingSent >= 5000) {
+            XwBuf *b = conn.begin("ping");
+            xwPutInt(b, now);
+            conn.send();
+            lastPingSent = now;
+            if (!conn.flush(err)) {
+                why = err;
+                return 2;
+            }
+        }
+        if (now - lastEcho > 60000 && now - lastPingSent < 60000 && helloDone) {
+            why = "no answer from the server for a minute";
+            return 2;
+        }
+
+        if (!XPending(dpy)) {
+            struct pollfd fds[2];
+            fds[0].fd = xfd;
+            fds[0].events = POLLIN;
+            fds[1].fd = conn.readFd();
+            fds[1].events = POLLIN | (conn.wantWrite() ? POLLOUT : 0);
+            int rc = poll(fds, 2, 1000);
+            if (rc < 0 && errno != EINTR) {
+                why = std::string("poll: ") + strerror(errno);
+                return 2;
+            }
+            if (rc > 0 && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                why = "the X display is gone";
+                return 0;
+            }
+        }
+
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            handleXEvent(ev);
+        }
+
+        if (!conn.readSome(err)) {
+            why = err;
+            return 2;
+        }
+        // a slice of what has arrived, so that neither side starves the other
+        long long until = nowMs() + 30;
+        for (;;) {
+            bool bad = false;
+            XwValue *p = conn.nextPacket(bad, err);
+            if (bad) {
+                why = err;
+                return 2;
+            }
+            if (!p)
+                break;
+            lastEcho = nowMs();          // anything from the server shows it is alive
+            if (!handlePacket(p, why))
+                return 1;
+            if (nowMs() > until)
+                break;
+        }
+    }
+}
+
+void usage()
+{
+    fputs("usage: xpra-view [options] SERVER\n"
+          "\n"
+          "Shows the windows of an Xpra session on this display.  SERVER is one of\n"
+          "  :N or N                        a session on this machine, by display number\n"
+          "  ssh://[user@]host[:port]/N     a session on another, reached through ssh\n"
+          "  tcp://host:port/               a TCP port\n"
+          "  socket:///path                 a unix socket\n"
+          "\n"
+          "  --ssh=COMMAND            the ssh to run (default: ssh)\n"
+          "  --remote-command=COMMAND what ssh runs at the far end to reach the session's\n"
+          "                           socket; %d is the display (default: socat or nc on\n"
+          "                           the socket, or else xpra _proxy :%d)\n"
+          "  --jpeg                   let the server send lossy pictures (for slow links)\n"
+          "  --no-reconnect           exit when the connection is lost\n"
+          "  -v, --verbose            say what is going on\n"
+          "  --packets                name every packet received\n"
+          "  --version\n",
+          stderr);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    std::string target, sshCommand, remoteCommand;
+    bool reconnect = true;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-v" || a == "--verbose")
+            verbose = true;
+        else if (a == "--packets")
+            showPackets = true;
+        else if (a == "--no-reconnect")
+            reconnect = false;
+        else if (a == "--jpeg")
+            allowJpeg = true;
+        else if (a.compare(0, 6, "--ssh=") == 0)
+            sshCommand = a.substr(6);
+        else if (a.compare(0, 17, "--remote-command=") == 0)
+            remoteCommand = a.substr(17);
+        else if (a == "--version") {
+            puts("xpra-view 0.1 (xpra protocol " XV_PROTOCOL_VERSION ")");
+            return 0;
+        } else if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else if (!a.empty() && a[0] == '-' && a.size() > 1 && (a[1] < '0' || a[1] > '9')) {
+            fprintf(stderr, "xpra-view: unknown option %s\n", a.c_str());
+            usage();
+            return 2;
+        } else if (target.empty())
+            target = a;
+        else {
+            usage();
+            return 2;
+        }
+    }
+    if (target.empty()) {
+        usage();
+        return 2;
+    }
+
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        say("cannot open the X display %s", XDisplayName(nullptr));
+        return 1;
+    }
+    screenNum = DefaultScreen(dpy);
+    root = RootWindow(dpy, screenNum);
+    visual = DefaultVisual(dpy, screenNum);
+    depth = DefaultDepth(dpy, screenNum);
+    XPixmapFormatValues *formats;
+    int nformats = 0, bpp = 0;
+    formats = XListPixmapFormats(dpy, &nformats);
+    for (int i = 0; formats && i < nformats; i++)
+        if (formats[i].depth == depth)
+            bpp = formats[i].bits_per_pixel;
+    if (formats)
+        XFree(formats);
+    if (visual->c_class != TrueColor || (depth != 24 && depth != 32) || bpp != 32 ||
+        visual->red_mask != 0xff0000 || visual->green_mask != 0xff00 || visual->blue_mask != 0xff) {
+        say("this display's default visual is not 24 bit true colour (red, green, blue in that order): "
+            "not supported");
+        return 1;
+    }
+    gc = XCreateGC(dpy, root, 0, nullptr);
+    XSetGraphicsExposures(dpy, gc, False);
+    int ev, er;
+    haveRender = XRenderQueryExtension(dpy, &ev, &er) && XRenderFindStandardFormat(dpy, PictStandardARGB32);
+    // a held key comes as presses without releases in between
+    Bool detectable = False;
+    XkbSetDetectableAutoRepeat(dpy, True, &detectable);
+    XSetErrorHandler(onXError);
+
+    aWmProtocols = XInternAtom(dpy, "WM_PROTOCOLS", False);
+    aWmDeleteWindow = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    aNetWmName = XInternAtom(dpy, "_NET_WM_NAME", False);
+    aNetWmIconName = XInternAtom(dpy, "_NET_WM_ICON_NAME", False);
+    aUtf8String = XInternAtom(dpy, "UTF8_STRING", False);
+    aNetWmWindowType = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    aNetWmPid = XInternAtom(dpy, "_NET_WM_PID", False);
+    aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
+    aWmClientMachine = XInternAtom(dpy, "WM_CLIENT_MACHINE", False);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onSignal;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+    signal(SIGPIPE, SIG_IGN);
+    srandom((unsigned)(time(nullptr) ^ getpid()));
+
+    bool everConnected = false;
+    for (;;) {
+        std::string err;
+        if (!conn.open(target, sshCommand, remoteCommand, err)) {
+            say("%s", err.c_str());
+            if (!everConnected || !reconnect)
+                return 1;
+        } else {
+            std::string why;
+            int rc = session(why);
+            bool was = helloDone;
+            everConnected = everConnected || was;
+            destroyAll();
+            XFlush(dpy);
+            conn.close();
+            if (rc == 0)
+                return 0;
+            say("%s", why.c_str());
+            if (rc == 1 || !reconnect || !was)
+                return 1;
+        }
+        // lost, not ended: try again until it works or we are told to stop
+        say("trying again in 2 seconds");
+        for (int i = 0; i < 20 && !quitRequested; i++)
+            usleep(100000);
+        if (quitRequested)
+            return 0;
+    }
+}

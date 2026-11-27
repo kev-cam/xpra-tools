@@ -1,0 +1,56 @@
+# xpra-view: a small Xpra client for X11.
+#
+#   smak                build it
+#   smak check          run its tests (tests/run-tests)
+#   smak install        copy it and its manual page under $(PREFIX)
+#
+# Needs a C++17 compiler and the headers of libX11, libXrender, libpng,
+# libjpeg and zlib (Debian: libx11-dev libxrender-dev libpng-dev
+# libjpeg-dev zlib1g-dev).  Plain make builds it as well.
+
+CXX ?= c++
+CC ?= cc
+CXXFLAGS ?= -O2 -g -Wall -Wextra
+CFLAGS ?= -O2 -g -Wall
+LIBS = -lX11 -lXrender -lpng -ljpeg -lz
+
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man/man1
+DESTDIR ?=
+INSTALL ?= install
+
+OBJS = xpra-view.o conn.o pixels.o xpra_wire.o
+
+all: xpra-view
+
+xpra-view: $(OBJS)
+	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+
+xpra-view.o conn.o pixels.o: xv.h xpra_wire.h
+
+%.o: %.cc
+	$(CXX) -std=c++17 $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
+
+xpra_wire.o: xpra_wire.c xpra_wire.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ xpra_wire.c
+
+check: xpra-view
+	python3 tests/run-tests
+
+# Installs what has been built; it builds nothing, so that it can be run
+# as another user than the one who compiled.
+install:
+	@test -x xpra-view || { echo "xpra-view is not built: run make (or smak) first" >&2; exit 1; }
+	$(INSTALL) -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)
+	$(INSTALL) -m 755 xpra-view $(DESTDIR)$(BINDIR)/xpra-view
+	$(INSTALL) -m 644 xpra-view.1 $(DESTDIR)$(MANDIR)/xpra-view.1
+
+uninstall:
+	unlink $(DESTDIR)$(BINDIR)/xpra-view
+	unlink $(DESTDIR)$(MANDIR)/xpra-view.1
+
+clean:
+	$(RM) $(OBJS) xpra-view
+
+.PHONY: all check install uninstall clean

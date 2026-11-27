@@ -1,0 +1,119 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.\" SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+.TH XPRA-VIEW 1 "November 2026" "xpra-tools" "User Commands"
+.SH NAME
+xpra-view \- show the windows of an Xpra session on this X display
+.SH SYNOPSIS
+.B xpra-view
+.RI [ options ]
+.I server
+.SH DESCRIPTION
+.B xpra-view
+is a small client for the Xpra protocol.
+It connects to an Xpra session and gives every window of that session a
+window on the local X display: the windows are moved, resized, raised and
+closed by the local window manager like any other, and what is typed or
+clicked in them goes to the program at the far end.
+.PP
+The session can be one of a stock
+.BR xpra (1)
+server ("xpra seamless", "xpra start") or of TightVNC's
+.B Xvnc \-xpra
+(installed as
+.BR Xtightvnc ).
+.PP
+It is one process with one thread, written against Xlib; it needs no
+Python and no toolkit.
+When the connection is lost it closes its windows and tries again every
+two seconds until the server is back; when the server ends the session, or
+on a signal, it exits.
+.SH SERVER
+.TP
+.BI : N " or " N
+The session of display
+.I N
+on this machine.
+Its socket is looked for under
+.IR $XDG_RUNTIME_DIR/xpra ,
+.I /run/user/UID/xpra
+and
+.IR ~/.xpra .
+.TP
+.BI ssh://[ user @] host [: port ]/ N
+The session of display
+.I N
+on another machine.
+.BR ssh (1)
+is run to get there.
+At the far end
+.BR socat (1)
+or
+.BR nc (1)
+joins it to the session's socket
+.RI ( $XDG_RUNTIME_DIR/xpra/HOST\-N
+or
+.IR ~/.xpra/HOST\-N );
+when neither is installed, or no socket is found there,
+.B xpra _proxy
+.BI : N
+is run instead.
+So the far end needs one of the three, and for TightVNC's
+.B Xvnc \-xpra
+no xpra at all.
+.TP
+.BI tcp:// host : port /
+A TCP port.
+Nothing is encrypted and no password is asked for: use it on the loopback
+interface or through a tunnel.
+.TP
+.BI socket:// path
+A unix socket, by its path.
+.SH OPTIONS
+.TP
+.BI \-\-ssh= command
+What to run in place of
+.BR ssh ,
+with its options, for example
+.BR "\-\-ssh='ssh \-o BatchMode=yes'" .
+.TP
+.BI \-\-remote\-command= command
+What ssh runs at the far end in place of the above, with
+.B %d
+standing for the display number: any command whose input and output are
+the session, for example
+.BR "\-\-remote\-command='xpra _proxy :%d'"
+or, for a socket somewhere unusual,
+.BR "\-\-remote\-command='socat \- UNIX\-CONNECT:/path/to/socket'" .
+.TP
+.B \-\-jpeg
+Let the server send lossy pictures.
+Without it every picture is exact (raw pixels or PNG); with it a stock
+server may send JPEG while a window is changing and the exact picture when
+it is still, which is less to send over a slow link.
+.TP
+.B \-\-no\-reconnect
+Exit when the connection is lost, with status 1.
+.TP
+.BR \-v ", " \-\-verbose
+Say which windows come and go, and report X errors.
+.TP
+.B \-\-packets
+Name every packet received, and describe every picture.
+.TP
+.B \-\-version
+Print the version and the protocol version spoken.
+.SH EXIT STATUS
+0 when ended by a signal or by the X display going away, 1 when the server
+ended the session or could not be reached, 2 for a mistake on the command
+line.
+.SH LIMITATIONS
+No clipboard, sound, notifications, system tray, printing or file transfer.
+Pictures come as raw pixels, PNG or JPEG only (no video encodings), which
+suits terminals and tools better than moving pictures.
+The display must have a 24 bit true colour default visual.
+Keys are sent by name, so they come out according to the local keyboard
+layout.
+.SH SEE ALSO
+.BR xpra (1),
+.BR Xtightvnc (1),
+.BR ssh (1)

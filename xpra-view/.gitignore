@@ -1,0 +1,4 @@
+*.o
+/xpra-view
+/tests/out/
+__pycache__/

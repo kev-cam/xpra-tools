@@ -1,0 +1,110 @@
+# xpra-view
+
+A small Xpra client for X11: every window of an Xpra session becomes a
+window on the local display.
+
+It is one process with one thread, about 3,000 lines of C++ and C on plain
+Xlib. No Python, no GTK, no GStreamer: there is little in it that can go
+wrong, and when the connection drops it closes its windows and reconnects
+on its own.
+
+It attaches to
+
+- a stock xpra server (`xpra seamless`, `xpra start`; tested with 6.5.5), and
+- TightVNC's `Xvnc -xpra` (`/usr/local/src/TightVNC`, installed as
+  `Xtightvnc`), which shares the windows of a VNC desktop.
+
+## Build and install
+
+    smak                 # or make
+    smak check           # the tests, see below
+    sudo make install    # /usr/local/bin/xpra-view and its manual page
+
+It needs a C++17 compiler and the headers of libX11, libXrender, libpng,
+libjpeg and zlib. On Debian:
+
+    sudo apt install g++ libx11-dev libxrender-dev libpng-dev libjpeg-dev zlib1g-dev
+
+## Use
+
+    xpra-view :7                         # the session of display 7 on this machine
+    xpra-view ssh://nas3/1               # display 1 on nas3, through ssh
+    xpra-view tcp://127.0.0.1:14500/     # a TCP port
+    xpra-view socket:///path/to/socket
+
+`ssh://` runs ssh, and at the far end `socat` or `nc -U` on the session's
+socket (`$XDG_RUNTIME_DIR/xpra/HOST-N` or `~/.xpra/HOST-N`); when neither is
+installed, or there is no socket in those places, `xpra _proxy :N`, which is
+what the stock client runs. So the far end needs one of the three, and a
+machine that only runs TightVNC's `Xvnc -xpra` needs no xpra at all.
+`--remote-command` replaces the lot, for a socket somewhere unusual:
+
+    xpra-view --remote-command='socat - UNIX-CONNECT:/path/to/socket' ssh://nas3/1
+
+Options: `--jpeg` (allow lossy pictures, for slow links), `--no-reconnect`,
+`--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`, `--packets`. The manual
+page (`xpra-view.1`) has the details.
+
+## What it does
+
+- Windows: title, class, size hints, transient-for, window type and icon
+  are passed on to the local window manager. Menus and tooltips
+  (override-redirect windows) appear where they belong.
+- Moving and resizing a window here is reported to the server; closing it
+  asks the program to close it.
+- Keyboard, pointer, wheel, focus, the pointer's shape, the bell.
+- Pictures: raw pixels (with lz4 or zlib) and PNG, which are exact, and
+  JPEG with `--jpeg`.
+- Reconnects every two seconds after a lost connection. A server that ends
+  the session, or a signal, ends the client.
+
+## What it does not do
+
+No clipboard, sound, notifications, system tray, printing or file transfer,
+and no video encodings. No password or encryption on `tcp://`: use ssh.
+The display needs a 24 bit true colour default visual.
+
+## Tests
+
+    smak check                       # or: python3 tests/run-tests
+    python3 tests/run-tests --list
+
+Each test starts a server and an Xvfb of its own, runs xpra-view on the
+Xvfb and compares what its windows show, pixel for pixel, with what the
+server has; keys and clicks are made with xdotool and looked for at the far
+end. Most tests run twice, against TightVNC's `Xvnc -xpra` and against a
+stock xpra server; a test whose server is not installed is skipped.
+`bad_server` feeds the client malformed and hostile packets from a fake
+server.
+
+To run them with a build that has AddressSanitizer in it:
+
+    python3 tests/run-tests --client /path/to/asan/xpra-view
+
+A test fails if its client reports a sanitizer finding.
+
+They need Xvfb, xdotool, xwd, xwininfo, xprop, xterm, xclock, xmessage and
+a window manager (marco, metacity, openbox, xfwm4 or twm) for the `wm_`
+tests. The TightVNC server is `$TIGHTVNC_XVNC`, or the one built in
+`/usr/local/src/TightVNC`, or an `Xtightvnc` on the PATH.
+
+## Sources
+
+| File | |
+|------|---|
+| `xpra-view.cc` | the client: windows, input, the loop |
+| `conn.cc` | transports and packet framing |
+| `pixels.cc` | picture decoding |
+| `xpra_wire.c`, `xpra_wire.h` | the wire format: rencodeplus, lz4. The same two files as in TightVNC's `hw/vnc`; keep them identical |
+| `tests/xpraproto.py` | the protocol in Python, for the tests; also TightVNC's |
+
+Some things about stock servers that cost time to find are written down
+where they matter in `xpra-view.cc` (`sendHello`, `tellGeometry`): the
+hello has to ask for `ping`, `pointer` and `mouse` or the server drops
+those packets without a word, and a `configure-window` with an empty
+pointer position is thrown away whole.
+
+## Licence
+
+GPL-2.0-or-later (`LICENCE.TXT`), like xpra and TightVNC, with which it
+shares code. The rest of xpra-tools is under its own licence.

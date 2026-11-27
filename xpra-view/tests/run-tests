@@ -1,0 +1,1068 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+"""Tests of xpra-view.
+
+    run-tests [options] [name...]
+
+    --client PATH     the xpra-view to test (default: the one built beside this)
+    --failures FILE   write the names of the failed tests there, one a line;
+                      the exit status is then 0 if the tests could be run
+    --list            list the tests
+    --keep            keep each test's directory (logs) under tests/out
+    -v                show the client's output for failed tests
+
+xpra-view is run on an Xvfb of its own against two kinds of server, each
+started for the test: TightVNC's Xvnc -xpra, and a stock xpra server.  What
+its windows show is compared, pixel for pixel, with what the server has;
+keys and clicks are made on the Xvfb with xdotool and looked for at the
+far end.  A test for a server that is not installed is skipped, and so is
+every test if Xvfb, xdotool, xwd or xwininfo is missing.
+
+The TightVNC server is $TIGHTVNC_XVNC, or the one built in
+/usr/local/src/TightVNC, or an Xtightvnc on the PATH that knows -xpra.
+"""
+
+import os
+import random
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from xpraproto import rfb_grab, rencode, rdecode, lz4_store  # noqa: E402
+
+DEFAULT_CLIENT = os.path.join(os.path.dirname(HERE), "xpra-view")
+FONT_DIRS = ["/usr/share/fonts/X11/misc", "/usr/share/fonts/X11/75dpi", "/usr/share/fonts/X11/100dpi"]
+
+
+class Skip(Exception):
+    pass
+
+
+def need(*programs):
+    for p in programs:
+        if not shutil.which(p):
+            raise Skip("%s is not installed" % p)
+
+
+def expect(cond, what):
+    if not cond:
+        raise AssertionError(what)
+
+
+def wait_for(cond, seconds, step=0.1):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        v = cond()
+        if v:
+            return v
+        time.sleep(step)
+    return cond()
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def free_display():
+    for n in random.sample(range(400, 700), 300):
+        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
+            return n
+    raise RuntimeError("no free display number")
+
+
+def stop(proc, group=False):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if group:
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(8)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            if group:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def sweep_display(n):
+    """End what a stock xpra server can leave behind for display n when it
+    goes: its Xvfb, the helpers it started (ibus), its session directory.
+    The number was free when the test took it, so all of it is the test's."""
+    uid = os.getuid()
+    name, mark = b"Xvfb-for-Xpra-%d" % n, b"DISPLAY=:%d" % n
+
+    def found():
+        pids = []
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit() or int(pid) == os.getpid():
+                continue
+            try:
+                if os.stat("/proc/" + pid).st_uid != uid:
+                    continue
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    argv = f.read().split(b"\0")
+                with open("/proc/%s/environ" % pid, "rb") as f:
+                    env = f.read().split(b"\0")
+            except OSError:
+                continue
+            if argv[0] == name or mark in env:
+                pids.append(int(pid))
+        return pids
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = found()
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        if not pids or wait_for(lambda: not found(), 4):
+            break
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % uid
+    shutil.rmtree(os.path.join(runtime, "xpra", str(n)), ignore_errors=True)
+    return pids
+
+
+def xwd(env, window=None):
+    """A window's (or the root's) pixels: (width, height, rows of blue, green, red, x)."""
+    cmd = ["xwd", "-silent"] + (["-id", str(window)] if window else ["-root"])
+    r = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+    if r.returncode or len(r.stdout) < 100:
+        raise AssertionError("xwd: " + r.stderr.decode(errors="replace")[-200:])
+    h = struct.unpack(">25I", r.stdout[:100])
+    header, width, height, byte_order, bpp, line, ncolors = h[0], h[4], h[5], h[7], h[11], h[12], h[19]
+    if bpp != 32 or byte_order != 0:
+        raise AssertionError("xwd gave %d bits a pixel, byte order %d" % (bpp, byte_order))
+    data = r.stdout[header + ncolors * 12:]
+    rows = b"".join(data[y * line:y * line + width * 4] for y in range(height))
+    return width, height, rows
+
+
+def differences(a, b):
+    """Two pictures of the same size: how many pixels differ, the fourth byte aside."""
+    if a[:2] != b[:2]:
+        return "sizes %dx%d and %dx%d" % (a[0], a[1], b[0], b[1])
+    pa, pb = a[2], b[2]
+    if pa == pb:
+        return 0
+    n = sum(1 for i in range(0, len(pa), 4) if pa[i:i + 3] != pb[i:i + 3])
+    return n
+
+
+def crop(pic, x, y, w, h):
+    width, height, rows = pic
+    out = b"".join(rows[((y + r) * width + x) * 4:((y + r) * width + x + w) * 4] for r in range(h))
+    return w, h, out
+
+
+class XDisplay:
+    """What is common to the displays the tests look at."""
+
+    def output(self, *argv):
+        return subprocess.run(list(argv), env=self.env(), capture_output=True, text=True, timeout=30).stdout
+
+    def windows(self):
+        """Top level windows with a name: {name: (id, x, y, w, h)}, the inside's place."""
+        found = {}
+        for line in self.output("xwininfo", "-root", "-tree").splitlines():
+            parts = line.split()
+            if len(parts) < 4 or not parts[0].startswith("0x") or '"' not in line:
+                continue
+            name = line.split('"')[1]
+            try:
+                size, _, _ = parts[-2].partition("+")
+                w, h = (int(v) for v in size.split("x"))
+                x, y = (int(v) for v in parts[-1].lstrip("+").replace("+-", "+~").split("+"))
+            except ValueError:
+                continue
+            if name not in found:
+                found[name] = (int(parts[0], 16), x, y, w, h)
+        return found
+
+    def inside(self, wid):
+        """(x, y, w, h) of a window's inside on the root."""
+        vals = {}
+        for line in self.output("xwininfo", "-id", str(wid)).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                vals[k.strip()] = v.strip()
+        bw = int(vals.get("Border width", "0"))
+        return (int(vals["Absolute upper-left X"]) + bw, int(vals["Absolute upper-left Y"]) + bw,
+                int(vals["Width"]), int(vals["Height"]))
+
+
+class ClientDisplay(XDisplay):
+    """The desktop xpra-view runs on: an Xvfb, with no window manager, so that
+    a window is where the client put it."""
+
+    WMS = (("marco", "--sm-disable", "--no-composite"), ("metacity", "--sm-disable", "--no-composite"),
+           ("openbox", "--sm-disable"), ("xfwm4", "--sm-client-disable", "--compositor=off"), ("twm",))
+
+    def __init__(self, workdir, wm=False):
+        need("Xvfb", "xdotool", "xwd", "xwininfo")
+        wm_cmd = None
+        if wm:
+            wm_cmd = next((list(c) for c in self.WMS if shutil.which(c[0])), None)
+            if not wm_cmd:
+                raise Skip("no window manager installed (marco, metacity, openbox, xfwm4, twm)")
+        self.wm = None
+        self.n = free_display()
+        self.dir = workdir
+        self.client = None
+        self.log = os.path.join(workdir, "xpra-view.log")
+        self.xvfb_log = open(os.path.join(workdir, "xvfb.log"), "ab")
+        # -noreset: the display stays as it is when its last client leaves
+        self.proc = subprocess.Popen(["Xvfb", ":%d" % self.n, "-screen", "0", "2200x1400x24", "-nolisten", "tcp",
+                                      "-noreset"], stdout=self.xvfb_log, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL)
+
+        def ready():
+            return self.proc.poll() is not None or (
+                os.path.exists("/tmp/.X11-unix/X%d" % self.n) and
+                subprocess.run(["xwininfo", "-root"], env=self.env(), capture_output=True, timeout=20).returncode == 0)
+
+        expect(wait_for(ready, 10) and self.proc.poll() is None,
+               "Xvfb :%d did not start (see %s)" % (self.n, self.xvfb_log.name))
+        if wm_cmd:
+            self.wm = subprocess.Popen(wm_cmd, env=self.env(), stdin=subprocess.DEVNULL,
+                                       stdout=open(os.path.join(workdir, "wm.log"), "ab"),
+                                       stderr=subprocess.STDOUT)
+            time.sleep(1.0)
+            expect(self.wm.poll() is None, "%s does not start" % wm_cmd[0])
+
+    def env(self):
+        e = dict(os.environ, DISPLAY=":%d" % self.n)
+        e.pop("XAUTHORITY", None)
+        e.pop("WAYLAND_DISPLAY", None)
+        return e
+
+    def attach(self, binary, target, *options, env=None):
+        self.logfile = open(self.log, "ab")
+        self.client = subprocess.Popen([binary, "-v"] + list(options) + [target], env=dict(self.env(), **(env or {})),
+                                       stdout=self.logfile, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL)
+        return self.client
+
+    def client_log(self):
+        try:
+            return open(self.log, errors="replace").read()
+        except OSError:
+            return ""
+
+    def xdo(self, *args):
+        r = subprocess.run(["xdotool"] + [str(a) for a in args], env=self.env(), capture_output=True,
+                           text=True, timeout=30)
+        return r.stdout.strip()
+
+    def window(self, name, seconds=10):
+        found = wait_for(lambda: self.windows().get(name), seconds)
+        expect(found, "no window %r on the client's display (%r); the client said: %s"
+               % (name, sorted(self.windows()), self.client_log()[-500:]))
+        return found
+
+    def type(self, wid, text):
+        self.xdo("mousemove", "--window", wid, 20, 20)
+        self.xdo("click", 1)
+        time.sleep(0.2)
+        self.xdo("type", "--delay", "25", text)
+
+    def stop(self):
+        stop(self.client)
+        stop(self.wm)
+        stop(self.proc)
+
+
+class TightServer(XDisplay):
+    """TightVNC's Xvnc with -xpra, on a display of its own."""
+    kind = "tightvnc"
+
+    @staticmethod
+    def binary():
+        for path in (os.environ.get("TIGHTVNC_XVNC", ""),
+                     "/usr/local/src/TightVNC/vnc_unixsrc/Xvnc/programs/Xserver/Xvnc",
+                     shutil.which("Xtightvnc") or ""):
+            if path and os.access(path, os.X_OK):
+                r = subprocess.run([path, "-help"], capture_output=True, text=True)
+                if "-xprasocket" in r.stdout + r.stderr:
+                    return path
+        raise Skip("no TightVNC Xvnc that knows -xpra (set TIGHTVNC_XVNC)")
+
+    def __init__(self, workdir, ports=None):
+        self.xvnc = self.binary()
+        self.dir = workdir
+        self.n = free_display()
+        self.rfb_port, self.xpra_port = ports or (free_port(), free_port())
+        self.auth = os.path.join(workdir, "server-xauth")
+        with open(self.auth, "wb") as f:
+            name = b"MIT-MAGIC-COOKIE-1"
+            f.write(struct.pack("!HHH", 0xffff, 0, 0) + struct.pack("!H", len(name)) + name +
+                    struct.pack("!H", 16) + os.urandom(16))
+        os.chmod(self.auth, 0o600)
+        self.apps = []
+        self.start()
+
+    def start(self):
+        fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
+        self.logfile = open(os.path.join(self.dir, "xvnc.log"), "ab")
+        self.proc = subprocess.Popen(
+            [self.xvnc, ":%d" % self.n, "-auth", self.auth, "-nolisten", "tcp", "-localhost",
+             "-geometry", "2000x1300", "-depth", "24", "-rfbport", str(self.rfb_port),
+             "-xpraport", str(self.xpra_port)] + (["-fp", fonts] if fonts else []),
+            stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.dir)
+        expect(wait_for(lambda: os.path.exists("/tmp/.X11-unix/X%d" % self.n), 8), "Xvnc did not start")
+        time.sleep(0.3)
+
+    def target(self):
+        return "tcp://127.0.0.1:%d/" % self.xpra_port
+
+    def env(self):
+        e = dict(os.environ, DISPLAY=":%d" % self.n, XAUTHORITY=self.auth)
+        e.pop("WAYLAND_DISPLAY", None)
+        return e
+
+    def run(self, *argv):
+        p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
+        self.apps.append(p)
+        return p
+
+    def picture(self, wid):
+        """What a window shows, taken from the framebuffer over RFB."""
+        x, y, w, h = self.inside(wid)
+        return crop(rfb_grab(self.rfb_port), x, y, w, h)
+
+    def stop(self):
+        for p in self.apps:
+            stop(p, group=True)
+        stop(self.proc)
+
+
+class StockServer(XDisplay):
+    """A stock xpra server ("xpra seamless")."""
+    kind = "stock"
+
+    def __init__(self, workdir):
+        need("xpra")
+        self.dir = workdir
+        self.n = free_display()
+        self.port = free_port()
+        self.apps = []
+        # an authority file of its own: the server writes its display's
+        # cookie there, not into ~/.Xauthority, where it would stay
+        self.auth = os.path.join(workdir, "server-xauth")
+        open(self.auth, "ab").close()
+        os.chmod(self.auth, 0o600)
+        self.logfile = open(os.path.join(workdir, "xpra-server.log"), "ab")
+        self.proc = subprocess.Popen(
+            ["xpra", "seamless", ":%d" % self.n, "--daemon=no", "--bind-tcp=127.0.0.1:%d" % self.port,
+             "--mdns=no", "--notifications=no", "--pulseaudio=no", "--audio=no", "--dbus=no",
+             "--dbus-launch=no", "--webcam=no", "--printing=no", "--file-transfer=no", "--html=off",
+             "--systemd-run=no", "--start-new-commands=no", "--exit-with-children=no"],
+            stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=workdir,
+            env=dict(os.environ, XAUTHORITY=self.auth), start_new_session=True)
+
+        def ready():
+            if self.proc.poll() is not None:
+                return True
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+                return True
+            except OSError:
+                return False
+
+        wait_for(ready, 40, 0.3)
+        if self.proc.poll() is not None:
+            raise Skip("the xpra server does not start here (see %s)" % self.logfile.name)
+        time.sleep(1.0)
+
+    def target(self):
+        return "tcp://127.0.0.1:%d/" % self.port
+
+    def env(self):
+        e = dict(os.environ, DISPLAY=":%d" % self.n, XAUTHORITY=self.auth)
+        e.pop("WAYLAND_DISPLAY", None)
+        return e
+
+    def run(self, *argv):
+        p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
+        self.apps.append(p)
+        return p
+
+    def picture(self, wid):
+        return xwd(self.env(), wid)
+
+    def stop(self):
+        for p in self.apps:
+            stop(p, group=True)
+        try:
+            subprocess.run(["xpra", "stop", ":%d" % self.n], capture_output=True, timeout=30, env=self.env())
+        except subprocess.TimeoutExpired:
+            pass
+        stop(self.proc, group=True)
+        # the server does not always take its Xvfb and its helpers with it
+        sweep_display(self.n)
+
+
+SERVERS = {"tightvnc": TightServer, "stock": StockServer}
+
+
+def same_pictures(srv, cli, title, tries=6):
+    """The window called title shows, on the client's display, what it shows on the server's."""
+    last = None
+    for _ in range(tries):
+        swin, cwin = srv.windows().get(title), cli.windows().get(title)
+        if not swin or not cwin:
+            last = "no window %r on %s" % (title, "the server" if not swin else "the client")
+        else:
+            # what xwd gets of a window is what can be seen of it: on top it
+            # goes, which also has the client repaint it from what it holds
+            cli.xdo("windowraise", cwin[0])
+            time.sleep(0.3)
+            a = srv.picture(swin[0])
+            b = xwd(cli.env(), cwin[0])
+            c = srv.picture(swin[0])
+            d = differences(a, b)
+            if d == 0:
+                return
+            # the server's own picture moved while we looked: look again
+            last = "%r: %s between the server and the client%s" % (
+                title, d if isinstance(d, str) else "%d pixels differ" % d,
+                "" if a == c else " (the server's changed meanwhile)")
+        time.sleep(0.5)
+    raise AssertionError(last + "; the client said: " + cli.client_log()[-400:])
+
+
+# ---------------------------------------------------------------------------
+# the tests; ctx.srv is the server, ctx.cli the client's display
+
+
+def test_windows(ctx):
+    """every window of the session is shown, with its title and class"""
+    need("xclock", "xterm")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-geometry", "200x200", "-name", "tclock", "-title", "the clock")
+    srv.run("xterm", "-geometry", "80x24", "-T", "the terminal", "-e", "sleep", "100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    clock, term = cli.window("the clock", 15), cli.window("the terminal")
+    expect(clock[3:] == (200, 200), "the clock is %r" % (clock[3:],))
+    expect(term[3:] == (484, 316), "the terminal is %r" % (term[3:],))
+    cls = cli.output("xprop", "-id", str(clock[0]), "WM_CLASS") if shutil.which("xprop") else ""
+    expect(not cls or '"tclock", "XClock"' in cls, "WM_CLASS: " + cls.strip())
+    expect(cli.client.poll() is None, "the client exited: " + cli.client_log()[-300:])
+
+
+def test_pixels(ctx):
+    """what a window shows here is what it shows on the server"""
+    need("xclock", "xterm")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-geometry", "200x200", "-title", "the clock")
+    srv.run("xterm", "-geometry", "80x24", "-T", "the terminal", "-e", "sh", "-c", "ls -la /; sleep 100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    cli.window("the clock", 15)
+    cli.window("the terminal")
+    time.sleep(1.0)
+    same_pictures(srv, cli, "the terminal")
+    same_pictures(srv, cli, "the clock")
+
+
+def test_typing(ctx):
+    """what is typed in a window reaches the program in it"""
+    need("xterm")
+    srv, cli = ctx.server(), ctx.display()
+    out = os.path.join(ctx.dir, "typed.txt")
+    app = srv.run("xterm", "-T", "typing", "-e", "sh", "-c", "cat > '%s'" % out)
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("typing", 15)
+    time.sleep(0.5)
+    text = "Hello, xpra-view: 123 (a+b)*c <ok>"
+    cli.type(win[0], text)
+    cli.xdo("key", "Return")
+    cli.xdo("key", "ctrl+d")
+    wait_for(lambda: app.poll() is not None, 8)
+    got = open(out).read() if os.path.exists(out) else None
+    expect(got == text + "\n", "typed %r, the program got %r" % (text, got))
+    expect(wait_for(lambda: "typing" not in cli.windows(), 6), "the closed window stayed on the client")
+
+
+def test_click(ctx):
+    """a click reaches the button under the pointer"""
+    need("xmessage")
+    srv, cli = ctx.server(), ctx.display()
+    app = srv.run("xmessage", "-title", "choose", "-buttons", "first:11,second:12", "pick one")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("choose", 15)
+    time.sleep(0.5)
+    bx, by = button_centre(srv, "choose", 1)
+    cli.xdo("mousemove", "--window", win[0], bx, by)
+    time.sleep(0.2)
+    cli.xdo("click", 1)
+    wait_for(lambda: app.poll() is not None, 8)
+    expect(app.poll() == 12, "xmessage exit status %r, not the second button's" % app.poll())
+
+
+def test_resize(ctx):
+    """resizing a window here resizes it on the server, and it is redrawn"""
+    need("xterm")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xterm", "-geometry", "80x24", "-T", "resizing", "-e", "sh", "-c", "ls -la /usr; sleep 100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("resizing", 15)
+    time.sleep(0.8)
+    cli.xdo("windowsize", win[0], 604, 394)      # twenty columns and six rows more
+    swin = srv.windows()["resizing"]
+    expect(wait_for(lambda: srv.inside(swin[0])[2:] == (604, 394), 8),
+           "the server's window is %r" % (srv.inside(swin[0])[2:],))
+    time.sleep(1.0)
+    same_pictures(srv, cli, "resizing")
+
+
+def test_popup(ctx):
+    """a menu appears where it is on the server, measured from its window"""
+    need("xterm")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xterm", "-geometry", "80x24", "-T", "menus", "-e", "sleep", "100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("menus", 15)
+    time.sleep(0.8)
+    # put the window somewhere else than the server has it
+    cli.xdo("windowmove", win[0], 700, 500)
+    time.sleep(0.8)
+    before = set(v[0] for v in cli.windows().values()) | {win[0]}
+    cli.xdo("mousemove", "--window", win[0], 200, 100)
+    cli.xdo("keydown", "ctrl")
+    cli.xdo("mousedown", 1)
+    try:
+        def popup():
+            for line in cli.output("xwininfo", "-root", "-children").splitlines():
+                parts = line.split()
+                if parts and parts[0].startswith("0x") and int(parts[0], 16) not in before and \
+                        "x" in parts[-2] and not parts[-2].startswith("1x1"):
+                    return int(parts[0], 16)
+            return None
+        menu = wait_for(popup, 8)
+        expect(menu, "no menu appeared on the client's display: " + cli.client_log()[-300:])
+        time.sleep(0.5)
+        mx, my, mw, mh = cli.inside(menu)
+        wx, wy, _, _ = cli.inside(win[0])
+        # on the server: the menu is the top level window that is not the xterm
+        swin = srv.windows()["menus"]
+        sx, sy, _, _ = srv.inside(swin[0])
+        smenu = None
+        for line in srv.output("xwininfo", "-root", "-children").splitlines():
+            parts = line.split()
+            if parts and parts[0].startswith("0x") and "(has no name)" in line and "x" in parts[-2]:
+                size = parts[-2].partition("+")[0]
+                if size == "%dx%d" % (mw, mh):
+                    smenu = int(parts[0], 16)
+        expect(smenu, "the server has no menu of %dx%d" % (mw, mh))
+        ax, ay, _, _ = srv.inside(smenu)
+        expect((mx - wx, my - wy) == (ax - sx, ay - sy),
+               "the menu is at %r from its window here, %r on the server" % ((mx - wx, my - wy), (ax - sx, ay - sy)))
+    finally:
+        cli.xdo("mouseup", 1)
+        cli.xdo("keyup", "ctrl")
+
+
+def test_close(ctx):
+    """closing a window here asks the program to close it"""
+    need("xclock", "cc")
+    srv, cli = ctx.server(), ctx.display()
+    app = srv.run("xclock", "-title", "closing")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("closing", 15)
+    helper = os.path.join(ctx.dir, "wmdelete")
+    r = subprocess.run(["cc", "-o", helper, os.path.join(HERE, "wmdelete.c"), "-lX11"], capture_output=True, text=True)
+    expect(r.returncode == 0, "wmdelete does not compile: " + r.stderr[-300:])
+    subprocess.run([helper, str(win[0])], env=cli.env(), timeout=20)
+    wait_for(lambda: app.poll() is not None, 8)
+    expect(app.poll() is not None, "the program is still running")
+    expect(wait_for(lambda: "closing" not in cli.windows(), 6), "the window stayed on the client")
+    expect(cli.client.poll() is None, "the client exited with its last window")
+
+
+def test_come_and_go(ctx):
+    """windows that appear and disappear while attached; titles that change"""
+    need("xclock", "xterm")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xterm", "-T", "staying", "-e", "sleep", "100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    cli.window("staying", 15)
+    app = srv.run("xclock", "-title", "late")
+    cli.window("late", 10)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "late")
+    stop(app, group=True)
+    expect(wait_for(lambda: "late" not in cli.windows(), 8), "the window that went stayed on the client")
+    if shutil.which("xprop"):
+        swin = srv.windows()["staying"]
+        subprocess.run(["xprop", "-id", str(swin[0]), "-f", "WM_NAME", "8s", "-set", "WM_NAME", "renamed"],
+                       env=srv.env(), timeout=20)
+        cli.window("renamed", 8)
+
+
+def button_centre(srv, title, which):
+    """Where a button of an xmessage is, measured from the inside of its window."""
+    swin = srv.windows()[title]
+    sx, sy, _, _ = srv.inside(swin[0])
+    kids = []
+    for line in srv.output("xwininfo", "-id", str(swin[0]), "-tree").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("0x") and "+" in parts[-1] and "x" in parts[-2]:
+            size = parts[-2].partition("+")[0]
+            w, h = (int(v) for v in size.split("x"))
+            ax, ay = (int(v) for v in parts[-1].lstrip("+").split("+"))
+            if 10 < w < 120 and 10 < h < 40 and ay > sy + 20:
+                kids.append((ax, ay, w, h))
+    kids.sort()
+    expect(len(kids) > which, "could not find xmessage's buttons")
+    ax, ay, w, h = kids[which]
+    return ax - sx + w // 2, ay - sy + h // 2
+
+
+def test_wm_click(ctx):
+    """under a window manager: a window is framed, moved, and a click still lands"""
+    need("xmessage")
+    srv, cli = ctx.server(), ctx.display(wm=True)
+    app = srv.run("xmessage", "-title", "framed", "-buttons", "first:11,second:12", "pick one of these two")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target())
+    win = cli.window("framed", 15)
+    time.sleep(1.0)
+    tree = cli.output("xwininfo", "-id", str(win[0]), "-tree")
+    expect("Parent window id" in tree and "(the root window)" not in tree.split("Parent window id")[1].split("\n")[0],
+           "the window manager did not take the window")
+    cli.xdo("windowmove", win[0], 640, 420)
+    time.sleep(1.0)
+    x, y, _, _ = cli.inside(win[0])
+    expect(abs(x - 640) < 80 and abs(y - 420) < 80, "the window did not move: it is at %d,%d" % (x, y))
+    if ctx.kind == "stock":
+        # a stock server keeps its window where the client has it
+        swin = srv.windows()["framed"]
+        expect(wait_for(lambda: srv.inside(swin[0])[:2] == (x, y), 5),
+               "the client's window is at %r, the server's at %r" % ((x, y), srv.inside(swin[0])[:2]))
+    bx, by = button_centre(srv, "framed", 1)
+    cli.xdo("mousemove", "--window", win[0], bx, by)
+    time.sleep(0.3)
+    cli.xdo("click", 1)
+    wait_for(lambda: app.poll() is not None, 8)
+    expect(app.poll() == 12, "xmessage exit status %r, not the second button's" % app.poll())
+
+
+def test_wm_focus(ctx):
+    """under a window manager: keys go to the window that has the focus here"""
+    need("xterm")
+    srv, cli = ctx.server(), ctx.display(wm=True)
+    outs, apps = {}, {}
+    for name in ("alpha", "beta"):
+        outs[name] = os.path.join(ctx.dir, name + ".txt")
+        apps[name] = srv.run("xterm", "-T", name, "-e", "sh", "-c", "cat > '%s'" % outs[name])
+        time.sleep(0.8)
+    time.sleep(1.0)
+    cli.attach(ctx.client, srv.target())
+    wins = {name: cli.window(name, 15) for name in outs}
+    time.sleep(1.0)
+    cli.xdo("mousemove", 2100, 1300)          # the pointer is over neither
+    for name in ("alpha", "beta", "alpha"):
+        cli.xdo("windowactivate", "--sync", wins[name][0])
+        time.sleep(0.6)
+        cli.xdo("type", "--delay", "25", "to %s " % name)
+    for name in ("alpha", "beta"):
+        cli.xdo("windowactivate", "--sync", wins[name][0])
+        time.sleep(0.6)
+        cli.xdo("key", "Return")
+        cli.xdo("key", "ctrl+d")
+        wait_for(lambda: apps[name].poll() is not None, 8)
+    got = {name: (open(outs[name]).read() if os.path.exists(outs[name]) else None) for name in outs}
+    expect(got == {"alpha": "to alpha to alpha \n", "beta": "to beta \n"}, "the programs got %r" % (got,))
+
+
+def test_jpeg(ctx):
+    """--jpeg: lossy pictures are decoded, and come out close to the original"""
+    need("xterm")
+    if ctx.kind != "stock":
+        raise Skip("only a stock server sends jpeg")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xterm", "-geometry", "100x40", "-T", "lossy", "-e", "sh", "-c", "ls -la /usr/bin | head -60; sleep 100")
+    time.sleep(1.5)
+    cli.attach(ctx.client, srv.target(), "--jpeg", "--packets")
+    cwin = cli.window("lossy", 15)
+    expect(wait_for(lambda: " draw " in cli.client_log(), 8), "nothing was drawn")
+    time.sleep(1.5)
+    if " as jpeg" not in cli.client_log():
+        raise Skip("the server chose not to send jpeg")
+    swin = srv.windows()["lossy"]
+    a, b = srv.picture(swin[0]), xwd(cli.env(), cwin[0])
+    expect(a[:2] == b[:2], "sizes %r and %r" % (a[:2], b[:2]))
+    pa, pb = a[2], b[2]
+    total = sum(abs(pa[i] - pb[i]) + abs(pa[i + 1] - pb[i + 1]) + abs(pa[i + 2] - pb[i + 2])
+                for i in range(0, len(pa), 4))
+    mean = total / (len(pa) / 4 * 3)
+    expect(mean < 6.0, "the picture is off by %.1f a colour value on average" % mean)
+    expect("window %d:" % 0 not in cli.client_log(), cli.client_log()[-300:])
+
+
+def test_exit(ctx):
+    """a signal ends the client cleanly: status 0, its windows gone, the server told"""
+    need("xclock")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "left behind")
+    time.sleep(1.5)
+    client = cli.attach(ctx.client, srv.target())
+    cli.window("left behind", 15)
+    client.send_signal(signal.SIGTERM)
+    expect(wait_for(lambda: client.poll() is not None, 6), "the client did not exit")
+    expect(client.returncode == 0, "exit status %r: %s" % (client.returncode, cli.client_log()[-300:]))
+    expect("left behind" not in cli.windows(), "its window is still on the display")
+    expect("left behind" in srv.windows(), "the program on the server went with it")
+
+
+def test_reconnect(ctx):
+    """a server that goes away and comes back: the windows come back too"""
+    need("xclock")
+    if ctx.kind != "tightvnc":
+        raise Skip("needs a server that can be restarted on the same port")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "first life")
+    time.sleep(1.5)
+    client = cli.attach(ctx.client, srv.target())
+    cli.window("first life", 15)
+    stop(srv.proc)
+    expect(wait_for(lambda: "first life" not in cli.windows(), 8), "the window stayed when the server died")
+    expect(client.poll() is None, "the client gave up: " + cli.client_log()[-300:])
+    time.sleep(1.0)
+    srv.start()
+    srv.run("xclock", "-title", "second life")
+    cli.window("second life", 20)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "second life")
+
+
+def with_socket(srv):
+    """Start a TightVNC server again with -xpra: its socket is then where a
+    relay at "the far end" looks for it, ~/.xpra/HOST-DISPLAY."""
+    stop(srv.proc)
+    time.sleep(0.5)
+    fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
+    srv.proc = subprocess.Popen(
+        [srv.xvnc, ":%d" % srv.n, "-auth", srv.auth, "-nolisten", "tcp", "-localhost", "-geometry", "1200x900",
+         "-depth", "24", "-rfbport", str(srv.rfb_port), "-xpra"] + (["-fp", fonts] if fonts else []),
+        stdout=srv.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=srv.dir)
+    expect(wait_for(lambda: os.path.exists("/tmp/.X11-unix/X%d" % srv.n), 8), "Xvnc did not start")
+    time.sleep(0.3)
+
+
+def test_relay(ctx):
+    """ssh://: the far end is reached with socat, with nc, or with xpra, whichever it has"""
+    need("xclock")
+    # In place of ssh, a script that runs the far end's command here, as a
+    # login shell would, with nothing on the PATH but what one variant has.
+    fake = os.path.join(ctx.dir, "fake-ssh")
+    with open(fake, "w") as f:
+        f.write('#!/bin/sh\nfor a; do last=$a; done\n'
+                'exec env -i HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PATH="$FAKE_BIN" /bin/sh -c "$last"\n')
+    os.chmod(fake, 0o755)
+    nc_unix = shutil.which("nc") and "-U" in subprocess.run(["nc", "-h"], capture_output=True, text=True).stderr
+    variants = [("socat", shutil.which("socat")), ("nc", shutil.which("nc") if nc_unix else None),
+                ("xpra", shutil.which("xpra"))]
+    ran = []
+    for name, path in variants:
+        if not path:
+            continue
+        bindir = os.path.join(ctx.dir, "bin-" + name)
+        os.mkdir(bindir)
+        for tool in ("sh", "hostname", "id", "grep"):
+            os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+        os.symlink(path, os.path.join(bindir, name))
+        srv, cli = ctx.server(), ctx.display()
+        with_socket(srv)
+        title = "by " + name
+        srv.run("xclock", "-title", title)
+        time.sleep(1.5)
+        client = cli.attach(ctx.client, "ssh://far.example/%d" % srv.n, "--ssh=" + fake, "--no-reconnect",
+                            env={"FAKE_BIN": bindir})
+        cli.window(title, 25)
+        time.sleep(0.5)
+        same_pictures(srv, cli, title)
+        client.send_signal(signal.SIGTERM)
+        expect(wait_for(lambda: client.poll() is not None, 6) and client.returncode == 0,
+               "%s: the client's exit status is %r" % (name, client.poll()))
+        cli.stop()
+        srv.stop()
+        ran.append(name)
+    if not ran:
+        raise Skip("none of socat, nc -U, xpra is installed")
+    if len(ran) < len(variants):
+        print("%-24s (ran with: %s)" % ("", ", ".join(ran)))
+
+
+def test_ssh(ctx):
+    """ssh://host/display, through a real ssh to this machine"""
+    need("xclock", "ssh")
+    if ctx.kind != "tightvnc":
+        raise Skip("one kind of server is enough for this")
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "localhost", "true"],
+                       capture_output=True, timeout=30)
+    if r.returncode:
+        raise Skip("no ssh to localhost without a password")
+    srv, cli = ctx.server(), ctx.display()
+    with_socket(srv)
+    srv.run("xclock", "-title", "over ssh")
+    time.sleep(1.5)
+    cli.attach(ctx.client, "ssh://localhost/%d" % srv.n, "--ssh=ssh -o BatchMode=yes")
+    cli.window("over ssh", 25)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "over ssh")
+
+
+class FakeServer(threading.Thread):
+    """Says hello like a server, then sends whatever the test gives it."""
+
+    def __init__(self, script):
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.script = script
+        self.received = []
+        self.error = None
+
+    @staticmethod
+    def frame(payload, flags=0x10, level=0, index=0, size=None):
+        return struct.pack("!BBBBL", 80, flags, level, index, len(payload) if size is None else size) + payload
+
+    def run(self):
+        try:
+            conn, _ = self.sock.accept()
+            conn.settimeout(5)
+            buf = b""
+            while len(buf) < 8:
+                buf += conn.recv(65536)
+            conn.sendall(self.frame(rencode(["hello", {"version": "6.5", "rencodeplus": True,
+                                                       "pointer.relative": True, "windows": True}])))
+            for item in self.script:
+                conn.sendall(item if isinstance(item, bytes) else self.frame(rencode(item)))
+                time.sleep(0.02)
+            time.sleep(1.0)
+            conn.close()
+        except OSError as e:
+            self.error = e
+
+
+def test_bad_server(ctx):
+    """nothing a server sends brings the client down"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    f = FakeServer.frame
+    rnd = random.Random(3)
+    win = ["new-window", 1, 10, 10, 100, 80, {"title": "fake"}, {}]
+    scripts = {
+        "garbage": [os.urandom(2000)],
+        "a huge packet": [f(b"x" * 10, size=0xfffffff0)],
+        "bad lz4": [f(b"\xff" * 50, level=0x11)],
+        "lz4 claiming 2GB": [f(struct.pack("<I", 0x7dffffff) + b"\x00", level=0x11)],
+        "not a list": [f(rencode("draw"))],
+        "nesting": [f(b"\xc1" * 300)],
+        "chunks only": [f(b"z" * 20, index=i) for i in (1, 2, 3, 4, 5, 6, 7, 8, 9)],
+        "windows of silly sizes": [["new-window", 1, 0, 0, 0, 0, {}, {}], ["new-window", 2, 0, 0, 70000, 70000, {}, {}],
+                                   ["new-window", 3, -99999, 99999, 10, 10, {}, {}], ["new-window", 3, 0, 0, 10, 10, {}, {}],
+                                   ["new-window", "x", [], {}, None, 1.5, 7, 8], ["new-override-redirect", 4, 1, 1, 5, 5, [], []],
+                                   ["lost-window", 99], ["lost-window", "q"], ["window-resized", 3, -5, 1 << 40],
+                                   ["window-move-resize", 3, 1, 2, 0, 0], ["window-metadata", 3, "title"],
+                                   ["window-metadata", 3, {"title": 5, "class-instance": 7, "size-constraints": [1],
+                                                           "window-type": [3, "x" * 99, "LOWER case"], "transient-for": 3}]],
+        "draws that lie": [win,
+                           ["draw", 1, 0, 0, 100, 80, "rgb24", b"\x00" * 10, 1, 400, {"rgb_format": "BGRX"}],
+                           ["draw", 1, 0, 0, 100, 80, "rgb24", b"\x00" * 32000, 2, 3, {"rgb_format": "BGRX"}],
+                           ["draw", 1, 0, 0, 100, 80, "rgb24", b"\x00" * 32000, 3, 400, {"rgb_format": "QQQQ"}],
+                           ["draw", 1, 0, 0, 100, 80, "rgb24", b"\x00" * 32000, 4, 400, {"rgb_format": "BGRX", "lz4": 1}],
+                           ["draw", 1, 0, 0, 100, 80, "rgb24", lz4_store(b"\x00" * 100), 5, 400, {"rgb_format": "BGRX", "lz4": 1}],
+                           ["draw", 1, 0, 0, 100, 80, "png", b"\x89PNG\r\n\x1a\n" + os.urandom(200), 6, 0, {}],
+                           ["draw", 1, 0, 0, 100, 80, "jpeg", b"\xff\xd8\xff\xe0" + os.urandom(300), 7, 0, {}],
+                           ["draw", 1, 0, 0, 100, 80, "h264", b"abc", 8, 0, {}],
+                           ["draw", 1, -50, -50, 30000, 30000, "rgb24", b"\x00" * 100, 9, 120000, {"rgb_format": "BGRX"}],
+                           ["draw", 1, 90, 70, 100, 80, "rgb24", b"\x7f" * 32000, 10, 400, {"rgb_format": "BGRX"}],
+                           ["draw", 77, 0, 0, 1, 1, "rgb24", b"\x00" * 4, 11, 4, {"rgb_format": "BGRX"}],
+                           ["draw"], ["draw", 1], ["draw", 1, 0, 0, 100, 80, "rgb24", 5, "x", [], 9]],
+        "cursors and icons": [win, ["cursor", "raw", 0, 0, 30000, 30000, 0, 0, 1, b"\x00" * 16, ""],
+                              ["cursor", "raw", 0, 0, 16, 16, 99, 99, 2, b"\xff" * 1024, ""],
+                              ["cursor", "png", 0, 0, 16, 16, 0, 0, 3, os.urandom(100), ""],
+                              ["cursor", "weird", 0, 0, 1, 1, 0, 0, 4, b"abcd", ""], ["cursor", 5], ["cursor", ""],
+                              ["window-icon", 1, 9999, 9999, "png", os.urandom(64)], ["window-icon", 1],
+                              ["bell"], ["ping"], ["ping", "x"], ["ping_echo"], ["raise-window", "z"],
+                              ["hello", 5], ["hello", {"packet-types": 9, "pointer.relative": []}]],
+    }
+    for _ in range(12):
+        types = ["draw", "new-window", "new-override-redirect", "lost-window", "window-metadata", "cursor",
+                 "window-icon", "window-resized", "window-move-resize", "hello", "ping", "disconnect-not", ""]
+        junk = [None, True, -1, 0, 1, 7, 2 ** 40, 1.5, "", "x" * 300, b"\x00\xff" * 40, [], [1, 2], {}, {"a": [1]},
+                "rgb24", "png", "raw"]
+        scripts["random %d" % _] = [win] + [[rnd.choice(types)] + [rnd.choice(junk) for _ in range(rnd.randrange(12))]
+                                            for _ in range(60)]
+
+    for name, script in scripts.items():
+        fake = FakeServer(script)
+        fake.start()
+        client = cli.attach(ctx.client, "tcp://127.0.0.1:%d/" % fake.port, "--no-reconnect")
+        fake.join(20)
+        try:
+            client.wait(10)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait()
+            raise AssertionError("%s: the client hung: %s" % (name, cli.client_log()[-300:]))
+        # leaving with a message is right; dying of a signal is not
+        expect(client.returncode in (0, 1), "%s: the client died (status %r): %s"
+               % (name, client.returncode, cli.client_log()[-600:]))
+        expect("AddressSanitizer" not in cli.client_log() and "runtime error" not in cli.client_log(),
+               "%s: %s" % (name, cli.client_log()[-1500:]))
+
+
+SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
+                test_come_and_go, test_wm_click, test_wm_focus, test_exit, test_jpeg, test_reconnect, test_relay,
+                test_ssh, test_bad_server]
+ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
+        test_jpeg: "stock"}
+TESTS = []
+for fn in SERVER_TESTS:
+    for kind in SERVERS:
+        if fn in ONCE and kind != ONCE[fn]:
+            continue
+        name = fn.__name__[5:] + ("" if fn in ONCE else "-" + kind)
+        TESTS.append((name, fn, kind))
+
+
+class Context:
+    def __init__(self, client, workdir, kind):
+        self.client, self.dir, self.kind = client, workdir, kind
+        self.things = []
+
+    def server(self):
+        srv = SERVERS[self.kind](self.dir)
+        self.things.append(srv)
+        return srv
+
+    def display(self, wm=False):
+        cli = ClientDisplay(self.dir, wm)
+        self.things.append(cli)
+        return cli
+
+    def stop(self):
+        for t in reversed(self.things):
+            try:
+                t.stop()
+            except Exception:       # noqa: the result of the test stands
+                pass
+
+
+def main(argv):
+    client, failures_file, keep, verbose, names = DEFAULT_CLIENT, None, False, False, []
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--client":
+            client = os.path.abspath(args.pop(0))
+        elif a == "--failures":
+            failures_file = args.pop(0)
+        elif a == "--keep":
+            keep = True
+        elif a == "-v":
+            verbose = True
+        elif a == "--list":
+            for name, fn, kind in TESTS:
+                print("%-24s %s" % (name, (fn.__doc__ or "").strip()))
+            return 0
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a.startswith("-"):
+            sys.exit("run-tests: unknown option %s" % a)
+        else:
+            names.append(a)
+    known = [t[0] for t in TESTS]
+    wanted = [t for t in TESTS if not names or t[0] in names or t[0].rsplit("-", 1)[0] in names]
+    unknown = [n for n in names if n not in known and n not in [k.rsplit("-", 1)[0] for k in known]]
+    if unknown:
+        sys.exit("run-tests: no such test: %s" % " ".join(unknown))
+    if not os.access(client, os.X_OK):
+        sys.exit("run-tests: %s is not there: build it first" % client)
+
+    outdir = os.path.join(HERE, "out")
+    os.makedirs(outdir, exist_ok=True)
+    failed, skipped, passed = [], [], []
+    for name, fn, kind in wanted:
+        workdir = tempfile.mkdtemp(prefix=name + "-", dir=outdir)
+        ctx = Context(client, workdir, kind)
+        t0 = time.monotonic()
+        result, detail = "ok", ""
+        try:
+            fn(ctx)
+        except Skip as e:
+            result, detail = "skipped", str(e)
+        except Exception as e:      # a failed test, whatever it tripped over
+            result = "FAILED"
+            detail = str(e) if isinstance(e, AssertionError) else traceback.format_exc()
+        finally:
+            ctx.stop()
+        # a client built with a sanitizer: what it reported fails the test
+        for thing in ctx.things:
+            if result == "ok" and isinstance(thing, ClientDisplay):
+                log = thing.client_log()
+                for mark in ("AddressSanitizer", "LeakSanitizer", "runtime error:"):
+                    if mark in log:
+                        result, detail = "FAILED", log[log.index(mark) - 200 if log.index(mark) > 200 else 0:][:3000]
+                        break
+        if result == "FAILED" and verbose:
+            for t in ctx.things:
+                if isinstance(t, ClientDisplay):
+                    detail += "\n--- xpra-view:\n" + t.client_log()[-2000:]
+        print("%-24s %-8s %5.1fs  %s" % (name, result, time.monotonic() - t0,
+                                         detail.strip().replace("\n", "\n" + " " * 41)))
+        sys.stdout.flush()
+        {"ok": passed, "skipped": skipped, "FAILED": failed}[result].append(name)
+        if not keep and result != "FAILED":
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    print("%d passed, %d failed, %d skipped" % (len(passed), len(failed), len(skipped)))
+    if failed:
+        print("logs of the failed tests are under %s" % outdir)
+    if failures_file:
+        with open(failures_file, "w") as f:
+            f.write("".join(n + "\n" for n in failed))
+        return 0
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

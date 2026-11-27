@@ -112,6 +112,15 @@ agent.key_press("Return")
 agent.set_mode("autonomous")
 ```
 
+## xpra-view
+
+`xpra-view/` is a small Xpra client of our own for X11, in C++ on plain
+Xlib: it shows the windows of a stock xpra session, or of TightVNC's
+`Xvnc -xpra`, without Python or GTK, and reconnects by itself. It builds
+and installs on its own (`cd xpra-view && make && sudo make install`); see
+`xpra-view/README.md`. It is GPL-2.0-or-later, like the two projects it
+shares code with.
+
 ## License
 
 MIT
