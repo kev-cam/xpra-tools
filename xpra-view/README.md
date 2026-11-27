@@ -10,7 +10,7 @@ on its own.
 
 It attaches to
 
-- a stock xpra server (`xpra seamless`, `xpra start`; tested with 6.5.5), and
+- a stock xpra server (`xpra seamless`, `xpra start`; tested with 6.5.5 and 7.0), and
 - TightVNC's `Xvnc -xpra` (`/usr/local/src/TightVNC`, installed as
   `Xtightvnc`), which shares the windows of a VNC desktop.
 
@@ -19,6 +19,9 @@ It attaches to
     smak                 # or make
     smak check           # the tests, see below
     sudo make install    # /usr/local/bin/xpra-view and its manual page
+
+`make install` builds nothing, so it can run as root; after a `git pull` it
+stops until `make` has been run again, so that the old program cannot go in.
 
 It needs a C++17 compiler and the headers of libX11, libXrender, libpng,
 libjpeg and zlib, and libbrotli if it is there. On Debian:

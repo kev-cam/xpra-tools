@@ -49,6 +49,11 @@ public:
     // what arrived is not a packet this client can take.
     XwValue *nextPacket(bool &bad, std::string &err);
 
+    // Has a whole packet of this type been read and not yet taken?  Only
+    // packets sent as they are, not compressed, are looked at: the small
+    // ones (a clipboard-token is a few dozen bytes) always are.
+    bool waiting(const char *type) const;
+
     // Finish the packet begun with begin() and queue it.
     XwBuf *begin(const char *type);
     void send();

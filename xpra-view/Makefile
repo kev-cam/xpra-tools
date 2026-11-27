@@ -27,13 +27,16 @@ DESTDIR ?=
 INSTALL ?= install
 
 OBJS = xpra-view.o conn.o pixels.o xpra_wire.o
+# what the objects are made from (install looks at these)
+SRCS = xpra-view.cc conn.cc pixels.cc xpra_wire.c
+HDRS = xv.h xpra_wire.h
 
 all: xpra-view
 
 xpra-view: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS) $(BROTLI_LIBS)
 
-xpra-view.o conn.o pixels.o: xv.h xpra_wire.h Makefile
+xpra-view.o conn.o pixels.o: $(HDRS) Makefile
 
 %.o: %.cc
 	$(CXX) -std=c++17 $(PNG_CFLAGS) $(BROTLI_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
@@ -45,9 +48,17 @@ check: xpra-view
 	python3 tests/run-tests
 
 # Installs what has been built; it builds nothing, so that it can be run
-# as another user than the one who compiled.
+# as another user than the one who compiled.  A file it is built from that
+# has changed since (after a git pull, say) stops it, rather than the old
+# program going in; other files, an editor's among them, do not.
 install:
 	@test -x xpra-view || { echo "xpra-view is not built: run make (or smak) first" >&2; exit 1; }
+	@for f in $(SRCS) $(HDRS) Makefile; do \
+	    if [ "$$f" -nt xpra-view ]; then \
+		echo "$$f has changed since xpra-view was built: run make (or smak) first" >&2; \
+		exit 1; \
+	    fi; \
+	done
 	$(INSTALL) -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)
 	$(INSTALL) -m 755 xpra-view $(DESTDIR)$(BINDIR)/xpra-view
 	$(INSTALL) -m 644 xpra-view.1 $(DESTDIR)$(MANDIR)/xpra-view.1

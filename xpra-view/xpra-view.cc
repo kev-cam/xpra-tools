@@ -831,12 +831,17 @@ void clipToken(int sel)
     conn.send();
 }
 
-// who owns what here: a new owner that is not us is news for the server
-void clipLookAtOwners(bool force)
+// who owns what here: a new owner that is not us is news for the server,
+// and so is every owner when the session begins (clipAnnounce)
+bool clipAnnounce = false;
+
+void clipLookAtOwners()
 {
     long long now = nowMs();
-    if (!clipOn || (!force && now - lastOwnerLook < 200))
+    if (!clipOn || (!clipAnnounce && now - lastOwnerLook < 200))
         return;
+    bool force = clipAnnounce;
+    clipAnnounce = false;
     lastOwnerLook = now;
     for (int i = 0; i < NSEL; i++) {
         if (!selWanted[i])
@@ -1178,8 +1183,11 @@ void clipHello(const XwValue *caps)
         selWanted[i] = clipOn && (!sels || sels->type != XW_LIST || xwListHas(sels, selName[i]));
         selOwner[i] = None;
     }
-    // what programs here hold now is news for the server too
-    clipLookAtOwners(true);
+    // What programs here hold now is news for the server too, but not
+    // before the tokens it sent with its hello are handled (see session()):
+    // a selection held on both sides then goes to the server's owner,
+    // rather than each side taking it for the other.
+    clipAnnounce = true;
 }
 
 // the session is over: what we held for the server is gone with it
@@ -1601,6 +1609,7 @@ int session(std::string &why)
     sendHello();
 
     int xfd = ConnectionNumber(dpy);
+    bool drained = true;        // no whole packet read and left for later
     for (;;) {
         std::string err;
         // what was asked of either side goes out before waiting
@@ -1643,7 +1652,9 @@ int session(std::string &why)
             fds[0].events = POLLIN;
             fds[1].fd = conn.readFd();
             fds[1].events = POLLIN | (conn.wantWrite() ? POLLOUT : 0);
-            int rc = poll(fds, 2, clipOn ? 200 : 1000);
+            // packets read and left by the last slice wake nothing: with
+            // any, only look at what else there is, without waiting
+            int rc = poll(fds, 2, !drained ? 0 : clipOn ? 200 : 1000);
             if (rc < 0 && errno != EINTR) {
                 why = std::string("poll: ") + strerror(errno);
                 return 2;
@@ -1659,10 +1670,6 @@ int session(std::string &why)
             XNextEvent(dpy, &ev);
             handleXEvent(ev);
         }
-        if (helloDone) {
-            clipLookAtOwners(false);
-            clipExpire();
-        }
 
         if (!conn.readSome(err)) {
             why = err;
@@ -1670,6 +1677,7 @@ int session(std::string &why)
         }
         // a slice of what has arrived, so that neither side starves the other
         long long until = nowMs() + 30;
+        drained = false;
         for (;;) {
             bool bad = false;
             XwValue *p = conn.nextPacket(bad, err);
@@ -1677,13 +1685,28 @@ int session(std::string &why)
                 why = err;
                 return 2;
             }
-            if (!p)
+            if (!p) {
+                drained = true;
                 break;
+            }
             lastEcho = nowMs();          // anything from the server shows it is alive
             if (!handlePacket(p, why))
                 return 1;
             if (nowMs() > until)
                 break;
+        }
+
+        // The owners here are looked at, but not while a clipboard-token
+        // from the server waits among the packets read: it is news the look
+        // could not have had, and taking the selection for it supersedes
+        // an owner change here that the look has yet to see.  Looking first
+        // would announce that change after all, the two tokens would cross,
+        // and each side would hold the selection for the other, with
+        // nothing to give when something is pasted.
+        if (helloDone) {
+            if (!conn.waiting("clipboard-token"))
+                clipLookAtOwners();
+            clipExpire();
         }
     }
 }

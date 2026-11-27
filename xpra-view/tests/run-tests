@@ -373,28 +373,43 @@ class StockServer(XDisplay):
         self.auth = os.path.join(workdir, "server-xauth")
         open(self.auth, "ab").close()
         os.chmod(self.auth, 0o600)
-        self.logfile = open(os.path.join(workdir, "xpra-server.log"), "ab")
-        self.proc = subprocess.Popen(
-            ["xpra", "seamless", ":%d" % self.n, "--daemon=no", "--bind-tcp=127.0.0.1:%d" % self.port,
-             "--mdns=no", "--notifications=no", "--pulseaudio=no", "--audio=no", "--dbus=no",
-             "--dbus-launch=no", "--webcam=no", "--printing=no", "--file-transfer=no", "--html=off",
-             "--systemd-run=no", "--start-new-commands=no", "--exit-with-children=no"],
-            stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=workdir,
-            env=dict(os.environ, XAUTHORITY=self.auth), start_new_session=True)
+        # and a runtime directory of its own: without XDG_RUNTIME_DIR, xpra
+        # (7.0) puts its session directory in /tmp/xpra and does not always
+        # take it away, leaving /tmp/xpra owned by whoever ran the tests,
+        # in the way of everyone else on the machine.  Directly in /tmp,
+        # whatever TMPDIR says: the session's socket goes three levels down,
+        # and a unix socket's path has room for 107 bytes.
+        self.runtime = tempfile.mkdtemp(prefix="xv-run-", dir="/tmp")
+        self.proc = None
+        try:
+            self.logfile = open(os.path.join(workdir, "xpra-server.log"), "ab")
+            self.proc = subprocess.Popen(
+                ["xpra", "seamless", ":%d" % self.n, "--daemon=no", "--bind-tcp=127.0.0.1:%d" % self.port,
+                 "--mdns=no", "--notifications=no", "--pulseaudio=no", "--audio=no", "--dbus=no",
+                 "--dbus-launch=no", "--webcam=no", "--printing=no", "--file-transfer=no", "--html=off",
+                 "--systemd-run=no", "--start-new-commands=no", "--exit-with-children=no"],
+                stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=workdir,
+                env=dict(os.environ, XAUTHORITY=self.auth, XDG_RUNTIME_DIR=self.runtime), start_new_session=True)
 
-        def ready():
+            def ready():
+                if self.proc.poll() is not None:
+                    return True
+                try:
+                    socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+                    return True
+                except OSError:
+                    return False
+
+            wait_for(ready, 40, 0.3)
             if self.proc.poll() is not None:
-                return True
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
-                return True
-            except OSError:
-                return False
-
-        wait_for(ready, 40, 0.3)
-        if self.proc.poll() is not None:
-            raise Skip("the xpra server does not start here (see %s)" % self.logfile.name)
-        time.sleep(1.0)
+                raise Skip("the xpra server does not start here (see %s)" % self.logfile.name)
+            time.sleep(1.0)
+        except BaseException:
+            # not started: nobody will call stop(), so what it left goes now
+            stop(self.proc, group=True)
+            sweep_display(self.n)
+            shutil.rmtree(self.runtime, ignore_errors=True)
+            raise
 
     def target(self):
         return "tcp://127.0.0.1:%d/" % self.port
@@ -417,12 +432,14 @@ class StockServer(XDisplay):
         for p in self.apps:
             stop(p, group=True)
         try:
-            subprocess.run(["xpra", "stop", ":%d" % self.n], capture_output=True, timeout=30, env=self.env())
+            subprocess.run(["xpra", "stop", ":%d" % self.n], capture_output=True, timeout=30,
+                           env=dict(self.env(), XDG_RUNTIME_DIR=self.runtime))
         except subprocess.TimeoutExpired:
             pass
         stop(self.proc, group=True)
         # the server does not always take its Xvfb and its helpers with it
         sweep_display(self.n)
+        shutil.rmtree(self.runtime, ignore_errors=True)
 
 
 SERVERS = {"tightvnc": TightServer, "stock": StockServer}
@@ -840,6 +857,11 @@ def test_clipboard(ctx):
         got = wait_for(lambda: clip_get(srv, helper, "PRIMARY") == big, 15, 0.5)
         expect(got, "PRIMARY from here: %d bytes of %d arrived there" % (len(clip_get(srv, helper, "PRIMARY") or b""), len(big)))
         big2 = big.replace(b"line", b"LINE")
+        # Two copies of one selection, one on each side, made within a few
+        # milliseconds of each other can have their tokens cross on the way,
+        # whichever client it is (clipboard_crossing has the case it must
+        # win): the copy here is given time to be announced first.
+        time.sleep(0.5)
         owners.append(clip_own(srv, helper, "PRIMARY", big2, 65536))
         version = subprocess.run([ctx.client, "--version"], capture_output=True, text=True).stdout
         if ctx.kind == "stock" and "no brotli" in version:
@@ -859,6 +881,74 @@ def test_clipboard(ctx):
             r = subprocess.run([helper, "get", "CLIPBOARD"], env=srv.env(), capture_output=True, timeout=30)
             expect(r.returncode == 1 and time.monotonic() - t0 < 3,
                    "after the client left, a paste there gave status %d after %.1fs" % (r.returncode, time.monotonic() - t0))
+    finally:
+        for p in owners:
+            stop(p)
+
+
+def test_clipboard_crossing(ctx):
+    """a copy there whose token is waiting beats a copy here not yet looked at"""
+    need("xclock")
+    helper = build_helper(ctx, "clip")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "anchor")
+    time.sleep(1.5)
+    owners, client = [], None
+    try:
+        client = cli.attach(ctx.client, srv.target())
+        cli.window("anchor", 15)
+        first = b"copied here first"
+        owners.append(clip_own(cli, helper, "PRIMARY", first))
+        expect(wait_for(lambda: clip_get(srv, helper, "PRIMARY") == first, 10), "the first copy did not get there")
+        # The client is held still while a copy is made here, which it has
+        # not looked at, and one there, whose token waits in its socket.
+        # Woken, it must take the selection for the server: announcing the
+        # copy here instead makes the server take it back from its owner,
+        # and each side then holds it for the other.
+        os.kill(client.pid, signal.SIGSTOP)
+        try:
+            owners.append(clip_own(cli, helper, "PRIMARY", b"copied here second"))
+            there = b"copied there, last"
+            owners.append(clip_own(srv, helper, "PRIMARY", there))
+            time.sleep(0.4)
+        finally:
+            os.kill(client.pid, signal.SIGCONT)
+        got = wait_for(lambda: clip_get(cli, helper, "PRIMARY") == there, 5)
+        expect(got, "pasted here: %r, copied there: %r" % (clip_get(cli, helper, "PRIMARY"), there))
+        expect(owners[-1].poll() is None, "the owner there lost the selection")
+        expect(clip_get(srv, helper, "PRIMARY") == there, "pasted there: %r" % clip_get(srv, helper, "PRIMARY"))
+    finally:
+        if client is not None and client.poll() is None:
+            os.kill(client.pid, signal.SIGCONT)
+        for p in owners:
+            stop(p)
+
+
+def test_clipboard_attach(ctx):
+    """a selection held on both sides when the client comes is then the same on both"""
+    need("xclock")
+    helper = build_helper(ctx, "clip")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "anchor")
+    time.sleep(1.5)
+    owners = []
+    try:
+        there, here = b"held there before the client came", b"held here before the client came"
+        owners.append(clip_own(srv, helper, "PRIMARY", there))
+        owners.append(clip_own(cli, helper, "PRIMARY", here))
+        cli.attach(ctx.client, srv.target())
+        cli.window("anchor", 15)
+        # Which one it is depends on the server (Xvnc -xpra sends a token for
+        # its owner with its hello, a stock 6.5 server sends none): what
+        # matters is that both sides agree on one, rather than each taking
+        # the selection for the other and neither having anything.
+
+        def agreed():
+            a = clip_get(cli, helper, "PRIMARY")
+            return a in (here, there) and clip_get(srv, helper, "PRIMARY") == a
+
+        expect(wait_for(agreed, 8, 0.5), "pasted here: %r, there: %r"
+               % (clip_get(cli, helper, "PRIMARY"), clip_get(srv, helper, "PRIMARY")))
     finally:
         for p in owners:
             stop(p)
@@ -1113,13 +1203,131 @@ def test_bad_server(ctx):
                "%s: %s" % (name, cli.client_log()[-1500:]))
 
 
+def lz4_fill(pattern, n):
+    """n bytes repeating a 4-byte pattern, as an lz4 block with its size in
+    front (as xpra sends it): the pattern, a match of all but the last 5
+    bytes, and those 5, which lz4 wants as literals"""
+    extra = (n - 4 - 5) - 4 - 15
+    return (struct.pack("<I", n) + bytes([0x4f]) + pattern + struct.pack("<H", 4) +
+            b"\xff" * (extra // 255) + bytes([extra % 255]) +
+            bytes([0x50]) + bytes(pattern[i % 4] for i in range(n - 5, n)))
+
+
+def test_backlog(ctx):
+    """what arrives in one go is drawn at once, not a slice per wait for more"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(1)
+    width, height, count = 1600, 1000, 40
+    frame = FakeServer.frame
+    cli.attach(ctx.client, "tcp://127.0.0.1:%d/" % lsock.getsockname()[1], "--no-reconnect")
+    lsock.settimeout(10)
+    conn, _ = lsock.accept()
+    buf = b""
+
+    def packets():
+        nonlocal buf
+        data = conn.recv(1 << 20)
+        expect(data, "the client closed the connection: " + cli.client_log()[-300:])
+        buf += data
+        while len(buf) >= 8 and len(buf) >= 8 + struct.unpack("!L", buf[4:8])[0]:
+            size = struct.unpack("!L", buf[4:8])[0]
+            payload, buf = buf[8:8 + size], buf[8 + size:]
+            yield rdecode(payload)
+
+    try:
+        conn.settimeout(10)
+        while not any(p and p[0] in ("hello", b"hello") for p in packets()):
+            pass
+        # no clipboard here: the client would wait up to a second for more
+        conn.sendall(frame(rencode(["hello", {"version": "6.5", "rencodeplus": True, "pointer.relative": True,
+                                              "windows": True}])))
+        conn.sendall(frame(rencode(["new-window", 1, 10, 10, width, height, {"title": "backlog"}, {}])))
+        cli.window("backlog", 10)
+        time.sleep(0.5)
+        # a few tenths of a second of drawing, and a ping behind it, at once
+        draws = b"".join(frame(rencode(["draw", 1, 0, 0, width, height, "rgb24",
+                                        lz4_fill(bytes([i * 7 & 255, i * 13 & 255, i * 29 & 255, 0]),
+                                                 width * height * 4),
+                                        i + 1, width * 4, {"rgb_format": "BGRX", "lz4": 1}]))
+                         for i in range(count))
+        t0 = time.monotonic()
+        conn.sendall(draws + frame(rencode(["ping", 4242])))
+        echo = None
+        while echo is None and time.monotonic() - t0 < 20:
+            for p in packets():
+                if p and p[0] in ("ping_echo", b"ping_echo") and len(p) > 1 and p[1] == 4242:
+                    echo = time.monotonic() - t0
+        expect(echo is not None, "no answer to the ping: " + cli.client_log()[-300:])
+        expect(echo < 2.0, "%d draws and a ping, sent at once, answered after %.1fs" % (count, echo))
+    finally:
+        conn.close()
+        lsock.close()
+
+
+def test_install(ctx):
+    """make install puts in what is built, and stops if what it is built from has changed since"""
+    need("make")
+    top = os.path.dirname(HERE)
+    if not os.access(os.path.join(top, "xpra-view"), os.X_OK):
+        raise Skip("xpra-view is not built here")
+    # A copy, times and all, of what install looks at: the tree itself is
+    # not touched (it may be shared, or in use by another run).
+    tree = os.path.join(ctx.dir, "tree")
+    os.mkdir(tree)
+    for name in ("Makefile", "xpra-view", "xpra-view.1", "xpra-view.cc", "conn.cc", "pixels.cc", "xpra_wire.c",
+                 "xv.h", "xpra_wire.h"):
+        shutil.copy2(os.path.join(top, name), tree)
+    built = os.path.join(tree, "xpra-view")
+    built_ns = max(os.stat(os.path.join(tree, n)).st_mtime_ns for n in os.listdir(tree)) + 10 ** 9
+    os.utime(built, ns=(built_ns, built_ns))
+    later = built_ns + 10 ** 10     # newer than what was built, beyond doubt
+
+    def install(dest):
+        # where it goes, said on the command line: PREFIX and the rest may
+        # be in the environment or come down from a make running this
+        return subprocess.run(["make", "-C", tree, "install", "DESTDIR=" + dest, "PREFIX=/usr/local",
+                               "BINDIR=/usr/local/bin", "MANDIR=/usr/local/share/man/man1"],
+                              capture_output=True, text=True)
+
+    # an editor's lock file and a new source not built yet are not what
+    # xpra-view is made from: they do not stop it
+    lock, scratch = os.path.join(tree, ".#xv.h"), os.path.join(tree, "scratch.c")
+    os.symlink("someone@somewhere.1234", lock)
+    os.utime(lock, ns=(later, later), follow_symlinks=False)
+    with open(scratch, "w") as f:
+        f.write("int scratch;\n")
+    os.utime(scratch, ns=(later, later))
+    dest = os.path.join(ctx.dir, "dest")
+    r = install(dest)
+    expect(r.returncode == 0, "make install: " + (r.stdout + r.stderr)[-600:])
+    for path in ("usr/local/bin/xpra-view", "usr/local/share/man/man1/xpra-view.1"):
+        expect(os.path.exists(os.path.join(dest, path)), "%s was not installed: %s" % (path, r.stdout))
+    with open(built, "rb") as a, open(os.path.join(dest, "usr/local/bin/xpra-view"), "rb") as b:
+        expect(a.read() == b.read(), "what went in is not what was built")
+
+    # a source changed since the build (a git pull): it says so and puts
+    # nothing in, instead of the program from before
+    src = os.path.join(tree, "xv.h")
+    os.utime(src, ns=(later, later))
+    stale = os.path.join(ctx.dir, "stale")
+    r = install(stale)
+    expect(r.returncode != 0 and "xv.h has changed" in r.stderr,
+           "make install with xv.h newer than xpra-view: " + (r.stdout + r.stderr)[-400:])
+    expect(not os.path.exists(stale), "make install put things in all the same")
+
+
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
-                test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_no_clipboard,
+                test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_clipboard_crossing,
+                test_clipboard_attach, test_no_clipboard,
                 test_exit, test_jpeg, test_reconnect,
                 test_relay,
-                test_ssh, test_bad_server]
+                test_ssh, test_bad_server, test_backlog, test_install]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
-        test_jpeg: "stock"}
+        test_jpeg: "stock", test_backlog: "tightvnc", test_install: "tightvnc"}
 TESTS = []
 for fn in SERVER_TESTS:
     for kind in SERVERS:

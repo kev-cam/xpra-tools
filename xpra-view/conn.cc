@@ -459,6 +459,28 @@ static bool plausibleHeader(const uint8_t *p)
     return h.level == 0 || (h.level & (XW_LEVEL_LZ4 | XW_LEVEL_BROTLI)) || (h.level & 0x0f);
 }
 
+bool Conn::waiting(const char *type) const
+{
+    // How rencodeplus starts a packet (see xpra_wire.c): a list, as
+    // CHR_LIST (59) or LIST_FIXED_START (192) plus its length, whose first
+    // item is the type, a short string: STR_FIXED_START (128) plus its length.
+    const size_t n = strlen(type);
+    if (!started || n == 0 || n >= 64)
+        return false;
+    size_t pos = in_pos;
+    while (in.size() - pos >= XW_HEADER_SIZE) {
+        XwHeader h;
+        if (xwParseHeader(in.data() + pos, &h) < 0 || in.size() - pos - XW_HEADER_SIZE < h.size)
+            return false;       // not a whole packet (yet)
+        const uint8_t *d = in.data() + pos + XW_HEADER_SIZE;
+        if (h.index == 0 && h.level == 0 && h.size >= n + 2 && (d[0] == 59 || d[0] >= 192) &&
+            d[1] == 128 + n && memcmp(d + 2, type, n) == 0)
+            return true;
+        pos += XW_HEADER_SIZE + h.size;
+    }
+    return false;
+}
+
 XwValue *Conn::nextPacket(bool &bad, std::string &err)
 {
     bad = false;
