@@ -91,6 +91,10 @@ Without it every picture is exact (raw pixels or PNG); with it a stock
 server may send JPEG while a window is changing and the exact picture when
 it is still, which is less to send over a slow link.
 .TP
+.B \-\-show\-desktop
+Show the session's desktop background window too (see
+.BR "DESKTOP SESSIONS" ).
+.TP
 .B \-\-no\-reconnect
 Exit when the connection is lost, with status 1.
 .TP
@@ -102,6 +106,16 @@ Name every packet received, and describe every picture.
 .TP
 .B \-\-version
 Print the version and the protocol version spoken.
+.SH DESKTOP SESSIONS
+A session can have a desktop of its own, as a VNC desktop shared by
+.B Xvnc \-xpra
+usually does: a background window as large as its screen, and panels.
+Shown as what they say they are, these would become the local desktop's
+background and lie on its panels.
+So the background window is not shown at all, unless
+.B \-\-show\-desktop
+is given, and panels (and the background, when shown) are ordinary windows
+that the local window manager frames and that can be moved out of the way.
 .SH EXIT STATUS
 0 when ended by a signal or by the X display going away, 1 when the server
 ended the session or could not be reached, 2 for a mistake on the command

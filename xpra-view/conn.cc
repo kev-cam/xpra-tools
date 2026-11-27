@@ -240,12 +240,16 @@ bool Conn::open(const std::string &target, const std::string &ssh_command,
         // It is one word for the far end's shell, whichever that is: no
         // single quote inside, no exclamation mark.
         static const char *const relay =
-            "sh -c 'd=%d; h=$(hostname); r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; "
+            "sh -c 'd=%d; h=$(hostname); r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; f=; "
             "for s in \"$r/xpra/$h-$d\" \"$HOME/.xpra/$h-$d\" \"$r/xpra/$d/socket\"; do "
-            "if [ -S \"$s\" ]; then "
+            "if [ -S \"$s\" ]; then f=$s; "
             "if command -v socat >/dev/null 2>&1; then exec socat - \"UNIX-CONNECT:$s\"; fi; "
             "if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -e -U; then exec nc -U \"$s\"; fi; "
-            "fi; done; exec xpra _proxy :$d'";
+            "fi; done; "
+            "if command -v xpra >/dev/null 2>&1; then exec xpra _proxy :$d; fi; "
+            "if [ -n \"$f\" ]; then echo \"xpra-view: $h has none of socat, nc -U, xpra to reach $f with\" >&2; "
+            "else echo \"xpra-view: no Xpra session for display :$d on $h (no socket $HOME/.xpra/$h-$d)\" >&2; fi; "
+            "exit 1'";
         std::string remote = !remote_command.empty() ? remote_command
                              : display.empty() ? "xpra _proxy"      // finds the one session there is
                                                : relay;

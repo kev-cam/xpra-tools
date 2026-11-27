@@ -13,6 +13,8 @@ CC ?= cc
 CXXFLAGS ?= -O2 -g -Wall -Wextra
 CFLAGS ?= -O2 -g -Wall
 LIBS = -lX11 -lXrender -lpng -ljpeg -lz
+# where png.h is, when it is not on the default path (libpng16/ on Ubuntu)
+PNG_CFLAGS := $(shell pkg-config --cflags libpng 2>/dev/null)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -30,7 +32,7 @@ xpra-view: $(OBJS)
 xpra-view.o conn.o pixels.o: xv.h xpra_wire.h
 
 %.o: %.cc
-	$(CXX) -std=c++17 $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) -std=c++17 $(PNG_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 xpra_wire.o: xpra_wire.c xpra_wire.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ xpra_wire.c

@@ -41,8 +41,9 @@ machine that only runs TightVNC's `Xvnc -xpra` needs no xpra at all.
 
     xpra-view --remote-command='socat - UNIX-CONNECT:/path/to/socket' ssh://nas3/1
 
-Options: `--jpeg` (allow lossy pictures, for slow links), `--no-reconnect`,
-`--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`, `--packets`. The manual
+Options: `--jpeg` (allow lossy pictures, for slow links), `--show-desktop`,
+`--no-reconnect`, `--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`,
+`--packets`. The manual
 page (`xpra-view.1`) has the details.
 
 ## What it does
@@ -52,6 +53,10 @@ page (`xpra-view.1`) has the details.
   (override-redirect windows) appear where they belong.
 - Moving and resizing a window here is reported to the server; closing it
   asks the program to close it.
+- A session with a desktop of its own (a VNC desktop, usually) has a
+  background window and panels. They do not take over the local desktop:
+  the background is not shown unless `--show-desktop` is given, and panels
+  are ordinary windows.
 - Keyboard, pointer, wheel, focus, the pointer's shape, the bell.
 - Pictures: raw pixels (with lz4 or zlib) and PNG, which are exact, and
   JPEG with `--jpeg`.

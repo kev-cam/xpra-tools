@@ -494,8 +494,15 @@ def test_typing(ctx):
     need("xterm")
     srv, cli = ctx.server(), ctx.display()
     out = os.path.join(ctx.dir, "typed.txt")
-    app = srv.run("xterm", "-T", "typing", "-e", "sh", "-c", "cat > '%s'" % out)
-    time.sleep(1.5)
+    # A stock server now and then leaves an xterm at 10x17, one character,
+    # with or without a client (about one in twelve here): start it again.
+    for _ in range(4):
+        app = srv.run("xterm", "-T", "typing", "-e", "sh", "-c", "cat > '%s'" % out)
+        if wait_for(lambda: (srv.windows().get("typing") or (0, 0, 0, 0, 0))[3] > 100, 3):
+            break
+        stop(app, group=True)
+        time.sleep(0.5)
+    time.sleep(0.5)
     cli.attach(ctx.client, srv.target())
     win = cli.window("typing", 15)
     time.sleep(0.5)
@@ -731,6 +738,45 @@ def test_jpeg(ctx):
     expect("window %d:" % 0 not in cli.client_log(), cli.client_log()[-300:])
 
 
+def test_desktop(ctx):
+    """a session's own desktop background and panels do not take over this desktop"""
+    need("cc", "xprop")
+    helper = os.path.join(ctx.dir, "typedwin")
+    r = subprocess.run(["cc", "-o", helper, os.path.join(HERE, "typedwin.c"), "-lX11"], capture_output=True, text=True)
+    expect(r.returncode == 0, "typedwin does not compile: " + r.stderr[-300:])
+    srv = ctx.server()
+    srv.run(helper, "DESKTOP", "the background", "900x700")
+    srv.run(helper, "DOCK", "the panel", "600x30")
+    srv.run(helper, "NORMAL", "a program", "300x200")
+    time.sleep(1.5)
+
+    def types(cli, title):
+        return cli.output("xprop", "-id", str(cli.windows()[title][0]), "_NET_WM_WINDOW_TYPE")
+
+    # under a window manager, which is what would act on the types
+    cli = ctx.display(wm=True)
+    cli.attach(ctx.client, srv.target())
+    cli.window("a program", 15)
+    cli.window("the panel")
+    time.sleep(1.0)
+    expect("the background" not in cli.windows(), "the session's desktop background got a window here")
+    for title in ("the panel", "a program"):
+        got = types(cli, title)
+        expect("DOCK" not in got and "DESKTOP" not in got, "%r: %s" % (title, got.strip()))
+    same_pictures(srv, cli, "the panel")
+    expect("not shown" in cli.client_log(), "the client did not say what it left out")
+    cli.stop()
+
+    # asked for, the background is a window like any other
+    cli = ctx.display(wm=True)
+    cli.attach(ctx.client, srv.target(), "--show-desktop")
+    cli.window("the background", 15)
+    time.sleep(1.0)
+    got = types(cli, "the background")
+    expect("DESKTOP" not in got, "the background came as this desktop's: " + got.strip())
+    same_pictures(srv, cli, "the background")
+
+
 def test_exit(ctx):
     """a signal ends the client cleanly: status 0, its windows gone, the server told"""
     need("xclock")
@@ -819,6 +865,19 @@ def test_relay(ctx):
         cli.stop()
         srv.stop()
         ran.append(name)
+    # a far end with nothing to reach the session with, and one with no session
+    bindir = os.path.join(ctx.dir, "bin-none")
+    os.mkdir(bindir)
+    for tool in ("sh", "hostname", "id", "grep"):
+        os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+    srv, cli = ctx.server(), ctx.display()
+    with_socket(srv)
+    for display, said in ((srv.n, "has none of socat, nc -U, xpra"), (free_display(), "no Xpra session for display")):
+        client = cli.attach(ctx.client, "ssh://far.example/%d" % display, "--ssh=" + fake, "--no-reconnect",
+                            env={"FAKE_BIN": bindir})
+        expect(wait_for(lambda: client.poll() is not None, 8) and client.returncode == 1,
+               "exit status %r where 1 was expected" % client.poll())
+        expect(said in cli.client_log(), "expected %r, the client said: %s" % (said, cli.client_log()[-400:]))
     if not ran:
         raise Skip("none of socat, nc -U, xpra is installed")
     if len(ran) < len(variants):
@@ -950,7 +1009,8 @@ def test_bad_server(ctx):
 
 
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
-                test_come_and_go, test_wm_click, test_wm_focus, test_exit, test_jpeg, test_reconnect, test_relay,
+                test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_exit, test_jpeg, test_reconnect,
+                test_relay,
                 test_ssh, test_bad_server]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock"}

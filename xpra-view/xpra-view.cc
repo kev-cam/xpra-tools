@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <map>
+#include <set>
 
 #include <X11/Xatom.h>
 #include <X11/XKBlib.h>
@@ -40,6 +41,7 @@ struct Win {
     int x = 0, y = 0;           // of its inside on the root, as the server was told
     bool mapped = false;        // MapNotify has come
     bool told = false;          // the server knows it is shown, and where
+    long long resizeCounter = 0; // of the server's last resize: sent back so it can tell stale sizes from ours
 };
 
 Display *dpy;
@@ -57,10 +59,12 @@ Atom aNetWmPid, aNetWmIcon, aWmClientMachine;
 Conn conn;
 std::map<int, Win> wins;
 std::map<Window, int> byXid;
+std::set<int> notShown;         // windows of the session that get no window here
 
 bool verbose = false;
 bool showPackets = false;
 bool allowJpeg = false;         // --jpeg: lossy pictures are acceptable
+bool showDesktop = false;       // --show-desktop: a session's desktop background is a window too
 volatile sig_atomic_t quitRequested = 0;
 
 // what the server said in its hello
@@ -261,7 +265,9 @@ void tellGeometry(Win &w)
     xwDictOpen(b);              // client properties
     xwClose(b);
     if (w.told) {
-        xwPutInt(b, 0);         // resize counter
+        // the counter of the last size the server gave us: one of ours
+        // that crossed a newer one of its own on the way is then ignored
+        xwPutInt(b, w.resizeCounter);
         xwDictOpen(b);          // state
         xwClose(b);
         xwPutBool(b, 0);        // "skip geometry": no, this is the geometry
@@ -335,6 +341,12 @@ void applyMetadata(Win &w, const XwValue *meta, bool initial, int x, int y)
             bool ok = !name.empty() && name.size() < 40;
             for (char c : name)
                 ok = ok && ((c >= 'A' && c <= 'Z') || c == '_');
+            // A session with a desktop of its own (a VNC desktop, say) has
+            // a background window and panels.  Passed on as what they are,
+            // they would become this desktop's background and sit on its
+            // panels; here they are ordinary windows.
+            if (name == "DESKTOP" || name == "DOCK")
+                name = "NORMAL";
             if (ok)
                 types.push_back(XInternAtom(dpy, ("_NET_WM_WINDOW_TYPE_" + name).c_str(), False));
         }
@@ -395,6 +407,7 @@ void makeBacking(Win &w, int width, int height)
 
 void destroyWin(int wid)
 {
+    notShown.erase(wid);
     Win *w = findWin(wid);
     if (!w)
         return;
@@ -415,6 +428,7 @@ void destroyAll()
 {
     while (!wins.empty())
         destroyWin(wins.begin()->first);
+    notShown.clear();
 }
 
 // new-window and new-override-redirect: wid, x, y, w, h, metadata
@@ -425,8 +439,17 @@ void handleNewWindow(const XwValue *p, bool popup)
     int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
     const XwValue *meta = xwItem(p, 6);
 
-    if (wid <= 0 || findWin(wid)) {
+    if (wid <= 0 || findWin(wid) || notShown.count(wid)) {
         say("the server announced window %d twice", wid);
+        return;
+    }
+    if (!showDesktop && !popup && xwListHas(xwGet(meta, "window-type"), "DESKTOP")) {
+        // The session's desktop background: as large as its screen and of
+        // no use here.  It is never mapped, so no server sends its pixels.
+        notShown.insert(wid);
+        if (verbose)
+            say("window %d: %dx%d, the session's desktop background: not shown (--show-desktop shows it)",
+                wid, width, height);
         return;
     }
     if (width < 1 || height < 1 || width > 32767 || height > 32767) {
@@ -500,6 +523,11 @@ void handleMoveResize(const XwValue *p, bool move)
     int width = (int)xwInt(xwItem(p, i), 0), height = (int)xwInt(xwItem(p, i + 1), 0);
     if (width < 1 || height < 1 || width > 32767 || height > 32767)
         return;
+    long long counter = xwInt(xwItem(p, i + 2), 0);
+    if (counter > w->resizeCounter)
+        w->resizeCounter = counter;
+    // told even if the size is what we have: the server waits for it
+    w->x = w->y = -100000;
     if (move && w->popup && x >= -32768 && x <= 32767 && y >= -32768 && y <= 32767)
         XMoveResizeWindow(dpy, w->xw, x, y, (unsigned)width, (unsigned)height);
     else
@@ -1108,6 +1136,7 @@ void usage()
           "                           socket; %d is the display (default: socat or nc on\n"
           "                           the socket, or else xpra _proxy :%d)\n"
           "  --jpeg                   let the server send lossy pictures (for slow links)\n"
+          "  --show-desktop           show the session's desktop background window too\n"
           "  --no-reconnect           exit when the connection is lost\n"
           "  -v, --verbose            say what is going on\n"
           "  --packets                name every packet received\n"
@@ -1131,6 +1160,8 @@ int main(int argc, char **argv)
             reconnect = false;
         else if (a == "--jpeg")
             allowJpeg = true;
+        else if (a == "--show-desktop")
+            showDesktop = true;
         else if (a.compare(0, 6, "--ssh=") == 0)
             sshCommand = a.substr(6);
         else if (a.compare(0, 17, "--remote-command=") == 0)
@@ -1225,7 +1256,10 @@ int main(int argc, char **argv)
             conn.close();
             if (rc == 0)
                 return 0;
-            say("%s", why.c_str());
+            if (was)
+                say("%s", why.c_str());
+            else
+                say("no answer from an Xpra server at %s (%s)", target.c_str(), why.c_str());
             if (rc == 1 || !reconnect || !was)
                 return 1;
         }
