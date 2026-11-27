@@ -24,15 +24,58 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 
+#ifdef XV_BROTLI
+#include <brotli/decode.h>
+#endif
+
 static const size_t MAX_PACKET = 256u * 1024 * 1024;
 static const size_t MAX_PREAMBLE = 64 * 1024;       // an ssh banner, a motd
 static const size_t READ_AT_ONCE = 8u * 1024 * 1024;
+static const int LEVEL_BROTLI = 0x40;
+
+// brotli: what a stock server compresses clipboard contents with, whatever
+// the client says it takes.  False if it cannot be read (or this build
+// has no brotli).
+static bool brotliDecompress(const uint8_t *data, size_t len, std::vector<uint8_t> &out)
+{
+#ifdef XV_BROTLI
+    BrotliDecoderState *st = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!st)
+        return false;
+    out.resize(len * 4 + 4096);
+    size_t availIn = len, total = 0;
+    const uint8_t *nextIn = data;
+    BrotliDecoderResult r;
+    for (;;) {
+        size_t availOut = out.size() - total;
+        uint8_t *nextOut = out.data() + total;
+        r = BrotliDecoderDecompressStream(st, &availIn, &nextIn, &availOut, &nextOut, &total);
+        if (r != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
+            break;
+        if (out.size() >= MAX_PACKET) {
+            r = BROTLI_DECODER_RESULT_ERROR;
+            break;
+        }
+        out.resize(std::min(out.size() * 2, MAX_PACKET));
+    }
+    BrotliDecoderDestroyInstance(st);
+    out.resize(total);
+    return r == BROTLI_DECODER_RESULT_SUCCESS;
+#else
+    (void)data;
+    (void)len;
+    out.clear();
+    return false;
+#endif
+}
 
 Conn::Conn() : in_fd(-1), out_fd(-1), child(-1), in_pos(0), out_pos(0), arena(nullptr), nChunks(0)
 {
     xwBufInit(&pkt);
     for (bool &h : haveChunk)
         h = false;
+    for (bool &l : lostChunk)
+        l = false;
 }
 
 Conn::~Conn()
@@ -479,9 +522,28 @@ XwValue *Conn::nextPacket(bool &bad, std::string &err)
             }
             data = plain.data();
             len = (size_t)size;
+        } else if (h.level & LEVEL_BROTLI) {
+            if (!brotliDecompress(data, len, plain)) {
+                if (h.index == 0) {
+                    bad = true;
+                    err = "a compressed packet that cannot be read (brotli)";
+                    return nullptr;
+                }
+                // an item of the next packet (clipboard contents): that
+                // item is lost, the connection is not
+                if (h.index < XW_MAX_CHUNKS && !haveChunk[h.index]) {
+                    chunk[h.index].clear();
+                    lostChunk[h.index] = true;
+                    haveChunk[h.index] = true;
+                    nChunks++;
+                }
+                continue;
+            }
+            data = plain.data();
+            len = plain.size();
         } else if (h.level != 0) {
             bad = true;
-            err = "the server compresses with something other than lz4";
+            err = "the server compresses with something other than lz4 or brotli";
             return nullptr;
         }
 
@@ -493,6 +555,7 @@ XwValue *Conn::nextPacket(bool &bad, std::string &err)
             }
             chunk[h.index].assign(data, data + len);
             haveChunk[h.index] = true;
+            lostChunk[h.index] = false;
             nChunks++;
             continue;
         }
@@ -515,13 +578,17 @@ XwValue *Conn::nextPacket(bool &bad, std::string &err)
             if (!haveChunk[i])
                 continue;
             XwValue *item = xwItem(v, i);
-            if (item) {
+            if (item && lostChunk[i]) {
+                item->type = XW_NONE;       // what it was could not be read
+                item->first = nullptr;
+            } else if (item) {
                 item->type = XW_BYTES;
                 item->s = chunk[i].data();
                 item->n = chunk[i].size();
                 item->first = nullptr;
             }
             haveChunk[i] = false;
+            lostChunk[i] = false;
         }
         nChunks = 0;
         return v;

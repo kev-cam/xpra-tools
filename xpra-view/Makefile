@@ -15,6 +15,10 @@ CFLAGS ?= -O2 -g -Wall
 LIBS = -lX11 -lXrender -lpng -ljpeg -lz
 # where png.h is, when it is not on the default path (libpng16/ on Ubuntu)
 PNG_CFLAGS := $(shell pkg-config --cflags libpng 2>/dev/null)
+# brotli, if there: a stock server compresses large clipboard contents with
+# it (Debian: libbrotli-dev).  Without it those pastes fail, nothing else.
+BROTLI_LIBS := $(shell pkg-config --libs libbrotlidec 2>/dev/null)
+BROTLI_CFLAGS := $(if $(BROTLI_LIBS),-DXV_BROTLI $(shell pkg-config --cflags libbrotlidec 2>/dev/null))
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -27,12 +31,12 @@ OBJS = xpra-view.o conn.o pixels.o xpra_wire.o
 all: xpra-view
 
 xpra-view: $(OBJS)
-	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS) $(BROTLI_LIBS)
 
-xpra-view.o conn.o pixels.o: xv.h xpra_wire.h
+xpra-view.o conn.o pixels.o: xv.h xpra_wire.h Makefile
 
 %.o: %.cc
-	$(CXX) -std=c++17 $(PNG_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) -std=c++17 $(PNG_CFLAGS) $(BROTLI_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 xpra_wire.o: xpra_wire.c xpra_wire.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ xpra_wire.c

@@ -95,6 +95,10 @@ it is still, which is less to send over a slow link.
 Show the session's desktop background window too (see
 .BR "DESKTOP SESSIONS" ).
 .TP
+.B \-\-no\-clipboard
+Do not share the clipboard (see
+.BR CLIPBOARD ).
+.TP
 .B \-\-no\-reconnect
 Exit when the connection is lost, with status 1.
 .TP
@@ -106,6 +110,16 @@ Name every packet received, and describe every picture.
 .TP
 .B \-\-version
 Print the version and the protocol version spoken.
+.SH CLIPBOARD
+The CLIPBOARD and PRIMARY selections are shared with the session both
+ways: what is copied in one of its windows can be pasted here, and the
+other way round.
+The contents are sent only when something is pasted, up to 16 megabytes,
+large ones in parts (INCR) where X wants that.
+When the connection ends, what the session had copied is let go here.
+A stock xpra server compresses large clipboard contents with brotli;
+.B \-\-version
+says whether this build reads it (it needs libbrotli at build time).
 .SH DESKTOP SESSIONS
 A session can have a desktop of its own, as a VNC desktop shared by
 .B Xvnc \-xpra
@@ -121,7 +135,7 @@ that the local window manager frames and that can be moved out of the way.
 ended the session or could not be reached, 2 for a mistake on the command
 line.
 .SH LIMITATIONS
-No clipboard, sound, notifications, system tray, printing or file transfer.
+No sound, notifications, system tray, printing or file transfer.
 Pictures come as raw pixels, PNG or JPEG only (no video encodings), which
 suits terminals and tools better than moving pictures.
 The display must have a 24 bit true colour default visual.

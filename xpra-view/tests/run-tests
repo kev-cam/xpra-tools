@@ -777,6 +777,111 @@ def test_desktop(ctx):
     same_pictures(srv, cli, "the background")
 
 
+def build_helper(ctx, name):
+    need("cc")
+    helper = os.path.join(ctx.dir, name)
+    if not os.path.exists(helper):
+        r = subprocess.run(["cc", "-O2", "-o", helper, os.path.join(HERE, name + ".c"), "-lX11"],
+                           capture_output=True, text=True)
+        expect(r.returncode == 0, "%s does not compile: %s" % (name, r.stderr[-300:]))
+    return helper
+
+
+def clip_get(display, helper, selection, target="UTF8_STRING"):
+    """What a program on that display gets when it pastes, or None."""
+    r = subprocess.run([helper, "get", selection, target], env=display.env(), capture_output=True, timeout=30)
+    return r.stdout if r.returncode == 0 else None
+
+
+def clip_own(display, helper, selection, text, chunk=None):
+    """A program on that display that owns the selection until another takes it."""
+    if isinstance(text, bytes):
+        path = os.path.join(display.dir, "clip-%s-%d.txt" % (selection, random.randrange(1 << 30)))
+        with open(path, "wb") as f:
+            f.write(text)
+        text = "@" + path
+    p = subprocess.Popen([helper, "own", selection, text] + ([str(chunk)] if chunk else []), env=display.env(),
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    expect(p.stdout.readline().strip() == b"owned", "the helper could not own %s" % selection)
+    return p
+
+
+def test_clipboard(ctx):
+    """copy on one side, paste on the other: CLIPBOARD and PRIMARY, both ways, large ones in parts"""
+    need("xclock")
+    helper = build_helper(ctx, "clip")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "anchor")
+    time.sleep(1.5)
+    owners = []
+    try:
+        cli.attach(ctx.client, srv.target())
+        cli.window("anchor", 15)
+        time.sleep(0.5)
+
+        # the server's applications to here
+        text = "copied over there: h\u00e9llo \u2713 123".encode()
+        owners.append(clip_own(srv, helper, "CLIPBOARD", text))
+        got = wait_for(lambda: clip_get(cli, helper, "CLIPBOARD") == text, 10)
+        expect(got, "pasted here: %r, copied there: %r" % (clip_get(cli, helper, "CLIPBOARD"), text))
+        targets = (clip_get(cli, helper, "CLIPBOARD", "TARGETS") or b"").split()
+        expect(b"UTF8_STRING" in targets, "the targets here: %r" % targets)
+
+        # from here to there; the owner there loses the selection
+        text2 = "copied here: \u00fcn\u00efcode \u2192 there".encode()
+        owners.append(clip_own(cli, helper, "CLIPBOARD", text2))
+        got = wait_for(lambda: clip_get(srv, helper, "CLIPBOARD") == text2, 10)
+        expect(got, "pasted there: %r, copied here: %r" % (clip_get(srv, helper, "CLIPBOARD"), text2))
+        expect(wait_for(lambda: owners[0].poll() is not None, 5), "the owner there did not lose the selection")
+
+        # PRIMARY, large enough to go in parts (INCR) at both ends
+        big = b"".join(b"line %07d of a large selection: \xc3\xa9\xe2\x9c\x93\n" % i for i in range(40000))
+        owners.append(clip_own(cli, helper, "PRIMARY", big, 65536))
+        got = wait_for(lambda: clip_get(srv, helper, "PRIMARY") == big, 15, 0.5)
+        expect(got, "PRIMARY from here: %d bytes of %d arrived there" % (len(clip_get(srv, helper, "PRIMARY") or b""), len(big)))
+        big2 = big.replace(b"line", b"LINE")
+        owners.append(clip_own(srv, helper, "PRIMARY", big2, 65536))
+        version = subprocess.run([ctx.client, "--version"], capture_output=True, text=True).stdout
+        if ctx.kind == "stock" and "no brotli" in version:
+            # a stock server compresses these with brotli, which this build cannot read
+            print("%-24s (a client without brotli: large paste from a stock server not tried)" % "")
+        else:
+            got = wait_for(lambda: clip_get(cli, helper, "PRIMARY") == big2, 15, 0.5)
+            expect(got, "PRIMARY from there: %d bytes of %d arrived here"
+                   % (len(clip_get(cli, helper, "PRIMARY") or b""), len(big2)))
+
+        # CLIPBOARD is still what was copied here
+        expect(clip_get(srv, helper, "CLIPBOARD") == text2, "CLIPBOARD changed")
+        if ctx.kind == "tightvnc":
+            # the client goes: what the server held for it is let go at once
+            stop(cli.client)
+            t0 = time.monotonic()
+            r = subprocess.run([helper, "get", "CLIPBOARD"], env=srv.env(), capture_output=True, timeout=30)
+            expect(r.returncode == 1 and time.monotonic() - t0 < 3,
+                   "after the client left, a paste there gave status %d after %.1fs" % (r.returncode, time.monotonic() - t0))
+    finally:
+        for p in owners:
+            stop(p)
+
+
+def test_no_clipboard(ctx):
+    """--no-clipboard: nothing is shared"""
+    need("xclock")
+    helper = build_helper(ctx, "clip")
+    srv, cli = ctx.server(), ctx.display()
+    srv.run("xclock", "-title", "anchor")
+    time.sleep(1.5)
+    owner = None
+    try:
+        cli.attach(ctx.client, srv.target(), "--no-clipboard")
+        cli.window("anchor", 15)
+        owner = clip_own(srv, helper, "CLIPBOARD", "not to be shared")
+        time.sleep(2)
+        expect(clip_get(cli, helper, "CLIPBOARD") is None, "the clipboard was shared")
+    finally:
+        stop(owner)
+
+
 def test_exit(ctx):
     """a signal ends the client cleanly: status 0, its windows gone, the server told"""
     need("xclock")
@@ -1009,7 +1114,8 @@ def test_bad_server(ctx):
 
 
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
-                test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_exit, test_jpeg, test_reconnect,
+                test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_no_clipboard,
+                test_exit, test_jpeg, test_reconnect,
                 test_relay,
                 test_ssh, test_bad_server]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",

@@ -699,6 +699,536 @@ void handleIcon(const XwValue *p)
                     (int)icon.size());
 }
 
+// ---------------------------------------------------------------------------
+// the clipboard: CLIPBOARD and PRIMARY, both ways, fetched when pasted
+//
+// When a program here takes a selection the server is sent a token and
+// takes it at its end; when the server sends one, our selection window
+// takes it here.  Contents travel only when someone pastes: a program
+// here asking for a selection we hold gets what the server replies to a
+// clipboard-request, and a clipboard-request from the server is answered
+// with what the owner here gives our window.  Owners are looked at a few
+// times a second (no XFixes needed).
+
+const char *const selName[] = {"CLIPBOARD", "PRIMARY"};
+const int NSEL = 2;
+const long long CLIP_WAIT_MS = 5000;
+const size_t CLIP_MAX = 16 * 1024 * 1024;
+
+bool clipboardWanted = true;    // --no-clipboard turns it off
+bool clipOn = false;            // both sides do it
+Window selWin = None;
+Atom selAtom[NSEL];
+bool selWanted[NSEL];
+Window selOwner[NSEL];          // as last seen
+bool selOurs[NSEL];             // held for the server
+std::vector<Atom> selTargets[NSEL];
+Atom aTargets, aTimestamp, aIncr, aMultiple, aXvSel, aAtomPair;
+long long lastOwnerLook = 0;
+
+// a program here waiting for the server's contents
+struct ClipWait {
+    int sel;
+    Window requestor;
+    Atom property, target;
+    Time time;
+    long long deadline;
+};
+std::map<long long, ClipWait> clipWaits;
+long long nextClipId = 1;
+
+// the server waiting for what a program here has: one at a time
+struct ClipFetch {
+    long long id;
+    int sel;
+    Atom target;
+    bool started = false, incr = false;
+    Atom type = None;
+    int format = 0;
+    std::vector<uint8_t> data;  // as Xlib gives it: format 32 is longs
+    long long deadline = 0;
+};
+std::vector<ClipFetch> clipFetches;
+
+int selIndex(Atom a)
+{
+    for (int i = 0; i < NSEL; i++)
+        if (selAtom[i] == a)
+            return i;
+    return -1;
+}
+
+int selByName(const XwValue *v)
+{
+    for (int i = 0; i < NSEL; i++)
+        if (xwIsStr(v, selName[i]))
+            return i;
+    return -1;
+}
+
+void clipSetup()
+{
+    for (int i = 0; i < NSEL; i++) {
+        selAtom[i] = XInternAtom(dpy, selName[i], False);
+        selOwner[i] = None;
+        selOurs[i] = false;
+        selWanted[i] = false;
+    }
+    aTargets = XInternAtom(dpy, "TARGETS", False);
+    aTimestamp = XInternAtom(dpy, "TIMESTAMP", False);
+    aIncr = XInternAtom(dpy, "INCR", False);
+    aMultiple = XInternAtom(dpy, "MULTIPLE", False);
+    aAtomPair = XInternAtom(dpy, "ATOM_PAIR", False);
+    aXvSel = XInternAtom(dpy, "_XPRA_VIEW_SELECTION", False);
+    XSetWindowAttributes attrs;
+    attrs.event_mask = PropertyChangeMask;
+    attrs.override_redirect = True;
+    selWin = XCreateWindow(dpy, root, -10, -10, 1, 1, 0, 0, InputOnly, CopyFromParent,
+                           CWEventMask | CWOverrideRedirect, &attrs);
+    XStoreName(dpy, selWin, "xpra-view selections");
+}
+
+// the most a property we set may hold
+size_t clipMaxSet()
+{
+    long units = XExtendedMaxRequestSize(dpy);
+    if (units <= 0)
+        units = XMaxRequestSize(dpy);
+    size_t bytes = (size_t)units * 4;
+    return bytes > 1024 ? bytes - 1024 : 0;
+}
+
+void clipNotify(Window requestor, int sel, Atom target, Atom property, Time time)
+{
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xselection.type = SelectionNotify;
+    ev.xselection.display = dpy;
+    ev.xselection.requestor = requestor;
+    ev.xselection.selection = selAtom[sel];
+    ev.xselection.target = target;
+    ev.xselection.property = property;
+    ev.xselection.time = time;
+    XSendEvent(dpy, requestor, False, NoEventMask, &ev);
+}
+
+// put the answer on the requestor's window; false if it is too big
+bool clipGive(Window requestor, Atom property, Atom type, int format, const void *data, int n)
+{
+    size_t unit = format == 32 ? sizeof(long) : (size_t)format / 8;
+    if ((size_t)n * (format / 8) > clipMaxSet() || (size_t)n * unit > CLIP_MAX)
+        return false;
+    XChangeProperty(dpy, requestor, property, type, format, PropModeReplace, (const unsigned char *)data, n);
+    return true;
+}
+
+void clipToken(int sel)
+{
+    if (!clipOn || !selWanted[sel] || !helloDone)
+        return;
+    XwBuf *b = conn.begin("clipboard-token");
+    xwPutStr(b, selName[sel]);
+    conn.send();
+}
+
+// who owns what here: a new owner that is not us is news for the server
+void clipLookAtOwners(bool force)
+{
+    long long now = nowMs();
+    if (!clipOn || (!force && now - lastOwnerLook < 200))
+        return;
+    lastOwnerLook = now;
+    for (int i = 0; i < NSEL; i++) {
+        if (!selWanted[i])
+            continue;
+        Window owner = XGetSelectionOwner(dpy, selAtom[i]);
+        if (owner == selOwner[i] && !force)
+            continue;
+        selOwner[i] = owner;
+        if (owner != None && owner != selWin) {
+            selOurs[i] = false;
+            selTargets[i].clear();
+            clipToken(i);
+        }
+    }
+}
+
+// the server's token: take the selection here, for it
+void clipClaim(int sel, const XwValue *targets)
+{
+    selTargets[sel].clear();
+    for (const XwValue *t = targets && targets->type == XW_LIST ? targets->first : nullptr; t; t = t->next) {
+        std::string name = str(t);
+        if (!name.empty() && name.size() < 200 && selTargets[sel].size() < 64)
+            selTargets[sel].push_back(XInternAtom(dpy, name.c_str(), False));
+    }
+    XSetSelectionOwner(dpy, selAtom[sel], selWin, CurrentTime);
+    selOwner[sel] = XGetSelectionOwner(dpy, selAtom[sel]);
+    selOurs[sel] = selOwner[sel] == selWin;
+}
+
+// a program here asks for a selection we hold for the server
+void clipRequested(XSelectionRequestEvent &req)
+{
+    int sel = selIndex(req.selection);
+    Atom property = req.property != None ? req.property : req.target;
+    if (sel < 0 || !selOurs[sel] || !clipOn || !helloDone || req.target == aMultiple) {
+        clipNotify(req.requestor, sel < 0 ? 0 : sel, req.target, None, req.time);
+        return;
+    }
+    if (req.target == aTargets && !selTargets[sel].empty()) {
+        std::vector<long> atoms = {(long)aTargets};
+        for (Atom a : selTargets[sel])
+            if (a != aTargets && a != aTimestamp)
+                atoms.push_back((long)a);
+        clipGive(req.requestor, property, XA_ATOM, 32, atoms.data(), (int)atoms.size());
+        clipNotify(req.requestor, sel, req.target, property, req.time);
+        return;
+    }
+    char *name = XGetAtomName(dpy, req.target);
+    if (!name) {
+        clipNotify(req.requestor, sel, req.target, None, req.time);
+        return;
+    }
+    long long id = nextClipId++;
+    clipWaits[id] = ClipWait{sel, req.requestor, property, req.target, req.time, nowMs() + CLIP_WAIT_MS};
+    XwBuf *b = conn.begin("clipboard-request");
+    xwPutInt(b, id);
+    xwPutStr(b, selName[sel]);
+    xwPutStr(b, name);
+    conn.send();
+    XFree(name);
+}
+
+// clipboard-contents: id, selection, type, format, encoding, data, truncated
+void clipContents(const XwValue *p)
+{
+    auto it = clipWaits.find(xwInt(xwItem(p, 1), 0));
+    if (it == clipWaits.end())
+        return;                 // too late, or never asked
+    ClipWait w = it->second;
+    clipWaits.erase(it);
+    std::string typeName = str(xwItem(p, 3));
+    int format = (int)xwInt(xwItem(p, 4), 8);
+    std::string encoding = str(xwItem(p, 5));
+    const XwValue *data = xwItem(p, 6);
+    bool ok = false;
+    if (!typeName.empty() && typeName.size() < 200 && data) {
+        Atom type = XInternAtom(dpy, typeName.c_str(), False);
+        if (encoding == "bytes" && format == 8 && (data->type == XW_BYTES || data->type == XW_STR) &&
+            data->n <= CLIP_MAX) {
+            ok = clipGive(w.requestor, w.property, type, 8, data->s, (int)data->n);
+        } else if ((encoding == "atoms" || encoding == "integers") && data->type == XW_LIST &&
+                   (format == 8 || format == 16 || format == 32) && data->n <= CLIP_MAX / 8) {
+            bool atoms = encoding == "atoms";
+            std::vector<long> longs;
+            std::vector<short> shorts;
+            std::vector<char> chars;
+            for (const XwValue *v = data->first; v; v = v->next) {
+                long x;
+                if (atoms) {
+                    std::string name = str(v);
+                    x = name.empty() || name.size() > 200 ? 0 : (long)XInternAtom(dpy, name.c_str(), False);
+                } else {
+                    x = (long)xwInt(v, 0);
+                }
+                longs.push_back(x);
+                shorts.push_back((short)x);
+                chars.push_back((char)x);
+            }
+            if (atoms || format == 32)
+                ok = clipGive(w.requestor, w.property, atoms ? XA_ATOM : type, 32, longs.data(), (int)longs.size());
+            else if (format == 16)
+                ok = clipGive(w.requestor, w.property, type, 16, shorts.data(), (int)shorts.size());
+            else
+                ok = clipGive(w.requestor, w.property, type, 8, chars.data(), (int)chars.size());
+            if (ok && atoms && w.target == aTargets) {
+                selTargets[w.sel].clear();
+                for (long a : longs)
+                    if (a && selTargets[w.sel].size() < 64)
+                        selTargets[w.sel].push_back((Atom)a);
+            }
+        }
+    }
+    clipNotify(w.requestor, w.sel, w.target, ok ? w.property : None, w.time);
+}
+
+void clipNoContents(long long id)
+{
+    auto it = clipWaits.find(id);
+    if (it == clipWaits.end())
+        return;
+    clipNotify(it->second.requestor, it->second.sel, it->second.target, None, it->second.time);
+    clipWaits.erase(it);
+}
+
+void clipStartFetch();
+
+// the server's fetch at the front is over: what it got, or nothing
+void clipFinish(bool ok, Atom type, int format, const uint8_t *data, size_t bytes)
+{
+    if (clipFetches.empty())
+        return;
+    ClipFetch f = std::move(clipFetches.front());
+    clipFetches.erase(clipFetches.begin());
+    char *typeName = ok && type != None ? XGetAtomName(dpy, type) : nullptr;
+    if (!typeName || (format != 8 && format != 16 && format != 32)) {
+        XwBuf *b = conn.begin("clipboard-contents-none");
+        xwPutInt(b, f.id);
+        xwPutStr(b, selName[f.sel]);
+        conn.send();
+    } else {
+        XwBuf *b = conn.begin("clipboard-contents");
+        xwPutInt(b, f.id);
+        xwPutStr(b, selName[f.sel]);
+        xwPutStr(b, typeName);
+        xwPutInt(b, format);
+        if (format == 32) {
+            const long *v = (const long *)data;
+            size_t n = bytes / sizeof(long);
+            bool atoms = type == XA_ATOM || type == aAtomPair;
+            xwPutStr(b, atoms ? "atoms" : "integers");
+            xwListOpen(b);
+            for (size_t i = 0; i < n; i++) {
+                if (atoms) {
+                    char *an = v[i] ? XGetAtomName(dpy, (Atom)v[i]) : nullptr;
+                    xwPutStr(b, an ? an : "");
+                    if (an)
+                        XFree(an);
+                } else {
+                    xwPutInt(b, (long long)(unsigned long)v[i] & 0xffffffffLL);
+                }
+            }
+            xwClose(b);
+        } else if (format == 16) {
+            const unsigned short *v = (const unsigned short *)data;
+            xwPutStr(b, "integers");
+            xwListOpen(b);
+            for (size_t i = 0; i < bytes / sizeof(short); i++)
+                xwPutInt(b, v[i]);
+            xwClose(b);
+        } else {
+            xwPutStr(b, "bytes");
+            xwPutBytes(b, data, bytes);
+        }
+        xwPutInt(b, 0);
+        conn.send();
+    }
+    if (typeName)
+        XFree(typeName);
+    clipStartFetch();
+}
+
+void clipStartFetch()
+{
+    while (!clipFetches.empty() && !clipFetches.front().started) {
+        ClipFetch &f = clipFetches.front();
+        Window owner = XGetSelectionOwner(dpy, selAtom[f.sel]);
+        if (owner == None || owner == selWin) {
+            clipFinish(false, None, 8, nullptr, 0);
+            return;
+        }
+        f.started = true;
+        f.deadline = nowMs() + CLIP_WAIT_MS;
+        XDeleteProperty(dpy, selWin, aXvSel);
+        XConvertSelection(dpy, selAtom[f.sel], f.target, aXvSel, selWin, CurrentTime);
+    }
+}
+
+// clipboard-request: id, selection, target
+void clipRequest(const XwValue *p)
+{
+    long long id = xwInt(xwItem(p, 1), 0);
+    int sel = selByName(xwItem(p, 2));
+    std::string target = str(xwItem(p, 3));
+    if (sel < 0)
+        return;
+    if (!selWanted[sel] || target.empty() || target.size() > 200) {
+        XwBuf *b = conn.begin("clipboard-contents-none");
+        xwPutInt(b, id);
+        xwPutStr(b, selName[sel]);
+        conn.send();
+        return;
+    }
+    ClipFetch f;
+    f.id = id;
+    f.sel = sel;
+    f.target = XInternAtom(dpy, target.c_str(), False);
+    clipFetches.push_back(std::move(f));
+    clipStartFetch();
+}
+
+// read our property, deleting it; false if there is none
+bool clipReadProp(Atom &type, int &format, std::vector<uint8_t> &out)
+{
+    unsigned char *data = nullptr;
+    unsigned long n = 0, after = 0;
+    out.clear();
+    if (XGetWindowProperty(dpy, selWin, aXvSel, 0, (long)(CLIP_MAX / 4), True, AnyPropertyType, &type, &format, &n,
+                           &after, &data) != Success || type == None) {
+        if (data)
+            XFree(data);
+        return false;
+    }
+    size_t unit = format == 32 ? sizeof(long) : (size_t)format / 8;
+    if (data && unit)
+        out.assign(data, data + n * unit);
+    XFree(data);
+    return true;
+}
+
+// the owner here says the contents are on our window, or that there are none
+void clipNotified(XSelectionEvent &ev)
+{
+    if (clipFetches.empty())
+        return;
+    ClipFetch &f = clipFetches.front();
+    if (!f.started || f.incr || ev.selection != selAtom[f.sel] || ev.target != f.target)
+        return;
+    Atom type;
+    int format;
+    std::vector<uint8_t> data;
+    if (ev.property == None || !clipReadProp(type, format, data)) {
+        clipFinish(false, None, 8, nullptr, 0);
+        return;
+    }
+    if (type == aIncr) {
+        // in parts, each put there once we have taken the one before
+        f.incr = true;
+        f.deadline = nowMs() + CLIP_WAIT_MS;
+        return;
+    }
+    clipFinish(true, type, format, data.data(), data.size());
+}
+
+void clipPropertyNotify(XPropertyEvent &ev)
+{
+    if (ev.atom != aXvSel || ev.state != PropertyNewValue || clipFetches.empty() || !clipFetches.front().incr)
+        return;
+    ClipFetch &f = clipFetches.front();
+    Atom type;
+    int format;
+    std::vector<uint8_t> part;
+    if (!clipReadProp(type, format, part))
+        return;
+    if (part.empty()) {
+        std::vector<uint8_t> all = std::move(f.data);
+        clipFinish(f.format != 0, f.type, f.format ? f.format : 8, all.data(), all.size());
+        return;
+    }
+    if (f.data.size() + part.size() > CLIP_MAX || (f.format && f.format != format)) {
+        clipFinish(false, None, 8, nullptr, 0);
+        return;
+    }
+    f.type = type;
+    f.format = format;
+    f.data.insert(f.data.end(), part.begin(), part.end());
+    f.deadline = nowMs() + CLIP_WAIT_MS;
+}
+
+void clipEvent(XEvent &ev)
+{
+    switch (ev.type) {
+    case SelectionRequest:
+        clipRequested(ev.xselectionrequest);
+        break;
+    case SelectionNotify:
+        clipNotified(ev.xselection);
+        break;
+    case SelectionClear: {
+        int sel = selIndex(ev.xselectionclear.selection);
+        if (sel >= 0)
+            selOurs[sel] = false;   // the new owner is seen by clipLookAtOwners
+        break;
+    }
+    case PropertyNotify:
+        clipPropertyNotify(ev.xproperty);
+        break;
+    }
+}
+
+// nobody waits for ever
+void clipExpire()
+{
+    long long now = nowMs();
+    for (auto it = clipWaits.begin(); it != clipWaits.end();) {
+        if (now >= it->second.deadline) {
+            clipNotify(it->second.requestor, it->second.sel, it->second.target, None, it->second.time);
+            it = clipWaits.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!clipFetches.empty() && clipFetches.front().started && now >= clipFetches.front().deadline)
+        clipFinish(false, None, 8, nullptr, 0);
+}
+
+// the server's hello: does it do clipboards, which ones
+void clipHello(const XwValue *caps)
+{
+    const XwValue *c = xwGet(caps, "clipboard");
+    clipOn = clipboardWanted && c &&
+             ((c->type == XW_DICT && c->first && xwBool(xwGet(c, "enabled"), 1)) ||
+              (c->type != XW_DICT && xwBool(c, 0)));
+    std::string direction = c && c->type == XW_DICT ? str(xwGet(c, "direction")) : "";
+    if (direction == "disabled")
+        clipOn = false;
+    const XwValue *sels = c && c->type == XW_DICT ? xwGet(c, "selections") : nullptr;
+    for (int i = 0; i < NSEL; i++) {
+        selWanted[i] = clipOn && (!sels || sels->type != XW_LIST || xwListHas(sels, selName[i]));
+        selOwner[i] = None;
+    }
+    // what programs here hold now is news for the server too
+    clipLookAtOwners(true);
+}
+
+// the session is over: what we held for the server is gone with it
+void clipEnd()
+{
+    for (auto &it : clipWaits)
+        clipNotify(it.second.requestor, it.second.sel, it.second.target, None, it.second.time);
+    clipWaits.clear();
+    clipFetches.clear();
+    for (int i = 0; i < NSEL; i++) {
+        if (selOurs[i] && XGetSelectionOwner(dpy, selAtom[i]) == selWin)
+            XSetSelectionOwner(dpy, selAtom[i], None, CurrentTime);
+        selOurs[i] = false;
+        selTargets[i].clear();
+        selWanted[i] = false;
+    }
+    clipOn = false;
+}
+
+// clipboard packets; false if it is not one
+bool clipPacket(const XwValue *p)
+{
+    const XwValue *type = xwItem(p, 0);
+    if (xwIsStr(type, "clipboard-token")) {
+        int sel = selByName(xwItem(p, 1));
+        const XwValue *claim = xwItem(p, 8);
+        if (sel >= 0 && clipOn && selWanted[sel] && (!claim || xwBool(claim, 1)))
+            clipClaim(sel, xwItem(p, 2));
+    } else if (xwIsStr(type, "clipboard-request")) {
+        clipRequest(p);
+    } else if (xwIsStr(type, "clipboard-contents")) {
+        clipContents(p);
+    } else if (xwIsStr(type, "clipboard-contents-none")) {
+        clipNoContents(xwInt(xwItem(p, 1), 0));
+    } else if (xwIsStr(type, "clipboard-enable-selections")) {
+        for (int i = 0; i < NSEL; i++)
+            selWanted[i] = clipOn && xwListHas(xwItem(p, 1), selName[i]);
+    } else if (xwIsStr(type, "set-clipboard-enabled")) {
+        clipOn = clipboardWanted && xwBool(xwItem(p, 1), 0);
+        for (int i = 0; i < NSEL; i++)
+            selWanted[i] = clipOn;
+    } else if (xwIsStr(type, "clipboard-pending-requests")) {
+        // a progress report: nothing to do
+    } else {
+        return false;
+    }
+    return true;
+}
+
 void sendHello()
 {
     char host[256] = "";
@@ -723,8 +1253,14 @@ void sendHello()
     xwPutStr(b, "compressors");
     xwListOpen(b);
     xwPutStr(b, "lz4");
+#ifdef XV_BROTLI
+    xwPutStr(b, "brotli");
+#endif
     xwPutStr(b, "none");
     xwClose(b);
+#ifdef XV_BROTLI
+    xwKeyBool(b, "brotli", 1);
+#endif
     xwPutStr(b, "lz4");
     xwDictOpen(b);
     xwKeyBool(b, "", 1);
@@ -741,7 +1277,26 @@ void sendHello()
     xwPutStr(b, "png");
     xwClose(b);
     xwClose(b);
-    xwKeyBool(b, "clipboard", 0);
+    if (clipboardWanted) {
+        xwPutStr(b, "clipboard");
+        xwDictOpen(b);
+        xwKeyBool(b, "enabled", 1);
+        xwKeyBool(b, "notifications", 0);
+        xwKeyBool(b, "greedy", 0);
+        xwPutStr(b, "selections");
+        xwListOpen(b);
+        for (const char *n : selName)
+            xwPutStr(b, n);
+        xwClose(b);
+        xwPutStr(b, "preferred-targets");
+        xwListOpen(b);
+        for (const char *t : {"UTF8_STRING", "TEXT", "STRING", "text/plain;charset=utf-8", "text/plain"})
+            xwPutStr(b, t);
+        xwClose(b);
+        xwClose(b);
+    } else {
+        xwKeyBool(b, "clipboard", 0);
+    }
     xwKeyBool(b, "notifications", 0);
     xwKeyBool(b, "share", 0);
     // A stock server builds its side of the connection from what the hello
@@ -824,6 +1379,7 @@ bool handlePacket(const XwValue *p, std::string &why)
         serverVersion = str(xwGet(caps, "version"));
         relativePointer = xwBool(xwGet(caps, "pointer.relative"), 0);
         newPointerPackets = xwListHas(xwGet(caps, "packet-types"), "pointer-button");
+        clipHello(caps);
         std::string mode = str(xwGet(caps, "server.mode"));
         std::string name = str(xwGet(caps, "session_name"));
         say("connected to %s%s%s (protocol %s)", mode.empty() ? "a server" : mode.c_str(),
@@ -862,6 +1418,8 @@ bool handlePacket(const XwValue *p, std::string &why)
         conn.send();
     } else if (xwIsStr(type, "ping_echo")) {
         lastEcho = nowMs();
+    } else if (clipPacket(p)) {
+        // done
     } else if (xwIsStr(type, "disconnect")) {
         why = "the server disconnected:";
         for (const XwValue *v = type->next; v; v = v->next)
@@ -923,6 +1481,10 @@ void handleConfigure(Win &w, XConfigureEvent &ev)
 
 void handleXEvent(XEvent &ev)
 {
+    if (ev.xany.window == selWin && selWin != None) {
+        clipEvent(ev);
+        return;
+    }
     Win *w = findXid(ev.xany.window);
     if (!w)
         return;
@@ -1035,6 +1597,7 @@ int session(std::string &why)
     focusDirty = false;
     motionPending = false;
     lastPingSent = lastEcho = nowMs();
+    clipEnd();
     sendHello();
 
     int xfd = ConnectionNumber(dpy);
@@ -1080,7 +1643,7 @@ int session(std::string &why)
             fds[0].events = POLLIN;
             fds[1].fd = conn.readFd();
             fds[1].events = POLLIN | (conn.wantWrite() ? POLLOUT : 0);
-            int rc = poll(fds, 2, 1000);
+            int rc = poll(fds, 2, clipOn ? 200 : 1000);
             if (rc < 0 && errno != EINTR) {
                 why = std::string("poll: ") + strerror(errno);
                 return 2;
@@ -1095,6 +1658,10 @@ int session(std::string &why)
             XEvent ev;
             XNextEvent(dpy, &ev);
             handleXEvent(ev);
+        }
+        if (helloDone) {
+            clipLookAtOwners(false);
+            clipExpire();
         }
 
         if (!conn.readSome(err)) {
@@ -1137,6 +1704,7 @@ void usage()
           "                           the socket, or else xpra _proxy :%d)\n"
           "  --jpeg                   let the server send lossy pictures (for slow links)\n"
           "  --show-desktop           show the session's desktop background window too\n"
+          "  --no-clipboard           do not share the clipboard (CLIPBOARD, PRIMARY)\n"
           "  --no-reconnect           exit when the connection is lost\n"
           "  -v, --verbose            say what is going on\n"
           "  --packets                name every packet received\n"
@@ -1162,12 +1730,18 @@ int main(int argc, char **argv)
             allowJpeg = true;
         else if (a == "--show-desktop")
             showDesktop = true;
+        else if (a == "--no-clipboard")
+            clipboardWanted = false;
         else if (a.compare(0, 6, "--ssh=") == 0)
             sshCommand = a.substr(6);
         else if (a.compare(0, 17, "--remote-command=") == 0)
             remoteCommand = a.substr(17);
         else if (a == "--version") {
-            puts("xpra-view 0.1 (xpra protocol " XV_PROTOCOL_VERSION ")");
+#ifdef XV_BROTLI
+            puts("xpra-view 0.2 (xpra protocol " XV_PROTOCOL_VERSION "; brotli)");
+#else
+            puts("xpra-view 0.2 (xpra protocol " XV_PROTOCOL_VERSION "; no brotli: large pastes from stock servers fail)");
+#endif
             return 0;
         } else if (a == "-h" || a == "--help") {
             usage();
@@ -1229,6 +1803,7 @@ int main(int argc, char **argv)
     aNetWmPid = XInternAtom(dpy, "_NET_WM_PID", False);
     aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
     aWmClientMachine = XInternAtom(dpy, "WM_CLIENT_MACHINE", False);
+    clipSetup();
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1252,6 +1827,7 @@ int main(int argc, char **argv)
             bool was = helloDone;
             everConnected = everConnected || was;
             destroyAll();
+            clipEnd();
             XFlush(dpy);
             conn.close();
             if (rc == 0)

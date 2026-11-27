@@ -67,6 +67,7 @@ private:
     std::vector<uint8_t> plain;
     std::vector<uint8_t> chunk[XW_MAX_CHUNKS];
     bool haveChunk[XW_MAX_CHUNKS];
+    bool lostChunk[XW_MAX_CHUNKS];  // came compressed in a way we cannot read
     int nChunks;
     bool started = false;       // the first packet header has been seen
     size_t skipped = 0;         // bytes stepped over looking for it

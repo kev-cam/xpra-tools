@@ -21,9 +21,9 @@ It attaches to
     sudo make install    # /usr/local/bin/xpra-view and its manual page
 
 It needs a C++17 compiler and the headers of libX11, libXrender, libpng,
-libjpeg and zlib. On Debian:
+libjpeg and zlib, and libbrotli if it is there. On Debian:
 
-    sudo apt install g++ libx11-dev libxrender-dev libpng-dev libjpeg-dev zlib1g-dev
+    sudo apt install g++ libx11-dev libxrender-dev libpng-dev libjpeg-dev zlib1g-dev libbrotli-dev
 
 ## Use
 
@@ -42,7 +42,7 @@ machine that only runs TightVNC's `Xvnc -xpra` needs no xpra at all.
     xpra-view --remote-command='socat - UNIX-CONNECT:/path/to/socket' ssh://nas3/1
 
 Options: `--jpeg` (allow lossy pictures, for slow links), `--show-desktop`,
-`--no-reconnect`, `--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`,
+`--no-clipboard`, `--no-reconnect`, `--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`,
 `--packets`. The manual
 page (`xpra-view.1`) has the details.
 
@@ -58,6 +58,12 @@ page (`xpra-view.1`) has the details.
   the background is not shown unless `--show-desktop` is given, and panels
   are ordinary windows.
 - Keyboard, pointer, wheel, focus, the pointer's shape, the bell.
+- The clipboard: CLIPBOARD and PRIMARY, both ways. Copy in a remote window
+  and paste here, or the other way round; contents travel only when
+  something is pasted, large ones included (up to 16 MB). `--no-clipboard`
+  turns it off. A stock server compresses large contents with brotli, so
+  build with libbrotli-dev (`--version` says whether it is in); without it,
+  only those large pastes from a stock server fail.
 - Pictures: raw pixels (with lz4 or zlib) and PNG, which are exact, and
   JPEG with `--jpeg`.
 - Reconnects every two seconds after a lost connection. A server that ends
@@ -65,7 +71,7 @@ page (`xpra-view.1`) has the details.
 
 ## What it does not do
 
-No clipboard, sound, notifications, system tray, printing or file transfer,
+No sound, notifications, system tray, printing or file transfer,
 and no video encodings. No password or encryption on `tcp://`: use ssh.
 The display needs a 24 bit true colour default visual.
 
