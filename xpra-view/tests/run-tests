@@ -28,6 +28,7 @@ import random
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -47,6 +48,45 @@ FONT_DIRS = ["/usr/share/fonts/X11/misc", "/usr/share/fonts/X11/75dpi", "/usr/sh
 
 class Skip(Exception):
     pass
+
+
+class Stopped(BaseException):
+    """A signal came to stop the run (SIGINT, SIGTERM, SIGHUP)."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+# The signal that is to stop the run, and whether it may interrupt what is
+# being done now (a test, but for the moments in steady blocks).
+HALT = {"signal": None, "test": False}
+
+
+class steady:
+    """A block a signal does not cut short: starting a process and keeping
+    hold of it, so that whatever is started is known and can be stopped.  A
+    signal that comes meanwhile interrupts the test right after it."""
+
+    def __enter__(self):
+        self.was = HALT["test"]
+        HALT["test"] = False
+
+    def __exit__(self, kind, value, tb):
+        if self.was and HALT["signal"] and kind is None:
+            raise Stopped(HALT["signal"])
+        HALT["test"] = self.was
+
+
+def end_by(signum):
+    """End the run as the signal would have ended it, now that what the tests
+    started is gone, so that whatever ran it sees that."""
+    sys.stdout.flush()
+    print("run-tests: stopped by %s" % signal.Signals(signum).name, file=sys.stderr)
+    sys.stderr.flush()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    sys.exit(128 + signum)
 
 
 def need(*programs):
@@ -105,28 +145,78 @@ def stop(proc, group=False):
             pass
 
 
+def lock_holder(n):
+    """The pid in display n's lock file: the X server that has the display."""
+    try:
+        with open("/tmp/.X%d-lock" % n) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def holds(proc, n):
+    """Whether proc, an X server a test started, runs and has display n.
+    free_display() keeps nothing for the test, and another run can take the
+    number first: only the lock tells whose the display is."""
+    return proc is not None and proc.poll() is None and lock_holder(n) == proc.pid
+
+
+def parent(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def started(pid):
+    """When a process started, in clock ticks since boot; 0 if it has gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def sweep_display(n):
-    """End what a stock xpra server can leave behind for display n when it
-    goes: its Xvfb, the helpers it started (ibus), its session directory.
-    The number was free when the test took it, so all of it is the test's."""
+    """End the programs on display n, but for its X server: what the tests ran
+    there and what those started for themselves (a stock xpra server's
+    ibus-daemon, a D-Bus session and what that starts, a window manager's
+    D-Bus session), all of which have DISPLAY=:n; and take away the xpra
+    session directory.  Only while the display is the test's, its own server
+    holding the lock, and only what started since that server did: that was
+    started on the test's display, while one left from an earlier server on
+    the number (a nohup'd job, say) was not."""
     uid = os.getuid()
-    name, mark = b"Xvfb-for-Xpra-%d" % n, b"DISPLAY=:%d" % n
+    mark = b"DISPLAY=:%d" % n
+    server = lock_holder(n)
+    since = started(server)
+    if not since:
+        return
 
     def found():
         pids = []
         for pid in os.listdir("/proc"):
-            if not pid.isdigit() or int(pid) == os.getpid():
+            if not pid.isdigit() or int(pid) in (os.getpid(), server):
                 continue
             try:
                 if os.stat("/proc/" + pid).st_uid != uid:
                     continue
-                with open("/proc/%s/cmdline" % pid, "rb") as f:
-                    argv = f.read().split(b"\0")
                 with open("/proc/%s/environ" % pid, "rb") as f:
                     env = f.read().split(b"\0")
             except OSError:
                 continue
-            if argv[0] == name or mark in env:
+            if mark in env and started(int(pid)) >= since:
                 pids.append(int(pid))
         return pids
 
@@ -141,7 +231,68 @@ def sweep_display(n):
             break
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % uid
     shutil.rmtree(os.path.join(runtime, "xpra", str(n)), ignore_errors=True)
-    return pids
+
+
+IBUS_SOCKET = "IBUS_ADDRESS=unix:path="
+
+
+def machine_id():
+    """This machine's id, read where D-Bus and IBus read it."""
+    for path in ("/var/lib/dbus/machine-id", "/etc/machine-id"):
+        try:
+            with open(path) as f:
+                mid = f.read().strip()
+        except OSError:
+            continue
+        if len(mid) == 32:
+            return mid
+    return ""
+
+
+def forget_daemons(n):
+    """Take away the files that name display n's own D-Bus and IBus daemons
+    once those have gone, which nothing else does; they would pile up, three
+    for every stock server.  ~/.dbus/session-bus/MACHINE-n is written when a
+    program on a display with no D-Bus session starts one (the ibus-daemon a
+    stock xpra server starts, a window manager), ~/.config/ibus/bus/
+    MACHINE-unix-n by that ibus-daemon, which keeps its socket in
+    ~/.cache/ibus.  MACHINE is this machine's id: a home shared with other
+    machines holds theirs as well.  A file whose daemon still runs stays,
+    whoever's it is, so this can be done at any time."""
+    mid = machine_id()
+    if not mid:
+        return
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    sockets = os.path.realpath(os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"),
+                                            "ibus"))
+    for path in (os.path.join(home, ".dbus", "session-bus", "%s-%d" % (mid, n)),
+                 os.path.join(config, "ibus", "bus", "%s-unix-%d" % (mid, n))):
+        pid, sock = 0, ""
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    key, _, value = line.strip().partition("=")
+                    if key in ("DBUS_SESSION_BUS_PID", "IBUS_DAEMON_PID") and value.isdigit():
+                        pid = int(value)
+                    elif line.startswith(IBUS_SOCKET):
+                        sock = line.strip()[len(IBUS_SOCKET):].split(",")[0]
+        except OSError:
+            continue
+        if not pid or running(pid):
+            continue
+        # the socket goes only if it is one, of ours, where ibus keeps them
+        if sock and os.path.dirname(os.path.realpath(sock)) == sockets:
+            try:
+                st = os.lstat(sock)
+                if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
+                    os.unlink(sock)
+            except OSError:
+                pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def xwd(env, window=None):
@@ -221,35 +372,43 @@ class ClientDisplay(XDisplay):
 
     def __init__(self, workdir, wm=False):
         need("Xvfb", "xdotool", "xwd", "xwininfo")
-        wm_cmd = None
+        self.wm_cmd = None
         if wm:
-            wm_cmd = next((list(c) for c in self.WMS if shutil.which(c[0])), None)
-            if not wm_cmd:
+            self.wm_cmd = next((list(c) for c in self.WMS if shutil.which(c[0])), None)
+            if not self.wm_cmd:
                 raise Skip("no window manager installed (marco, metacity, openbox, xfwm4, twm)")
-        self.wm = None
+        self.wm = self.client = self.proc = None
+        self.stopped = False
         self.n = free_display()
         self.dir = workdir
-        self.client = None
         self.log = os.path.join(workdir, "xpra-view.log")
-        self.xvfb_log = open(os.path.join(workdir, "xvfb.log"), "ab")
-        # -noreset: the display stays as it is when its last client leaves
-        self.proc = subprocess.Popen(["Xvfb", ":%d" % self.n, "-screen", "0", "2200x1400x24", "-nolisten", "tcp",
-                                      "-noreset"], stdout=self.xvfb_log, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL)
+
+    def start(self):
+        forget_daemons(self.n)      # what an earlier run left for the number
+        self.xvfb_log = open(os.path.join(self.dir, "xvfb.log"), "ab")
+        # -noreset: the display stays as it is when its last client leaves.
+        # Like everything the tests start, in a session of its own: Ctrl-C at
+        # the terminal, a timeout or a hangup reaches only run-tests, which
+        # then stops it in order.
+        with steady():
+            self.proc = subprocess.Popen(["Xvfb", ":%d" % self.n, "-screen", "0", "2200x1400x24", "-nolisten", "tcp",
+                                          "-noreset"], stdout=self.xvfb_log, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, start_new_session=True)
 
         def ready():
             return self.proc.poll() is not None or (
-                os.path.exists("/tmp/.X11-unix/X%d" % self.n) and
+                holds(self.proc, self.n) and os.path.exists("/tmp/.X11-unix/X%d" % self.n) and
                 subprocess.run(["xwininfo", "-root"], env=self.env(), capture_output=True, timeout=20).returncode == 0)
 
-        expect(wait_for(ready, 10) and self.proc.poll() is None,
+        expect(wait_for(ready, 10) and holds(self.proc, self.n),
                "Xvfb :%d did not start (see %s)" % (self.n, self.xvfb_log.name))
-        if wm_cmd:
-            self.wm = subprocess.Popen(wm_cmd, env=self.env(), stdin=subprocess.DEVNULL,
-                                       stdout=open(os.path.join(workdir, "wm.log"), "ab"),
-                                       stderr=subprocess.STDOUT)
+        if self.wm_cmd:
+            with steady():
+                self.wm = subprocess.Popen(self.wm_cmd, env=self.env(), stdin=subprocess.DEVNULL,
+                                           stdout=open(os.path.join(self.dir, "wm.log"), "ab"),
+                                           stderr=subprocess.STDOUT, start_new_session=True)
             time.sleep(1.0)
-            expect(self.wm.poll() is None, "%s does not start" % wm_cmd[0])
+            expect(self.wm.poll() is None, "%s does not start" % self.wm_cmd[0])
 
     def env(self):
         e = dict(os.environ, DISPLAY=":%d" % self.n)
@@ -259,9 +418,10 @@ class ClientDisplay(XDisplay):
 
     def attach(self, binary, target, *options, env=None):
         self.logfile = open(self.log, "ab")
-        self.client = subprocess.Popen([binary, "-v"] + list(options) + [target], env=dict(self.env(), **(env or {})),
-                                       stdout=self.logfile, stderr=subprocess.STDOUT,
-                                       stdin=subprocess.DEVNULL)
+        with steady():
+            self.client = subprocess.Popen([binary, "-v"] + list(options) + [target],
+                                           env=dict(self.env(), **(env or {})), stdout=self.logfile,
+                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         return self.client
 
     def client_log(self):
@@ -288,9 +448,16 @@ class ClientDisplay(XDisplay):
         self.xdo("type", "--delay", "25", text)
 
     def stop(self):
+        """Once, though a test may stop a display itself before the end does."""
+        if self.stopped:
+            return
         stop(self.client)
         stop(self.wm)
+        if holds(self.proc, self.n):
+            sweep_display(self.n)
         stop(self.proc)
+        forget_daemons(self.n)
+        self.stopped = True
 
 
 class TightServer(XDisplay):
@@ -320,17 +487,31 @@ class TightServer(XDisplay):
                     struct.pack("!H", 16) + os.urandom(16))
         os.chmod(self.auth, 0o600)
         self.apps = []
-        self.start()
+        self.proc = None
+        self.stopped = False
 
-    def start(self):
+    def start(self, unix_socket=False):
+        """Start the server, or start it again on the same display and ports.
+        With unix_socket, Xpra clients reach it through ~/.xpra/HOST-DISPLAY
+        instead of a TCP port."""
+        forget_daemons(self.n)
         fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
         self.logfile = open(os.path.join(self.dir, "xvnc.log"), "ab")
-        self.proc = subprocess.Popen(
-            [self.xvnc, ":%d" % self.n, "-auth", self.auth, "-nolisten", "tcp", "-localhost",
-             "-geometry", "2000x1300", "-depth", "24", "-rfbport", str(self.rfb_port),
-             "-xpraport", str(self.xpra_port)] + (["-fp", fonts] if fonts else []),
-            stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.dir)
-        expect(wait_for(lambda: os.path.exists("/tmp/.X11-unix/X%d" % self.n), 8), "Xvnc did not start")
+        with steady():
+            self.proc = subprocess.Popen(
+                [self.xvnc, ":%d" % self.n, "-auth", self.auth, "-nolisten", "tcp", "-localhost",
+                 "-geometry", "1200x900" if unix_socket else "2000x1300", "-depth", "24",
+                 "-rfbport", str(self.rfb_port)] +
+                (["-xpra"] if unix_socket else ["-xpraport", str(self.xpra_port)]) +
+                (["-fp", fonts] if fonts else []),
+                stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.dir,
+                start_new_session=True)
+
+        def ready():
+            return holds(self.proc, self.n) and os.path.exists("/tmp/.X11-unix/X%d" % self.n)
+
+        wait_for(lambda: self.proc.poll() is not None or ready(), 8)
+        expect(ready(), "Xvnc did not start (see %s)" % self.logfile.name)
         time.sleep(0.3)
 
     def target(self):
@@ -342,9 +523,10 @@ class TightServer(XDisplay):
         return e
 
     def run(self, *argv):
-        p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
-        self.apps.append(p)
+        with steady():
+            p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
+            self.apps.append(p)
         return p
 
     def picture(self, wid):
@@ -353,9 +535,15 @@ class TightServer(XDisplay):
         return crop(rfb_grab(self.rfb_port), x, y, w, h)
 
     def stop(self):
+        if self.stopped:
+            return
         for p in self.apps:
             stop(p, group=True)
+        if holds(self.proc, self.n):
+            sweep_display(self.n)
         stop(self.proc)
+        forget_daemons(self.n)
+        self.stopped = True
 
 
 class StockServer(XDisplay):
@@ -368,48 +556,80 @@ class StockServer(XDisplay):
         self.n = free_display()
         self.port = free_port()
         self.apps = []
+        self.proc = None
+        self.xvfb = 0           # the Xvfb the server starts, once seen holding the display
+        self.runtime = None
+        self.stopped = False
         # an authority file of its own: the server writes its display's
         # cookie there, not into ~/.Xauthority, where it would stay
         self.auth = os.path.join(workdir, "server-xauth")
         open(self.auth, "ab").close()
         os.chmod(self.auth, 0o600)
+
+    def start(self):
         # and a runtime directory of its own: without XDG_RUNTIME_DIR, xpra
         # (7.0) puts its session directory in /tmp/xpra and does not always
         # take it away, leaving /tmp/xpra owned by whoever ran the tests,
         # in the way of everyone else on the machine.  Directly in /tmp,
         # whatever TMPDIR says: the session's socket goes three levels down,
         # and a unix socket's path has room for 107 bytes.
-        self.runtime = tempfile.mkdtemp(prefix="xv-run-", dir="/tmp")
-        self.proc = None
-        try:
-            self.logfile = open(os.path.join(workdir, "xpra-server.log"), "ab")
+        with steady():
+            self.runtime = tempfile.mkdtemp(prefix="xv-run-", dir="/tmp")
+        forget_daemons(self.n)
+        self.logfile = open(os.path.join(self.dir, "xpra-server.log"), "ab")
+        # --use-display=no: its own Xvfb, always; by default it would take a
+        # display it finds already there (another run's, that took the number
+        # first) and start its helpers on that
+        with steady():
             self.proc = subprocess.Popen(
-                ["xpra", "seamless", ":%d" % self.n, "--daemon=no", "--bind-tcp=127.0.0.1:%d" % self.port,
+                ["xpra", "seamless", ":%d" % self.n, "--use-display=no", "--daemon=no",
+                 "--bind-tcp=127.0.0.1:%d" % self.port,
                  "--mdns=no", "--notifications=no", "--pulseaudio=no", "--audio=no", "--dbus=no",
                  "--dbus-launch=no", "--webcam=no", "--printing=no", "--file-transfer=no", "--html=off",
                  "--systemd-run=no", "--start-new-commands=no", "--exit-with-children=no"],
-                stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=workdir,
+                stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.dir,
                 env=dict(os.environ, XAUTHORITY=self.auth, XDG_RUNTIME_DIR=self.runtime), start_new_session=True)
 
-            def ready():
-                if self.proc.poll() is not None:
-                    return True
-                try:
-                    socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
-                    return True
-                except OSError:
-                    return False
-
-            wait_for(ready, 40, 0.3)
+        def ready():
             if self.proc.poll() is not None:
-                raise Skip("the xpra server does not start here (see %s)" % self.logfile.name)
-            time.sleep(1.0)
-        except BaseException:
-            # not started: nobody will call stop(), so what it left goes now
-            stop(self.proc, group=True)
-            sweep_display(self.n)
-            shutil.rmtree(self.runtime, ignore_errors=True)
-            raise
+                return True
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+                return True
+            except OSError:
+                return False
+
+        def has_it():
+            self.xvfb = self.xvfb or self.display_server()
+            return self.proc.poll() is not None or self.xvfb
+
+        wait_for(ready, 40, 0.3)
+        wait_for(has_it, 20)
+        if self.proc.poll() is not None:
+            expect(self.xvfb or not lock_holder(self.n),
+                   "display :%d was taken by another X server first (see %s)" % (self.n, self.logfile.name))
+            raise Skip("the xpra server does not start here (see %s)" % self.logfile.name)
+        expect(self.xvfb, "the xpra server did not get display :%d (see %s)" % (self.n, self.logfile.name))
+        time.sleep(1.0)
+
+    def display_server(self):
+        """The display's X server, if it is the one this server started: its
+        Xvfb (Xvfb-for-Xpra-N, in a session of its own), whose pid it writes
+        to the session directory in the test's runtime directory, where
+        nothing else writes.  That tells even once the server has gone."""
+        pid = lock_holder(self.n)
+        try:
+            with open(os.path.join(self.runtime, "xpra", str(self.n), "xvfb.pid")) as f:
+                mine = int(f.read().strip())
+        except (OSError, TypeError, ValueError):
+            mine = 0
+        if pid and pid == mine:
+            return pid
+        # a server that does not write it: its child
+        return pid if pid and self.proc is not None and parent(pid) == self.proc.pid else 0
+
+    def has_display(self):
+        return bool(self.xvfb) and lock_holder(self.n) == self.xvfb and running(self.xvfb)
 
     def target(self):
         return "tcp://127.0.0.1:%d/" % self.port
@@ -420,26 +640,43 @@ class StockServer(XDisplay):
         return e
 
     def run(self, *argv):
-        p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
-        self.apps.append(p)
+        with steady():
+            p = subprocess.Popen(list(argv), env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, cwd=self.dir, start_new_session=True)
+            self.apps.append(p)
         return p
 
     def picture(self, wid):
         return xwd(self.env(), wid)
 
     def stop(self):
+        if self.stopped:
+            return
         for p in self.apps:
             stop(p, group=True)
-        try:
-            subprocess.run(["xpra", "stop", ":%d" % self.n], capture_output=True, timeout=30,
-                           env=dict(self.env(), XDG_RUNTIME_DIR=self.runtime))
-        except subprocess.TimeoutExpired:
-            pass
+        if not self.xvfb:
+            self.xvfb = self.display_server()       # got there after the test stopped waiting
+        # the helpers it started (ibus), while nothing else can be on the display
+        if self.has_display():
+            sweep_display(self.n)
+        # SIGTERM, which it takes as "stop", to its own process group: not
+        # "xpra stop :N", which asks whatever server has display N, maybe
+        # another run's when this one never got it
         stop(self.proc, group=True)
-        # the server does not always take its Xvfb and its helpers with it
-        sweep_display(self.n)
-        shutil.rmtree(self.runtime, ignore_errors=True)
+        # the server does not always take its Xvfb with it
+        if self.has_display():
+            sweep_display(self.n)
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(self.xvfb, sig)
+                except OSError:
+                    break
+                if wait_for(lambda: not running(self.xvfb), 5):
+                    break
+        forget_daemons(self.n)
+        if self.runtime:
+            shutil.rmtree(self.runtime, ignore_errors=True)
+        self.stopped = True
 
 
 SERVERS = {"tightvnc": TightServer, "stock": StockServer}
@@ -1013,13 +1250,7 @@ def with_socket(srv):
     relay at "the far end" looks for it, ~/.xpra/HOST-DISPLAY."""
     stop(srv.proc)
     time.sleep(0.5)
-    fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
-    srv.proc = subprocess.Popen(
-        [srv.xvnc, ":%d" % srv.n, "-auth", srv.auth, "-nolisten", "tcp", "-localhost", "-geometry", "1200x900",
-         "-depth", "24", "-rfbport", str(srv.rfb_port), "-xpra"] + (["-fp", fonts] if fonts else []),
-        stdout=srv.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=srv.dir)
-    expect(wait_for(lambda: os.path.exists("/tmp/.X11-unix/X%d" % srv.n), 8), "Xvnc did not start")
-    time.sleep(0.3)
+    srv.start(unix_socket=True)
 
 
 def test_relay(ctx):
@@ -1369,14 +1600,18 @@ class Context:
         self.client, self.dir, self.kind = client, workdir, kind
         self.things = []
 
+    # each is known before it starts, so that what it starts goes with the
+    # test even if starting fails part way
     def server(self):
         srv = SERVERS[self.kind](self.dir)
         self.things.append(srv)
+        srv.start()
         return srv
 
     def display(self, wm=False):
         cli = ClientDisplay(self.dir, wm)
         self.things.append(cli)
+        cli.start()
         return cli
 
     def stop(self):
@@ -1419,21 +1654,56 @@ def main(argv):
     if not os.access(client, os.X_OK):
         sys.exit("run-tests: %s is not there: build it first" % client)
 
+    if failures_file:
+        # it is written at the end: a run that does not get there leaves none
+        try:
+            os.unlink(failures_file)
+        except FileNotFoundError:
+            pass
+
+    # Ctrl-C, SIGTERM (a timeout) and SIGHUP (the session the run is in has
+    # gone) interrupt the test under way, which then stops its servers and
+    # displays like any test.  Anywhere else, while a test is being cleared
+    # away or between two, a signal waits for the next point where the run can
+    # end, and so does a second one.  The run then ends as the signal would
+    # have ended it.  A signal that was ignored when the run started (nohup)
+    # stays ignored.
+    def on_signal(signum, frame):
+        if HALT["signal"] is None:
+            HALT["signal"] = signum
+            if HALT["test"]:
+                HALT["test"] = False
+                raise Stopped(signum)
+
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, on_signal)
+
     outdir = os.path.join(HERE, "out")
     os.makedirs(outdir, exist_ok=True)
-    failed, skipped, passed = [], [], []
+    failed, skipped, passed, stopped = [], [], [], []
     for name, fn, kind in wanted:
+        if HALT["signal"]:
+            break
         workdir = tempfile.mkdtemp(prefix=name + "-", dir=outdir)
         ctx = Context(client, workdir, kind)
         t0 = time.monotonic()
         result, detail = "ok", ""
         try:
-            fn(ctx)
+            try:
+                HALT["test"] = True
+                if HALT["signal"]:
+                    raise Stopped(HALT["signal"])
+                fn(ctx)
+            finally:
+                HALT["test"] = False    # before anything below: no signal raises there
         except Skip as e:
             result, detail = "skipped", str(e)
         except Exception as e:      # a failed test, whatever it tripped over
             result = "FAILED"
             detail = str(e) if isinstance(e, AssertionError) else traceback.format_exc()
+        except Stopped as e:
+            result, detail = "stopped", "by " + signal.Signals(e.signum).name
         finally:
             ctx.stop()
         # a client built with a sanitizer: what it reported fails the test
@@ -1451,13 +1721,18 @@ def main(argv):
         print("%-24s %-8s %5.1fs  %s" % (name, result, time.monotonic() - t0,
                                          detail.strip().replace("\n", "\n" + " " * 41)))
         sys.stdout.flush()
-        {"ok": passed, "skipped": skipped, "FAILED": failed}[result].append(name)
-        if not keep and result != "FAILED":
+        {"ok": passed, "skipped": skipped, "FAILED": failed, "stopped": stopped}[result].append(name)
+        if not keep and result in ("ok", "skipped"):
             shutil.rmtree(workdir, ignore_errors=True)
 
-    print("%d passed, %d failed, %d skipped" % (len(passed), len(failed), len(skipped)))
+    print("%d passed, %d failed, %d skipped%s" % (len(passed), len(failed), len(skipped),
+                                                 ", %d stopped" % len(stopped) if stopped else ""))
     if failed:
         print("logs of the failed tests are under %s" % outdir)
+    elif stopped:
+        print("the stopped test's logs are under %s" % outdir)
+    if HALT["signal"]:
+        end_by(HALT["signal"])
     if failures_file:
         with open(failures_file, "w") as f:
             f.write("".join(n + "\n" for n in failed))

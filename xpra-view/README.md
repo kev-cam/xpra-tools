@@ -98,6 +98,21 @@ stock xpra server; a test whose server is not installed is skipped.
 `bad_server` feeds the client malformed and hostile packets from a fake
 server.
 
+What a test starts goes when it ends, whether it passes, fails or is
+stopped: its servers, displays and the programs on them, and the files that
+name a display's own D-Bus and IBus daemons, which those daemons leave
+behind (`~/.dbus/session-bus`, `~/.config/ibus/bus`, `~/.cache/ibus`). Only
+the test's own is touched: a display counts as the test's while its own
+server holds the display's lock, only what was started on it since then is
+ended, and a daemon's files go only once it has gone, so runs at the same
+time, or on other machines sharing the home, leave each other alone.
+Everything a test starts runs in a session of its own, so Ctrl-C, SIGTERM
+(a timeout) or SIGHUP reaches only `run-tests`: it stops the test under way,
+which is cleared away like any other, and the run then ends as the signal
+would have ended it. A signal ignored when the run started (nohup) stays
+ignored. The logs of a test that failed or was stopped stay under
+`tests/out`.
+
 To run them with a build that has AddressSanitizer in it:
 
     python3 tests/run-tests --client /path/to/asan/xpra-view
