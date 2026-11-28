@@ -24,6 +24,8 @@ server ("xpra seamless", "xpra start") or of TightVNC's
 .PP
 It is one process with one thread, written against Xlib; it needs no
 Python and no toolkit.
+When it connects it says to what on the standard error, naming a
+TightVNC server's release and build.
 When the connection is lost it closes its windows and tries again every
 two seconds until the server is back; when the server ends the session, or
 on a signal, it exits.
@@ -109,7 +111,14 @@ Say which windows come and go, and report X errors.
 Name every packet received, and describe every picture.
 .TP
 .B \-\-version
-Print the version and the protocol version spoken.
+Print the version, the commit it was built from (as "build 89c4a59"), and
+the protocol version spoken.
+After the commit, "\-dirty" means files in its source directory had
+changes not committed when it was built, and "\-unchecked" that git
+could not be asked about changes (the checkout belongs to another user
+than the one who built it, or git is missing), so the commit was read
+from .git; "unknown", that the sources were not a checkout git could tell
+about.
 .SH CLIPBOARD
 The CLIPBOARD and PRIMARY selections are shared with the session both
 ways: what is copied in one of its windows can be pasted here, and the

@@ -71,6 +71,13 @@ page (`xpra-view.1`) has the details.
   JPEG with `--jpeg`.
 - Reconnects every two seconds after a lost connection. A server that ends
   the session, or a signal, ends the client.
+- `--version` says which commit it was built from (`xpra-view 0.3 (build
+  89c4a59; ...)`; `-dirty` after it: files in `xpra-view/` had changes not
+  committed; `-unchecked`: git could not be asked about changes, because
+  the checkout belongs to another user than the one who built it or git
+  is missing, so the commit was read from `.git`; `unknown`: not built
+  from a checkout git could tell about). The line it prints when it
+  connects names a TightVNC server's release and build.
 
 ## What it does not do
 

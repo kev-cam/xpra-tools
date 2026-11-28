@@ -31,12 +31,23 @@ OBJS = xpra-view.o conn.o pixels.o xpra_wire.o
 SRCS = xpra-view.cc conn.cc pixels.cc xpra_wire.c
 HDRS = xv.h xpra_wire.h
 
+# The version, and the commit it is built from (build-id), for --version.
+# build-id.h is written again only when one of them changes, so that a
+# build with nothing new compiles nothing.
+VERSION = 0.3
+
 all: xpra-view
 
 xpra-view: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS) $(BROTLI_LIBS)
 
 xpra-view.o conn.o pixels.o: $(HDRS) Makefile
+xpra-view.o: build-id.h
+
+build-id.h: FORCE
+	@id=`sh ./build-id 2>/dev/null`; [ -n "$$id" ] || id=unknown; \
+	printf '#define XV_VERSION "%s"\n#define XV_BUILD "%s"\n' '$(VERSION)' "$$id" > build-id.h.new; \
+	if cmp -s build-id.h.new build-id.h; then rm -f build-id.h.new; else mv -f build-id.h.new build-id.h; fi
 
 %.o: %.cc
 	$(CXX) -std=c++17 $(PNG_CFLAGS) $(BROTLI_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
@@ -68,6 +79,12 @@ uninstall:
 	unlink $(DESTDIR)$(MANDIR)/xpra-view.1
 
 clean:
-	$(RM) $(OBJS) xpra-view
+	$(RM) $(OBJS) xpra-view build-id.h build-id.h.new
 
-.PHONY: all check install uninstall clean
+# A command, not an empty rule: smak drops an empty rule's target as a
+# prerequisite in a sub-make, and then never remakes build-id.h.  Phony, or
+# "make -t" would make a file of that name, and build-id.h never again.
+FORCE:
+	@:
+
+.PHONY: all check install uninstall clean FORCE

@@ -10,6 +10,7 @@
 // server has sent; exposures are answered from the pixmap.
 
 #include "xv.h"
+#include "build-id.h"   // XV_VERSION, XV_BUILD: written by the Makefile
 
 #include <errno.h>
 #include <poll.h>
@@ -1390,8 +1391,10 @@ bool handlePacket(const XwValue *p, std::string &why)
         clipHello(caps);
         std::string mode = str(xwGet(caps, "server.mode"));
         std::string name = str(xwGet(caps, "session_name"));
-        say("connected to %s%s%s (protocol %s)", mode.empty() ? "a server" : mode.c_str(),
-            name.empty() ? "" : " ", name.c_str(), serverVersion.c_str());
+        std::string tight = str(xwGet(caps, "tightvnc"));     // its release and build
+        say("connected to %s%s%s (%s%sprotocol %s)", mode.empty() ? "a server" : mode.c_str(),
+            name.empty() ? "" : " ", name.c_str(), tight.c_str(), tight.empty() ? "" : ", ",
+            serverVersion.c_str());
     } else if (xwIsStr(type, "new-window") || xwIsStr(type, "window-create")) {
         handleNewWindow(p, false);
     } else if (xwIsStr(type, "new-override-redirect")) {
@@ -1761,9 +1764,10 @@ int main(int argc, char **argv)
             remoteCommand = a.substr(17);
         else if (a == "--version") {
 #ifdef XV_BROTLI
-            puts("xpra-view 0.2 (xpra protocol " XV_PROTOCOL_VERSION "; brotli)");
+            puts("xpra-view " XV_VERSION " (build " XV_BUILD "; xpra protocol " XV_PROTOCOL_VERSION "; brotli)");
 #else
-            puts("xpra-view 0.2 (xpra protocol " XV_PROTOCOL_VERSION "; no brotli: large pastes from stock servers fail)");
+            puts("xpra-view " XV_VERSION " (build " XV_BUILD "; xpra protocol " XV_PROTOCOL_VERSION
+                 "; no brotli: large pastes from stock servers fail)");
 #endif
             return 0;
         } else if (a == "-h" || a == "--help") {

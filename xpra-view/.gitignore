@@ -1,4 +1,6 @@
 *.o
 /xpra-view
+/build-id.h
+/build-id.h.new
 /tests/out/
 __pycache__/

@@ -1268,6 +1268,33 @@ def test_backlog(ctx):
         lsock.close()
 
 
+def test_version(ctx):
+    """--version names the version and the commit built from; the connect line names a TightVNC server's release"""
+    r = subprocess.run([ctx.client, "--version"], capture_output=True, text=True, timeout=10)
+    head = "xpra-view 0.3 (build "
+    expect(r.returncode == 0 and r.stdout.startswith(head), "--version: %r" % r.stdout)
+    build = r.stdout[len(head):].split(";")[0]
+    sha, _, rest = build.partition("-")
+    expect(build == "unknown" or (len(sha) == 7 and all(c in "0123456789abcdef" for c in sha) and
+                                  rest in ("", "dirty", "unchecked")), "not a build: %r" % r.stdout)
+    top = os.path.dirname(HERE)
+    head_sha = subprocess.run(["git", "-C", top, "rev-parse", "--verify", "-q", "HEAD"],
+                              capture_output=True, text=True).stdout.strip() if shutil.which("git") else ""
+    if head_sha and os.path.realpath(ctx.client) == os.path.realpath(os.path.join(top, "xpra-view")):
+        # the tree's client, built from the commit git says the tree has
+        # (unless one has been made since: make builds it again)
+        expect(sha == head_sha[:7], "xpra-view says build %s, the tree is at %s: run make" % (build, head_sha[:7]))
+
+    # the line it prints when it connects: a TightVNC server names its
+    # release (and build, since 1.3.11) in its hello
+    srv = ctx.server()
+    cli = ctx.display()
+    cli.attach(ctx.client, srv.target())
+    expect(wait_for(lambda: "connected to" in cli.client_log(), 10), "no connection: " + cli.client_log()[-300:])
+    line = next(l for l in cli.client_log().splitlines() if "connected to" in l)
+    expect("(TightVNC-" in line, "the client did not name the server's release: %r" % line)
+
+
 def test_install(ctx):
     """make install puts in what is built, and stops if what it is built from has changed since"""
     need("make")
@@ -1325,9 +1352,9 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_clipboard_attach, test_no_clipboard,
                 test_exit, test_jpeg, test_reconnect,
                 test_relay,
-                test_ssh, test_bad_server, test_backlog, test_install]
+                test_ssh, test_bad_server, test_backlog, test_version, test_install]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
-        test_jpeg: "stock", test_backlog: "tightvnc", test_install: "tightvnc"}
+        test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc"}
 TESTS = []
 for fn in SERVER_TESTS:
     for kind in SERVERS:
