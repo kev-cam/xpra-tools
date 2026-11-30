@@ -1,0 +1,31 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# fake-xpra - stands in for the stock xpra client in find-xpra's tests
+# (run-tests points $XPRA at it, which find-xpra runs for its attaches;
+# its discovery still runs the xpra on PATH).  $FX_STATE is a directory:
+# every run appends a line to $FX_STATE/calls.log ("xpra PID ARGS...",
+# tab-separated).  `xpra attach ...` then waits until it is stopped,
+# logging "term PID" when a TERM comes; anything else exits 0 at once.
+# It names itself "xpra ARGS" for ps, as the real one shows there
+# ("/usr/bin/xpra attach ..."), so that find-xpra's scan for running
+# viewers sees it.
+
+use strict;
+use warnings;
+
+my $state = $ENV{FX_STATE} or die "fake-xpra: FX_STATE is not set\n";
+my @args = @ARGV;
+$0 = join(' ', 'xpra', @args);
+
+sub logline {
+    open my $fh, '>>', "$state/calls.log" or return;
+    print $fh join("\t", @_), "\n";
+    close $fh;
+}
+
+logline('xpra', $$, @args);
+exit 0 unless @args && $args[0] eq 'attach';
+$SIG{TERM} = sub { logline('term', $$); exit 0 };
+sleep 1 while 1;

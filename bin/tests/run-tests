@@ -1,0 +1,1517 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+"""Tests of find-xpra's ways into a TightVNC desktop's Xpra server (Attach
+on a "vnc+xpra" row, which asks which applications to relay; "Xpra
+attach"; "Relay apps...").
+
+    bin/tests/run-tests [-v] [--find-xpra=PATH] [TEST...]
+
+    syntax   perl -c find-xpra
+    units    its helpers run alone (units.pl): the -xpra flag of the ps
+             probe and who started that Xvnc (the owner of its display's
+             socket, else as ps shows it), reading xpra-view --list, the
+             relay's login, URL and --ssh= (the owner of the display's
+             socket here, a user name that ps cut short refused
+             elsewhere), the stock client's command (Xpra attach), shell
+             quoting for xpra's --ssh=, the viewers recognised as running
+             and the rows they are adopted on, the kind label, the rows'
+             menus, the action a row runs by default (a vnc+xpra row's own
+             remembered action only), what a row holds (everything it
+             starts, until it has gone; nothing started for a session no
+             longer listed; what Disconnect stops: a remmina viewer only
+             when the row holds nothing else), a session's widgets and
+             dialog going with it
+    probe    find-xpra --list against real servers: a TightVNC Xvnc started
+             with -xpra is "vnc+xpra"; one without it, one with -xpra
+             -xprasocket (its socket is elsewhere) and one with -xpraport
+             alone are "vnc"; with a ps (stand-in) that cuts a long user
+             name, the whole name (ps -o user:32), and with one that knows
+             no width (busybox's, which cuts it to 8 characters with no
+             "+"), still the desktop
+    dialog   the dialog on an Xvfb, driven with xdotool, against stand-ins
+             for xpra-view (fake-xpra-view), the VNC viewer (fake-net-vnc),
+             ps (busybox's: it knows no width and cuts the desktops'
+             owner's name short), stat (which has that name whole) and
+             ssh: a relay found running is adopted and stopped
+             before the relay that replaces it; the list (of :N, the owner
+             of the display's socket), the ticks (pre-ticked where RELAYED is
+             yes), "and a chooser", the refusal when nothing is ticked, the
+             xpra-view command Relay starts, Disconnect; Attach, the
+             detached row's default, opening the menu; Cancel while the
+             listing hangs (its process group is killed, its child too),
+             Relay all while it hangs (plain xpra-view; the listing and its
+             child killed), a listing that gives up (the child it left in
+             its session killed), a failed listing (its standard error
+             shown, Relay all and Whole desktop still offered) and Retry,
+             Escape and Return, Relay all from the list (no --app whatever
+             is ticked, no --choose though the box is ticked); no Relay
+             apps on the row of an Xvnc without -xpra; a restarted
+             find-xpra adopting its own relay; an xpra-view without
+             --choose (the box greyed, the option left out); another user's
+             desktop reached through ssh://USER@localhost/N with --ssh=
+             (options and key); Xpra attach against a stand-in xpra
+             (fake-xpra): the command, the row holding it, a relay stopping
+             it first, a restarted find-xpra adopting it; an xpra-view from
+             before --list (only Relay all and Whole desktop offered, Relay
+             all working); the host's remembered action (Secure VNC, picked
+             on another desktop) not making Attach skip the menu, and the
+             detached menu having no Relay apps...; Whole desktop (VNC)
+             running the VNC viewer, which the row holds, which Relay all
+             leaves running (the menu says so) and Disconnect stops with the
+             others; a relay started after the rows were drawn again (the
+             row holds it), a relay that outlives TERMs stopped with its
+             child by a KILL of its group, the row hidden meanwhile; Edit
+             host taking the menu of its rows away; a VNC viewer that
+             remmina shows, left running by Disconnect beside a relay, and
+             stopped by the first Disconnect on an ordinary VNC row that
+             holds nothing else; a desktop on another machine (this one,
+             through the ssh stand-in) whose ps is busybox's: its listing,
+             Relay and Xpra attach log in as the owner of its display's
+             socket, by the whole name; and no Perl warning or Tk error
+             from find-xpra meanwhile
+    attach   Xpra attach for real: find-xpra on an Xvfb runs the stock xpra
+             client on an Xvnc -xpra; a program's window on the desktop
+             appears on the Xvfb; Disconnect ends the client and the window
+             goes; a find-xpra started again adopts a running client
+
+--find-xpra=PATH tests another find-xpra (a modified copy, say) with this
+suite's stand-ins; by default the one beside bin/tests.
+
+find-xpra is pointed at a stand-in net-mgr that knows no machines
+(fake-net-mgr), so it probes this machine alone and ssh's nowhere, and at a
+configuration directory of its own (XDG_CONFIG_HOME), so the user's
+find-xpra settings and cache stay as they are; that configuration removes
+every session but the test's, which keeps the user's own sessions out of
+the window the test clicks in.  find-xpra runs with --no-prompt: no
+ssh-askpass.  Every X server started runs on a display picked free in
+700-799 and goes when the test ends, with what it left: its lock, its
+/tmp/.X11-unix entry and its ~/.xpra socket.  So does every process the
+test started, and every stand-in find-xpra started (with the children
+they forked).
+
+The Xvnc is $TIGHTVNC_XVNC, else the TightVNC tree's build, else Xtightvnc:
+the first that knows -xpra.  The dialog test needs Xvfb, xdotool, xwininfo
+and Perl/Tk; the attach test those, xclock and the stock xpra.  The stock
+client runs with a runtime directory of its own and a D-Bus address that
+leads nowhere: what it makes goes with the test, and it reaches no
+session bus.  A test that fails leaves what it did (logs, find-xpra's
+configuration, the stand-ins' calls.log) in bin/tests/out/TEST-*/.
+"""
+
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIND_XPRA = os.path.join(os.path.dirname(HERE), "find-xpra")
+FAKE_NET_MGR = os.path.join(HERE, "fake-net-mgr")
+FAKE_XPRA_VIEW = os.path.join(HERE, "fake-xpra-view")
+FAKE_XPRA = os.path.join(HERE, "fake-xpra")
+FAKE_NET_VNC = os.path.join(HERE, "fake-net-vnc")
+UNITS = os.path.join(HERE, "units.pl")
+OUT = os.path.join(HERE, "out")
+FONT_DIRS = ["/usr/share/fonts/X11/misc", "/usr/share/fonts/X11/75dpi", "/usr/share/fonts/X11/100dpi"]
+DEVNULL = subprocess.DEVNULL
+VERBOSE = False
+HOST = socket.gethostname()
+
+
+class Skip(Exception):
+    pass
+
+
+class Fail(Exception):
+    pass
+
+
+class Stopped(BaseException):
+    """A signal came to stop the run."""
+
+
+def on_signal(signum, frame):
+    raise Stopped(signum)
+
+
+def say(*args):
+    if VERBOSE:
+        print("    " + " ".join(str(a) for a in args), flush=True)
+
+
+def expect(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+def need(*programs):
+    for p in programs:
+        if not shutil.which(p):
+            raise Skip("needs %s" % p)
+
+
+def wait_for(pred, timeout, step=0.1):
+    end = time.time() + timeout
+    while True:
+        v = pred()
+        if v or time.time() > end:
+            return v
+        time.sleep(step)
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def zombie(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def gone(pid):
+    return not running(pid) or zombie(pid)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def lock_holder(n):
+    try:
+        with open("/tmp/.X%d-lock" % n) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def xpra_socket(n):
+    return os.path.expanduser("~/.xpra/%s-%d" % (HOST, n))
+
+
+TAKEN = set()
+
+
+def free_display():
+    """A display number in 700-799 that nothing uses: no lock, no socket in
+    /tmp/.X11-unix, no ~/.xpra socket.  Free when looked at only: another
+    program can take it first, which the server's start then shows."""
+    for n in random.sample(range(700, 800), 100):
+        if n in TAKEN:
+            continue
+        if any(os.path.exists(p) for p in ("/tmp/.X11-unix/X%d" % n, "/tmp/.X%d-lock" % n, xpra_socket(n))):
+            continue
+        TAKEN.add(n)
+        return n
+    raise RuntimeError("no free display number in 700-799")
+
+
+def tightvnc_xvnc():
+    for path in (os.environ.get("TIGHTVNC_XVNC", ""),
+                 "/usr/local/src/TightVNC/vnc_unixsrc/Xvnc/programs/Xserver/Xvnc",
+                 shutil.which("Xtightvnc") or ""):
+        if path and os.access(path, os.X_OK):
+            r = subprocess.run([path, "-help"], capture_output=True, text=True)
+            if "-xprasocket" in r.stdout + r.stderr:
+                return path
+    raise Skip("no TightVNC Xvnc that knows -xpra (set TIGHTVNC_XVNC)")
+
+
+def clean_env(**extra):
+    """The environment for what a test starts: no X display (nothing may open
+    a window on the user's screen) unless given, no ssh-askpass."""
+    env = dict(os.environ)
+    for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"):
+        env.pop(k, None)
+    env.update(extra)
+    return env
+
+
+class Procs:
+    """What a test started, stopped when it ends: processes (by group when
+    they lead one), X servers, the pids of processes started for it by
+    others (the stand-ins find-xpra runs, and real xpra clients: each in a
+    session of its own, so they outlive find-xpra's group), and
+    directories made for it outside its work directory."""
+
+    def __init__(self):
+        self.items = []
+        self.pids = set()
+        self.call_logs = []        # stand-in state directories: their pids too
+        self.others = {}           # pid -> pattern its command line still matches
+        self.dirs = []
+
+    def popen(self, argv, log, **kw):
+        p = subprocess.Popen(argv, stdin=DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True, **kw)
+        self.items.append(p)
+        return p
+
+    def add(self, thing):
+        self.items.append(thing)
+        return thing
+
+    def stop(self):
+        for state in self.call_logs:
+            self.pids.update(int(c[1]) for c in calls(state) if len(c) > 1 and c[1].isdigit())
+        # Only while the pid is still what was started (a stand-in names
+        # itself "xpra-view ..." or "xpra attach ..."; a real client keeps
+        # its command line): a pid can be reused once its process is gone.
+        def still(pid):
+            return stand_in(pid) if pid in self.pids else command_matches(pid, self.others[pid])
+        pids = [pid for pid in sorted(self.pids | set(self.others))
+                if running(pid) and not zombie(pid) and still(pid)]
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for pid in pids:
+            if not wait_for(lambda: gone(pid), 3) and still(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        for item in reversed(self.items):
+            if isinstance(item, XServer):
+                item.stop()
+            else:
+                stop_proc(item)
+        for d in self.dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def stand_in(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read(64).startswith((b"xpra-view", b"xpra attach", b"net-vnc"))
+    except OSError:
+        return False
+
+
+def command_line(pid):
+    """A process's arguments joined by spaces ("" if it has gone)."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def command_matches(pid, pattern):
+    return bool(re.search(pattern, command_line(pid)))
+
+
+def pids_matching(pattern):
+    """The processes (not zombies) whose command line matches pattern."""
+    return sorted(int(d) for d in os.listdir("/proc")
+                  if d.isdigit() and int(d) != os.getpid() and command_matches(int(d), pattern)
+                  and not zombie(int(d)))
+
+
+def stop_proc(p):
+    if p.poll() is not None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except OSError:
+        p.terminate()
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.wait(5)
+
+
+class XServer:
+    """An X server (Xvnc or Xvfb) on display n, and what it leaves when it
+    goes: its lock and /tmp/.X11-unix socket (if it is killed before it
+    takes them away) and an Xvnc's ~/.xpra socket."""
+
+    def __init__(self, procs, workdir, n, argv, name):
+        self.n = n
+        self.name = name
+        self.log = open(os.path.join(workdir, "%s-%d.log" % (name, n)), "ab")
+        self.proc = procs.popen(argv, self.log, env=clean_env(), cwd=workdir)
+        procs.items.remove(self.proc)
+        procs.add(self)
+        wait_for(lambda: self.proc.poll() is not None or self.ready(), 10)
+        expect(self.ready(), "%s :%d did not start (see %s)" % (name, n, self.log.name))
+        say("%s :%d started (pid %d)" % (name, n, self.proc.pid))
+
+    def ready(self):
+        return (self.proc.poll() is None and lock_holder(self.n) == self.proc.pid
+                and os.path.exists("/tmp/.X11-unix/X%d" % self.n))
+
+    def stop(self):
+        mine = lock_holder(self.n) == self.proc.pid
+        stop_proc(self.proc)
+        if mine and lock_holder(self.n) == self.proc.pid:
+            for path in ("/tmp/.X11-unix/X%d" % self.n, "/tmp/.X%d-lock" % self.n):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        # The display was free (no ~/.xpra socket) when the test took it,
+        # so a socket there now is this server's, answering or not.
+        path = xpra_socket(self.n)
+        if os.path.exists(path) and not answers(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def answers(path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def write_xauth(path):
+    name = b"MIT-MAGIC-COOKIE-1"
+    with open(path, "wb") as f:
+        f.write(struct.pack("!HHH", 0xffff, 0, 0) + struct.pack("!H", len(name)) + name +
+                struct.pack("!H", 16) + os.urandom(16))
+    os.chmod(path, 0o600)
+
+
+def start_xvnc(procs, workdir, n, *extra):
+    auth = os.path.join(workdir, "xauth")
+    if not os.path.exists(auth):
+        write_xauth(auth)
+    fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
+    argv = [tightvnc_xvnc(), ":%d" % n, "-auth", auth, "-nolisten", "tcp", "-localhost",
+            "-geometry", "800x600", "-depth", "24", "-rfbport", str(free_port())]
+    argv += (["-fp", fonts] if fonts else []) + list(extra)
+    return XServer(procs, workdir, n, argv, "xvnc")
+
+
+def start_net_mgr(procs, workdir):
+    portfile = os.path.join(workdir, "net-mgr.port")
+    procs.popen([FAKE_NET_MGR, portfile], open(os.path.join(workdir, "net-mgr.log"), "ab"),
+                env=clean_env())
+    expect(wait_for(lambda: os.path.exists(portfile), 5), "the stand-in net-mgr did not start")
+    with open(portfile) as f:
+        return "127.0.0.1:" + f.read().strip()
+
+
+def write_config(workdir, keep, hosts=("localhost",), **settings):
+    """find-xpra's configuration for the test: every session on this machine
+    (as the hosts named, localhost unless said otherwise) removed but those
+    on the displays in keep."""
+    cfg = os.path.join(workdir, "config")
+    os.makedirs(os.path.join(cfg, "find-xpra"), exist_ok=True)
+    settings["_removed"] = {"%s\t%d" % (h, n): 1 for h in hosts for n in range(10000) if n not in keep}
+    with open(os.path.join(cfg, "find-xpra", "config.json"), "w") as f:
+        json.dump(settings, f)
+    return cfg
+
+
+def find_xpra_argv(net_mgr, *extra):
+    return [FIND_XPRA, "--listen", net_mgr, "--no-prompt"] + list(extra)
+
+
+# A ps for find-xpra's probe that shows the owner of this user's Xvnc
+# processes with a name too long for ps's user column, as procps does:
+# cut to 7 characters and "+" in its default column of 8 ("kevinca+"),
+# whole ("kevincameron") in a column given a width (user:32).  With
+# $FX_PS=narrow it is a ps that knows no width (busybox): it refuses
+# "user:32" and fails, and its plain column cuts the name to 8 characters
+# with no "+" ("kevincam").  Anything else passes through to the real ps.
+PS_STAND_IN = r'''#!/usr/bin/perl
+use strict;
+use warnings;
+my $real = '%(ps)s';
+my $me = getpwuid($<);
+my $args = "@ARGV";
+my $wide = $args =~ /\buser:\d+/;
+my $narrow = ($ENV{FX_PS} // '') eq 'narrow';
+if ($wide && $narrow) {
+    print STDERR "ps: bad -o argument 'user:32', supported arguments: user,pid,args\n";
+    exit 1;
+}
+open my $ps, '-|', $real, @ARGV or exit 1;
+while (my $line = <$ps>) {
+    if ($args =~ /\buser\b/) {
+        my $name = $wide ? 'kevincameron' : $narrow ? 'kevincam' : 'kevinca+';
+        $line =~ s/^\Q$me\E(\s+\d+\s+\S*Xvnc\S*\s)/sprintf('%%-8s', $name) . $1/e;
+    }
+    print $line;
+}
+close $ps;
+exit($? >> 8);
+'''
+
+
+def write_ps_stand_in(stub):
+    path = os.path.join(stub, "ps")
+    with open(path, "w") as f:
+        f.write(PS_STAND_IN % {"ps": shutil.which("ps") or "/bin/ps"})
+    os.chmod(path, 0o755)
+    return path
+
+
+# A stat for find-xpra's probe that shows the owner of this user's display
+# sockets (stat -c '%n %U' /tmp/.X11-unix/X*) as the one the ps stand-in
+# shows cut short, by the whole name, as stat prints any name, busybox's
+# too: "kevincameron".  Anything else passes through to the real stat.
+STAT_STAND_IN = r'''#!/usr/bin/perl
+use strict;
+use warnings;
+my $real = '%(stat)s';
+my $me = getpwuid($<);
+open my $st, '-|', $real, @ARGV or exit 1;
+while (my $line = <$st>) {
+    $line =~ s{^(/tmp/\.X11-unix/X\d+ )\Q$me\E$}{${1}kevincameron};
+    print $line;
+}
+close $st;
+exit($? >> 8);
+'''
+
+
+def write_stat_stand_in(stub):
+    path = os.path.join(stub, "stat")
+    with open(path, "w") as f:
+        f.write(STAT_STAND_IN % {"stat": shutil.which("stat") or "/usr/bin/stat"})
+    os.chmod(path, 0o755)
+    return path
+
+
+# --- the tests ---------------------------------------------------------------
+
+def test_syntax(workdir, procs):
+    r = subprocess.run(["perl", "-c", FIND_XPRA], capture_output=True, text=True)
+    say(r.stderr.strip())
+    expect(r.returncode == 0 and "syntax OK" in r.stderr, "perl -c: " + r.stderr.strip())
+
+
+def test_units(workdir, procs):
+    r = subprocess.run(["perl", UNITS, FIND_XPRA], capture_output=True, text=True)
+    with open(os.path.join(workdir, "units.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    say(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
+    expect(r.returncode == 0, "units.pl:\n" + r.stdout + r.stderr)
+
+
+def test_probe(workdir, procs):
+    tightvnc_xvnc()
+    plain, xpra, xprasock, xpraport = (free_display() for _ in range(4))
+    start_xvnc(procs, workdir, plain)
+    start_xvnc(procs, workdir, xpra, "-xpra")
+    start_xvnc(procs, workdir, xprasock, "-xpra", "-xprasocket", os.path.join(workdir, "elsewhere.sock"))
+    start_xvnc(procs, workdir, xpraport, "-xpraport", str(free_port()))
+    expect(os.path.exists(xpra_socket(xpra)), "Xvnc -xpra made no %s" % xpra_socket(xpra))
+    net_mgr = start_net_mgr(procs, workdir)
+    cfg = write_config(workdir, keep=(plain, xpra, xprasock, xpraport))
+    stub = os.path.join(workdir, "bin")
+    os.makedirs(stub)
+    write_ps_stand_in(stub)
+
+    def listed(name, **extra):
+        """find-xpra --list: {":N": (KIND, USER)} of this machine's rows."""
+        r = subprocess.run(find_xpra_argv(net_mgr, "--list"), capture_output=True, text=True, timeout=90,
+                           env=clean_env(XDG_CONFIG_HOME=cfg, TMPDIR=workdir, **extra), cwd=workdir)
+        with open(os.path.join(workdir, "list-%s.out" % name), "w") as f:
+            f.write(r.stdout + r.stderr)
+        say("find-xpra --list (%s):\n" % name + r.stdout.rstrip())
+        expect(r.returncode == 0, "find-xpra --list (%s) exited %d: %s" % (name, r.returncode, r.stderr.strip()))
+        lines = r.stdout.splitlines()
+        expect(lines and lines[0].split()[:4] == ["HOST", "DISP", "KIND", "USER"], "no header: %r" % r.stdout)
+        rows = {}
+        for line in lines[1:]:
+            f = line.split()
+            if len(f) >= 4 and f[0] == "localhost":
+                rows[f[1]] = (f[2], f[3])
+        return rows
+
+    rows = listed("ps")
+    for n, want in ((xpra, "vnc+xpra"), (plain, "vnc"), (xprasock, "vnc"), (xpraport, "vnc")):
+        got = rows.get(":%d" % n, ("missing",))[0]
+        expect(got == want, ":%d is %r, not %r" % (n, got, want))
+    # The Xvnc's owner, who logs in for Relay apps and Xpra attach, by its
+    # whole name: the probe asks ps for a user column wide enough ...
+    path = stub + os.pathsep + os.environ.get("PATH", "")
+    rows = listed("wide ps", PATH=path)
+    expect(rows.get(":%d" % xpra) == ("vnc+xpra", "kevincameron"),
+           "with a long user name, :%d is %r, not ('vnc+xpra', 'kevincameron')" % (xpra, rows.get(":%d" % xpra)))
+    # ... and with a ps that cannot widen it (busybox, which cuts the name
+    # to 8 characters with no "+"), the plain column still finds the
+    # desktop (who logs in is the owner of its display's socket: the
+    # dialog test, step 19).
+    rows = listed("narrow ps", PATH=path, FX_PS="narrow")
+    expect(rows.get(":%d" % xpra) == ("vnc+xpra", "kevincam"),
+           "with a ps that knows no width, :%d is %r, not ('vnc+xpra', 'kevincam')" % (xpra, rows.get(":%d" % xpra)))
+
+
+# The list the stand-in xpra-view gives: an attached client, four
+# applications in the order a TightVNC server lists them, the desktop's
+# among them (shown last), the third relayed.
+LIST_OUTPUT = (
+    "#SELECTOR\tPID\tWINDOWS\tHIDDEN\tTYPES\tCLASS\tMACHINE\tRELAYED\tTITLE\tCOMMAND\n"
+    "# attached: xpra-view 0.4 on %(host)s\n"
+    "@1\t4242\t1\t0\tNORMAL\txclock.XClock\t%(host)s\tno\txclock\txclock -geometry 200x200\n"
+    "@2\t4100\t1\t0\tDESKTOP\tcaja.Caja\t%(host)s\tno\tx-caja-desktop\tcaja -n\n"
+    "@3\t4250\t2\t0\tNORMAL,DIALOG\tappwin-a.Appwin\t%(host)s\tyes\tappwin-a\t/tmp/appwin appwin-a\n"
+    "@4\t4251\t0\t1\tNORMAL\tappwin-b.Appwin\t%(host)s\tno\tappwin-b\t/tmp/appwin appwin-b\n"
+) % {"host": HOST}
+
+WIN = re.compile(r'^(\s*)(0x[0-9a-f]+) (?:"(.*)"|\(has no name\)): \(.*?\)\s+(\d+)x(\d+)'
+                 r'\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)\s*$')
+
+
+class Screen:
+    """The Xvfb the dialog test runs find-xpra on, and xdotool/xwininfo there."""
+
+    def __init__(self, n):
+        self.env = clean_env(DISPLAY=":%d" % n)
+
+    def run(self, *argv):
+        return subprocess.run(list(argv), env=self.env, capture_output=True, text=True, timeout=20).stdout
+
+    def search(self, title):
+        """The windows whose name is title, exactly."""
+        out = self.run("xdotool", "search", "--name", "^%s$" % re.escape(title))
+        return [int(x) for x in out.split()]
+
+    def window(self, title, timeout=10):
+        ids = wait_for(lambda: self.search(title), timeout)
+        expect(ids, "no window %r" % title)
+        return ids[0]
+
+    def tree(self, wid):
+        """The windows under wid: dicts of id, name, width, height, absolute
+        x and y, and parent."""
+        out = self.run("xwininfo", "-tree", "-id", str(wid))
+        wins, stack = [], []
+        for line in out.splitlines():
+            m = WIN.match(line)
+            if not m:
+                continue
+            indent = len(m.group(1))
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            w = {"id": m.group(2), "name": m.group(3), "w": int(m.group(4)), "h": int(m.group(5)),
+                 "x": int(m.group(8)), "y": int(m.group(9)), "parent": stack[-1][1] if stack else None}
+            wins.append(w)
+            stack.append((indent, w["id"]))
+        return wins
+
+    def names(self, wid):
+        return {w["name"]: w["id"] for w in self.tree(wid) if w["name"] is not None}
+
+    def named(self, wid, name, timeout=10):
+        """The window under wid named name (find-xpra names the dialog's
+        widgets: _x_name)."""
+        found = wait_for(lambda: self.names(wid).get(name), timeout)
+        expect(found, "no %r in the dialog; it has %s" % (name, sorted(self.names(wid))))
+        return found
+
+    def named_like(self, wid, prefix, timeout=10):
+        found = wait_for(lambda: [n for n in self.names(wid) if n.startswith(prefix)], timeout)
+        expect(found, "nothing named %r... in the dialog; it has %s" % (prefix, sorted(self.names(wid))))
+        return found[0]
+
+    def rows(self, wid):
+        """The session rows of find-xpra's window, top down: each a list of its
+        widgets left to right (the action menubutton, the run button, the
+        fields).  The rows are the children of the frame with the most
+        children, grouped by their middle (a grid row centres its cells);
+        the first group is the column headings."""
+        wins = self.tree(wid)
+        kids = {}
+        for w in wins:
+            kids.setdefault(w["parent"], []).append(w)
+        frame = max(kids.values(), key=len)
+        rows = {}
+        for w in frame:
+            mid = w["y"] + w["h"] // 2
+            key = next((k for k in rows if abs(k - mid) <= 3), mid)
+            rows.setdefault(key, []).append(w)
+        return [sorted(rows[k], key=lambda w: w["x"]) for k in sorted(rows)][1:]
+
+    def click(self, xid, x=10, y=10):
+        self.run("xdotool", "mousemove", "--window", str(xid), str(x), str(y), "click", "1")
+        time.sleep(0.25)
+
+    def point(self, xid, x=10, y=10):
+        self.run("xdotool", "mousemove", "--window", str(xid), str(x), str(y))
+        time.sleep(0.15)
+
+    def key(self, *keys):
+        self.run("xdotool", "key", *keys)
+        time.sleep(0.25)
+
+
+def calls(state):
+    """The stand-in xpra-view's log: lists of fields."""
+    try:
+        with open(os.path.join(state, "calls.log")) as f:
+            return [line.rstrip("\n").split("\t") for line in f]
+    except OSError:
+        return []
+
+
+def test_dialog(workdir, procs):
+    need("Xvfb", "xdotool", "xwininfo")
+    if subprocess.run(["perl", "-MTk", "-e", "1"], capture_output=True).returncode != 0:
+        raise Skip("needs Perl/Tk")
+    tightvnc_xvnc()
+    screen_n, a, b = free_display(), free_display(), free_display()
+    a, b = min(a, b), max(a, b)          # rows come in display order: a's first
+    XServer(procs, workdir, screen_n,
+            ["Xvfb", ":%d" % screen_n, "-screen", "0", "1280x1024x24", "-nolisten", "tcp"], "xvfb")
+    start_xvnc(procs, workdir, a, "-xpra")
+    start_xvnc(procs, workdir, b)
+    net_mgr = start_net_mgr(procs, workdir)
+    def config(**settings):
+        """find-xpra's configuration: the rows of a and b, its window where
+        the test looks, and unless said otherwise a VNC viewer that is not
+        remmina (find-xpra offers no Disconnect for a row that remmina
+        shows, and remmina may be installed or not)."""
+        settings.setdefault("_vnc_viewer", "vncviewer")
+        return write_config(workdir, keep=(a, b), _geometry="1000x300+0+0", **settings)
+
+    # The host remembers Secure VNC, picked on another of its desktops (b):
+    # Attach on a's row must ask what to relay all the same.
+    cfg = config(_last_action={"localhost": "Secure VNC"})
+    state = os.path.join(workdir, "state")
+    stub = os.path.join(workdir, "bin")
+    os.makedirs(state)
+    os.makedirs(stub)
+    procs.call_logs.append(state)
+    os.symlink(FAKE_XPRA_VIEW, os.path.join(stub, "xpra-view"))
+    # The VNC viewer (Whole desktop, Secure VNC, ...): the stand-in net-vnc
+    # says it was run, and runs on as a viewer while state/net-vnc-stays is
+    # there.
+    os.symlink(FAKE_NET_VNC, os.path.join(stub, "net-vnc"))
+    # A ps that knows no width for its user column, and shows the desktops'
+    # owner cut short ("kevinca+"): the relay still reaches the user's own
+    # desktop as :N, the owner of its socket.
+    write_ps_stand_in(stub)
+    # Edit host probes the host again through ssh: it says it was run and
+    # fails, reaching nothing.  While state/ssh-here is there, it is a
+    # login on another machine that is this one: it runs the command it is
+    # given here (and `ssh -G`, find-xpra asking for a host's user, says
+    # nothing).
+    with open(os.path.join(stub, "ssh"), "w") as f:
+        f.write('#!/bin/sh\n'
+                'printf "ssh\\t%s\\t%s\\n" "$$" "$*" >> "$FX_STATE/calls.log"\n'
+                '[ -e "$FX_STATE/ssh-here" ] || exit 255\n'
+                '[ "$1" = -G ] && exit 0\n'
+                'eval "remote=\\${$#}"\n'
+                'exec sh -c "$remote"\n')
+    os.chmod(os.path.join(stub, "ssh"), 0o755)
+    with open(os.path.join(state, "list-output"), "w") as f:
+        f.write(LIST_OUTPUT)
+
+    def mode(m):
+        with open(os.path.join(state, "list-mode"), "w") as f:
+            f.write(m + "\n")
+
+    def flag(name, on):
+        path = os.path.join(state, name)
+        if on:
+            open(path, "w").close()
+        elif os.path.exists(path):
+            os.unlink(path)
+
+    mode("ok")
+    # (TMPDIR: the logs find-xpra keeps of what it starts stay in workdir.
+    # XPRA: the xpra find-xpra attaches with, here the stand-in; its
+    # discovery still runs the xpra on PATH.)
+    env = clean_env(DISPLAY=":%d" % screen_n, XDG_CONFIG_HOME=cfg, FX_STATE=state, TMPDIR=workdir,
+                    PATH=stub + os.pathsep + os.environ.get("PATH", ""), XPRA=FAKE_XPRA, FX_PS="narrow")
+    env.pop("XPRA_VIEW", None)
+    scr = Screen(screen_n)
+    dialog_title = "find-xpra: relay apps of localhost :%d" % a
+    main_title = "find-xpra: attach to X11 session"
+    whole = "Whole desktop (VNC) shows the whole desktop in a VNC viewer, as one window."
+    needs_no_list = ("Relay all needs no list: it relays every window of the desktop, also of programs "
+                     "started later. " + whole)
+    list_hint = ("Relay all relays every window of the desktop, also of programs started later, "
+                 "whatever is ticked, and opens no chooser. " + whole)
+
+    def track():
+        """Every stand-in find-xpra started is the test's to stop."""
+        procs.pids.update(int(c[1]) for c in calls(state) if len(c) > 1 and c[1].isdigit())
+
+    def last(kind):
+        found = [c for c in calls(state) if c[0] == kind]
+        return found[-1] if found else None
+
+    def count(kind):
+        return len([c for c in calls(state) if c[0] == kind])
+
+    def wait_call(kind, n, what):
+        ok = wait_for(lambda: count(kind) >= n, 10)
+        track()
+        expect(ok, "%s: no %s call; the stand-in saw %s" % (what, kind, calls(state)))
+        return last(kind)
+
+    def wait_new(kind, before, what, timeout=10):
+        """The first call of kind after the first `before` of them."""
+        ok = wait_for(lambda: count(kind) > before, timeout)
+        track()
+        expect(ok, "%s: no %s call; the stand-ins saw %s" % (what, kind, calls(state)))
+        return [c for c in calls(state) if c[0] == kind][before]
+
+    def child_of(call, what):
+        """The child the stand-in that logged call forked."""
+        kid = wait_for(lambda: [c for c in calls(state) if c[0] == "child" and c[2] == call[1]], 5)
+        track()
+        expect(kid, "%s: %s logged no child" % (what, call[1]))
+        return int(kid[0][1])
+
+    def rows(n=2):
+        main = scr.window(main_title, 30)
+        seen = []
+
+        def check():
+            seen[:] = [scr.rows(main)]
+            return len(seen[0]) == n
+        expect(wait_for(check, 10), "find-xpra's window has %d rows, not %d (:%d and :%d)"
+               % (len(seen[0]) if seen else -1, n, a, b))
+        return seen[0]
+
+    def run_button(row, n=2):
+        return rows(n)[row][1]["id"]
+
+    def choose(row, downs, n=2):
+        """Pick the entry downs below the first of a row's action menu (a
+        click posts it with the first entry active; separators are passed
+        over)."""
+        scr.click(rows(n)[row][0]["id"], 20, 10)
+        time.sleep(0.3)
+        scr.key(*(["Down"] * downs + ["Return"]))
+
+    def open_dialog(n=2):
+        scr.click(run_button(0, n))
+        return scr.window(dialog_title)
+
+    def aside(d):
+        """Move dialog d off find-xpra's window, which it covers (there is
+        no window manager to place it), for clicks on the rows meanwhile."""
+        scr.run("xdotool", "windowmove", str(d), "200", "450")
+        expect(wait_for(lambda: scr.tree(d) and scr.tree(d)[0]["y"] >= 400, 5), "the dialog did not move")
+
+    def dialog_gone():
+        expect(wait_for(lambda: not scr.search(dialog_title), 5), "the dialog stayed")
+
+    def disconnect(call, what, n=2):
+        """Disconnect (the attached row's default) stops the stand-in that
+        logged call; then the reap timer (every 750 ms) turns the row back."""
+        scr.click(run_button(0, n))
+        ok = wait_for(lambda: ["term", call[1]] in calls(state), 6)
+        expect(ok and wait_for(lambda: gone(int(call[1])), 5), "Disconnect did not stop %s" % what)
+        time.sleep(1.5)
+
+    def complaints():
+        """What find-xpra printed of Perl warnings and Tk errors so far."""
+        fx_log.flush()
+        with open(fx_log.name, errors="replace") as f:
+            return [line for line in f if ("%s line " % FIND_XPRA) in line or "Tk::Error" in line]
+
+    def no_complaints(when):
+        bad = complaints()
+        expect(not bad, "find-xpra complained %s:\n%s" % (when, "".join(bad[:10])))
+
+    # A relay found running when find-xpra starts holds its row: the test
+    # starts one (it is not find-xpra's child) and find-xpra adopts it.
+    adopted = procs.popen([FAKE_XPRA_VIEW, "--app=@9", ":%d" % a],
+                          open(os.path.join(workdir, "adopted.log"), "ab"), env=env)
+    wait_call("relay", 1, "the relay started beforehand")
+    fx_log = open(os.path.join(workdir, "find-xpra.log"), "ab")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    say("find-xpra's window has the rows of :%d (vnc+xpra) and :%d" % (a, b))
+
+    # 1. The adopted relay's row: its menu (attached) has Relay apps...
+    #    after Disconnect, Force kill, KILL.  The dialog lists (reaching the
+    #    user's own desktop as :N, though ps cut its owner's name short),
+    #    pre-ticks @3 (RELAYED yes), says the running relay is stopped
+    #    first, and what Relay all and Whole desktop do; @1 ticked; Relay
+    #    stops the adopted relay, then starts the new one.
+    choose(0, 3)
+    d = open_dialog()
+    wait_call("list", 1, "the listing")
+    expect(last("list")[2:] == ["--list", ":%d" % a], "listing: %s" % last("list"))
+    for name in ("@1", "@2", "@3", "@4", "and a chooser", "Relay", "Relay all", "Whole desktop (VNC)",
+                 "Cancel", "stopped first", "message: Tick the applications to relay:", "hint: " + list_hint):
+        scr.named(d, name)
+    order = [w["name"] for w in sorted(scr.tree(d), key=lambda w: w["y"]) if (w["name"] or "").startswith("@")]
+    expect(order == ["@1", "@3", "@4", "@2"], "rows in the order %s (the desktop's last)" % order)
+    scr.click(scr.named(d, "@1"), 8)
+    scr.click(scr.named(d, "Relay"))
+    relay = wait_call("relay", 2, "Relay")
+    dialog_gone()
+    terms = [c for c in calls(state) if c[0] == "term"]
+    expect(terms and terms[0][1] == str(adopted.pid), "the adopted relay was not stopped: %s" % calls(state))
+    expect(calls(state).index(terms[0]) < calls(state).index(relay), "the new relay came before the old went")
+    expect(relay[2:] == ["--app=@1", "--app=@3", "--choose", ":%d" % a], "relay: %s" % relay)
+    say("relay %s replaced the adopted %d" % (" ".join(relay[2:]), adopted.pid))
+
+    # 2. Again from the attached row: nothing ticked (the list ticks @3
+    #    alone) and no chooser is refused; @4 alone, no chooser, replaces
+    #    the relay of step 1.
+    choose(0, 3)
+    d = open_dialog()
+    scr.named(d, "stopped first")
+    scr.click(scr.named(d, "and a chooser"), 8)
+    scr.click(scr.named(d, "@3"), 8)
+    scr.click(scr.named(d, "Relay"))
+    scr.named_like(d, "error: Tick an application")
+    scr.click(scr.named(d, "@4"), 8)
+    scr.click(scr.named(d, "Relay"))
+    second = wait_call("relay", 3, "the second Relay")
+    dialog_gone()
+    expect(last("term")[1] == relay[1], "the relay of step 1 was not stopped: %s" % calls(state))
+    expect(second[2:] == ["--app=@4", ":%d" % a], "relay: %s" % second)
+
+    # 3. Disconnect (the attached row's default) stops it; the row is back
+    #    to Attach (remembered as this desktop's last action), which asks
+    #    what to relay.
+    disconnect(second, "the relay of step 2")
+
+    # 4. Attach, the detached row's default (▶), opens the menu.  Its
+    #    listing hangs: "Asking ...", Relay disabled; Cancel ends the dialog
+    #    and kills the listing, its process group: the child under it (as
+    #    xpra-view has its ssh) too.
+    mode("hang")
+    d = open_dialog()
+    scr.named(d, "message: Asking localhost :%d which applications it has..." % a)
+    hang = wait_call("hang", 1, "the hanging listing")
+    scr.click(scr.named(d, "Cancel"))
+    dialog_gone()
+    expect(wait_for(lambda: gone(int(hang[1])) and gone(int(hang[2])), 5),
+           "Cancel left the listing %s or its child %s running" % (hang[1], hang[2]))
+
+    #    Relay all needs no list: pressed while the listing hangs, it ends
+    #    the dialog, kills the listing (and its child), and relays every
+    #    window with plain xpra-view.  Disconnect stops it.
+    d = open_dialog()
+    scr.named(d, "hint: " + needs_no_list)
+    hang = wait_call("hang", 2, "the second hanging listing")
+    scr.click(scr.named(d, "Relay all"))
+    every = wait_call("relay", 4, "Relay all while listing")
+    dialog_gone()
+    expect(every[2:] == [":%d" % a], "relay all: %s" % every)
+    expect(wait_for(lambda: gone(int(hang[1])) and gone(int(hang[2])), 5),
+           "Relay all left the listing %s or its child %s running" % (hang[1], hang[2]))
+    disconnect(every, "the relay of Relay all")
+
+    #    A listing that gives up (no answer in time) and leaves a child in
+    #    its session, as an ssh-askpass outlives the ssh xpra-view stopped:
+    #    the failure is shown, and the child goes too.
+    mode("orphan")
+    kids = count("child")
+    d = open_dialog()
+    scr.named(d, "message: xpra-view --list failed (exit 1):")
+    scr.named_like(d, "stderr: xpra-view: no answer from :%d within 120 seconds" % a)
+    orphan = wait_new("child", kids, "the listing that gave up")
+    expect(wait_for(lambda: gone(int(orphan[1])), 5),
+           "the child %s the listing left in its session still runs" % orphan[1])
+    scr.click(scr.named(d, "Close"))
+    dialog_gone()
+
+    # 5. A failed listing shows why (its standard error), and still offers
+    #    Relay all; Retry lists again.
+    mode("fail")
+    d = open_dialog()
+    scr.named(d, "message: xpra-view --list failed (exit 1):")
+    scr.named_like(d, "stderr: xpra-view: cannot reach the session")
+    scr.named(d, "Close")
+    scr.named(d, "Relay all")
+    scr.named(d, "Whole desktop (VNC)")
+    scr.named(d, "hint: " + needs_no_list)
+    mode("ok")
+    scr.click(scr.named(d, "Retry"))
+    old = d
+    expect(wait_for(lambda: old not in scr.search(dialog_title), 5), "Retry left the failed dialog")
+    d = scr.window(dialog_title)
+    scr.named(d, "attached: xpra-view 0.4 on %s" % HOST)
+    # Escape closes it ...
+    scr.point(scr.named(d, "@1"), 30)
+    scr.key("Escape")
+    dialog_gone()
+    # ... and Return relays what is ticked: @3 and the chooser.
+    d = open_dialog()
+    scr.point(scr.named(d, "@1"), 30)
+    scr.key("Return")
+    third = wait_call("relay", 5, "Return")
+    dialog_gone()
+    expect(third[2:] == ["--app=@3", "--choose", ":%d" % a], "relay: %s" % third)
+
+    # 6. Relay all from the list, while the row holds the relay of step 5:
+    #    that relay is stopped first; the new one is plain xpra-view, with
+    #    no --app whatever is ticked (@3 is) and no --choose though the box
+    #    is ticked.
+    choose(0, 3)
+    d = open_dialog()
+    scr.named(d, "stopped first")
+    scr.named(d, "and a chooser")
+    scr.click(scr.named(d, "Relay all"))
+    every = wait_call("relay", 6, "Relay all from the list")
+    dialog_gone()
+    expect(last("term")[1] == third[1], "the relay of step 5 was not stopped: %s" % calls(state))
+    expect(calls(state).index(last("term")) < calls(state).index(every), "the new relay came before the old went")
+    expect(every[2:] == [":%d" % a], "relay all: %s" % every)
+
+    # 7. The row of the Xvnc without -xpra has neither Xpra attach nor Relay
+    #    apps...: the second entry of its menu is Secure VNC (net-vnc), not
+    #    an xpra or a listing.
+    lists = len([c for c in calls(state) if c[0] == "list"])
+    choose(1, 1)
+    scr.click(run_button(1))
+    vnc = wait_call("net-vnc", 1, "Secure VNC on :%d" % b)
+    expect(vnc[2] == "localhost:%d" % b, "net-vnc %s" % vnc[2:])
+    expect(len([c for c in calls(state) if c[0] == "list"]) == lists, "a listing ran for :%d" % b)
+    expect(not [c for c in calls(state) if c[0] == "xpra"], "an xpra ran: %s" % calls(state))
+    expect(not scr.search("find-xpra: relay apps of localhost :%d" % b), "a dialog came for :%d" % b)
+
+    # 8. find-xpra started again (as Rescan does) finds the relay it started
+    #    in step 6 still running and adopts it.  This time xpra-view has no
+    #    --choose: the box is off and cannot be ticked, and Relay leaves the
+    #    option out.
+    stop_proc(fx)
+    open(os.path.join(state, "no-choose"), "w").close()
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    choose(0, 3)
+    d = open_dialog()
+    scr.named(d, "stopped first")
+    scr.click(scr.named(d, "no chooser"), 8)        # (disabled: no effect)
+    scr.click(scr.named(d, "Relay"))
+    fourth = wait_call("relay", 7, "Relay after a restart")
+    dialog_gone()
+    expect(last("term")[1] == every[1], "the relay of step 6 was not stopped: %s" % calls(state))
+    expect(fourth[2:] == ["--app=@3", ":%d" % a], "relay: %s" % fourth)
+
+    # 9. A desktop to be reached as another user (here: a per-host ssh user
+    #    set for localhost, with a key for that user in the Keys settings):
+    #    xpra-view goes through ssh://USER@localhost/N, with find-xpra's ssh
+    #    options and the user's key in --ssh=, for the listing and the relay
+    #    alike.  The stand-in connects nowhere: the commands are the test.
+    stop_proc(fx)
+    config(localhost={"ssh_user": "relaytest"}, _user_keys={"relaytest": "/nonexistent/relaytest_key"})
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    choose(0, 3)                             # the relay of step 8, adopted
+    d = open_dialog()
+    scr.named(d, "stopped first")
+    ssh = ("--ssh=ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "
+           "-o ServerAliveInterval=3 -o ServerAliveCountMax=2 -i /nonexistent/relaytest_key")
+    url = "ssh://relaytest@localhost/%d" % a
+    listing = last("list")
+    expect(listing[2:] == ["--list", ssh, url], "listing: %s" % listing)
+    scr.click(scr.named(d, "Relay"))
+    fifth = wait_call("relay", 8, "Relay through ssh")
+    dialog_gone()
+    expect(last("term")[1] == fourth[1], "the relay of step 8 was not stopped: %s" % calls(state))
+    expect(fifth[2:] == ["--app=@3", ssh, url], "relay: %s" % fifth)
+
+    # 10. Xpra attach (the second entry of the detached vnc+xpra row's
+    #     menu) runs the stock client (here the stand-in), reaching the
+    #     desktop as the relay does: the same user and --ssh=.  It holds the
+    #     row: Relay apps... says this Xpra client is stopped first, and
+    #     Relay all stops it before the relay starts.
+    disconnect(fifth, "the relay of step 9")
+    choose(0, 1)
+    scr.click(run_button(0))
+    stock = wait_call("xpra", 1, "Xpra attach")
+    expect(stock[2:] == ["attach", ssh, url], "xpra: %s" % stock)
+    choose(0, 3)
+    d = open_dialog()
+    scr.named(d, "stopped first (Xpra attach)")
+    scr.click(scr.named(d, "Relay all"))
+    sixth = wait_call("relay", 9, "Relay all over Xpra attach")
+    dialog_gone()
+    expect(last("term")[1] == stock[1], "the stock client was not stopped: %s" % calls(state))
+    expect(calls(state).index(last("term")) < calls(state).index(sixth), "the relay came before the client went")
+    expect(sixth[2:] == [ssh, url], "relay all: %s" % sixth)
+    disconnect(sixth, "the relay of step 10")
+
+    # 11. Xpra attach on the user's own desktop is `xpra attach :N`, with
+    #     the --dpi configured; a find-xpra started again finds it running
+    #     and adopts it, and Disconnect stops it.
+    stop_proc(fx)
+    config(**{"*": {"dpi": 96}})
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    choose(0, 1)
+    scr.click(run_button(0))
+    stock = wait_call("xpra", 2, "Xpra attach on :%d" % a)
+    expect(stock[2:] == ["attach", "--dpi=96", ":%d" % a], "xpra: %s" % stock)
+    stop_proc(fx)
+    expect(running(int(stock[1])), "the stock client went with find-xpra")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    disconnect(stock, "the adopted stock client")
+
+    # 12. An xpra-view from before --list (as 0.3), and a configuration
+    #     where the host remembers Secure VNC (picked on b) and a's desktop
+    #     nothing: ▶ on a's row is Attach, which opens the menu (no VNC
+    #     viewer); the dialog lists nothing and says why, and Relay all,
+    #     which needs no list, still relays.  Then the detached menu: Attach,
+    #     Xpra attach, Secure VNC (no Relay apps... any more); and b's ▶ is
+    #     the Secure VNC its host remembers.
+    stop_proc(fx)
+    flag("no-list", True)
+    config(_last_action={"localhost": "Secure VNC"})
+    lists, vncs = count("list"), count("net-vnc")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    d = open_dialog()
+    scr.named_like(d, "message: The xpra-view here (xpra-view) is older than --list")
+    scr.named(d, "hint: " + needs_no_list)
+    scr.named(d, "Close")
+    scr.named(d, "Whole desktop (VNC)")
+    expect(count("net-vnc") == vncs, "▶ on a's row ran a VNC viewer: %s" % calls(state))
+    scr.click(scr.named(d, "Relay all"))
+    plain = wait_call("relay", 10, "Relay all with an xpra-view from before --list")
+    dialog_gone()
+    expect(plain[2:] == [":%d" % a], "relay all: %s" % plain)
+    expect(count("list") == lists, "a listing ran: %s" % calls(state))
+    disconnect(plain, "the relay of step 12")
+    choose(0, 2)
+    scr.click(run_button(0))
+    third = wait_new("net-vnc", vncs, "the third entry of a's detached menu")
+    expect(third[2] == "localhost:%d" % a and not scr.search(dialog_title),
+           "the third entry of a's detached menu is not Secure VNC: %s" % third)
+    scr.click(run_button(1))
+    other = wait_new("net-vnc", vncs + 1, "▶ on b's row")
+    expect(other[2] == "localhost:%d" % b, "▶ on b's row: %s" % other)
+    time.sleep(1.5)                          # (the stand-in has gone: the rows turn back)
+
+    # 13. Whole desktop (VNC), in the menu that Attach opens, runs the VNC
+    #     viewer (the stand-in net-vnc, which now runs on as a viewer does),
+    #     as Attach on a VNC row: net-vnc localhost:N.  The row holds it.
+    #     Relay apps... (attached) says it keeps running, and Relay all
+    #     leaves it running; Secure VNC from the attached menu starts
+    #     another beside them.  Disconnect stops all three, and none is
+    #     left behind as a zombie of find-xpra.
+    stop_proc(fx)
+    flag("no-list", False)
+    flag("net-vnc-stays", True)
+    config()
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    vncs = count("net-vnc")
+    d = open_dialog()
+    scr.named(d, "@3")
+    scr.click(scr.named(d, "Whole desktop (VNC)"))
+    viewer = wait_new("net-vnc", vncs, "Whole desktop (VNC)")
+    dialog_gone()
+    expect(viewer[2] == "localhost:%d" % a, "Whole desktop ran net-vnc %s" % viewer[2:])
+    choose(0, 3)
+    d = open_dialog()
+    scr.named(d, "keeps running (VNC viewer)")
+    scr.named(d, "@3")
+    expect("stopped first" not in scr.names(d), "a VNC viewer is to be stopped first")
+    relays = count("relay")
+    scr.click(scr.named(d, "Relay all"))
+    beside = wait_new("relay", relays, "Relay all beside the VNC viewer")
+    dialog_gone()
+    expect(beside[2:] == [":%d" % a], "relay all: %s" % beside)
+    time.sleep(1)
+    expect(not gone(int(viewer[1])) and ["term", viewer[1]] not in calls(state),
+           "Relay all stopped the VNC viewer")
+    choose(0, 4)                             # Secure VNC (attached)
+    scr.click(run_button(0))
+    second_viewer = wait_new("net-vnc", vncs + 1, "Secure VNC beside the relay")
+    time.sleep(1)
+    scr.click(run_button(0))                 # Disconnect
+    for c in (viewer, beside, second_viewer):
+        expect(wait_for(lambda: ["term", c[1]] in calls(state), 6), "Disconnect did not stop %s" % c)
+        expect(wait_for(lambda: not running(int(c[1])), 5), "%s was left behind (%s)"
+               % (c, "a zombie" if zombie(int(c[1])) else "running"))
+    flag("net-vnc-stays", False)
+    time.sleep(1.5)
+
+    # 14. A relay started after the rows were drawn again: the menu is
+    #     opened, then the other row is hidden (find-xpra draws every row
+    #     again), then Relay all: the row holds the relay (its Relay apps...
+    #     opens the menu again, which says the relay is stopped first).
+    #     That relay outlives TERMs, and so does a child of it: Relay
+    #     stops it with a KILL of its process group, the child too, before
+    #     the new relay starts; meanwhile this row is hidden as well.  The
+    #     new relay, which a hidden row holds, then ends on its own.  No
+    #     Perl warning or Tk error comes of it.
+    choose(0, 0)                             # Attach (Secure VNC is remembered now)
+    d = open_dialog()
+    scr.named(d, "@3")
+    aside(d)
+    choose(1, 9)                             # Hide, on b's row
+    rows(1)
+    flag("ignore-term", True)
+    relays = count("relay")
+    scr.click(scr.named(d, "Relay all"))
+    stubborn = wait_new("relay", relays, "Relay all after the rows were drawn again")
+    stubborn_kid = child_of(stubborn, "the relay that outlives TERMs")
+    flag("ignore-term", False)
+    dialog_gone()
+    choose(0, 3, n=1)                        # Relay apps... (attached)
+    d = open_dialog(n=1)
+    scr.named(d, "stopped first")
+    scr.named(d, "@3")
+    relays = count("relay")
+    scr.click(scr.named(d, "Relay"))
+    choose(0, 12, n=1)                       # Hide, on this row (attached menu)
+    replacing = wait_new("relay", relays, "Relay over a relay that outlives TERMs")
+    expect(replacing[2:] == ["--app=@3", ":%d" % a], "relay: %s" % replacing)    # (no --choose: step 8)
+    expect(gone(int(stubborn[1])) and gone(stubborn_kid),
+           "Relay left the relay %s that outlives TERMs (or its child %d) running" % (stubborn[1], stubborn_kid))
+    rows(0)
+    os.kill(int(replacing[1]), signal.SIGTERM)
+    expect(wait_for(lambda: gone(int(replacing[1])), 5), "the relay %s did not end" % replacing[1])
+    time.sleep(2)                            # the reap timer, for a hidden row
+    no_complaints("about the rows drawn again")
+
+    # 15. Edit host takes the rows of the host away (to probe it again):
+    #     the menu open for a's row goes with its row, ending its listing.
+    stop_proc(fx)
+    config()
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    mode("hang")
+    hangs, sshs, relays = count("hang"), count("ssh"), count("relay")
+    d = open_dialog()
+    hang = wait_new("hang", hangs, "the listing of the menu Edit host takes away")
+    aside(d)
+    choose(0, 9)                             # Edit (detached)
+    edit = scr.window("Edit host")
+    scr.point(edit, 20, 20)
+    scr.key(*["Return"] * 5)                 # from field to field, then OK
+    expect(wait_for(lambda: not scr.search("Edit host"), 5), "Edit host stayed")
+    wait_new("ssh", sshs, "the probe of the edited host")
+    expect(wait_for(lambda: not scr.search(dialog_title), 5), "the menu of a row Edit host took away stayed")
+    expect(wait_for(lambda: gone(int(hang[1])) and gone(int(hang[2])), 5),
+           "the listing of the menu Edit host took away still runs")
+    expect(count("relay") == relays, "a relay started: %s" % calls(state))
+    stop_proc(fx)
+
+    # 16. A VNC viewer that remmina shows (the one process of every remmina
+    #     connection: everyone's windows): Disconnect stops the relay beside
+    #     it and leaves it running; KILL, the deliberate teardown, stops it.
+    config(_vnc_viewer="remmina")
+    flag("net-vnc-stays", True)
+    mode("ok")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    vncs = count("net-vnc")
+    d = open_dialog()
+    scr.named(d, "@3")
+    scr.click(scr.named(d, "Whole desktop (VNC)"))
+    shared = wait_new("net-vnc", vncs, "Whole desktop (VNC), shown by remmina")
+    dialog_gone()
+    choose(0, 3)                             # Relay apps... (attached)
+    d = open_dialog()
+    scr.named(d, "keeps running (VNC viewer)")
+    relays = count("relay")
+    scr.click(scr.named(d, "Relay all"))
+    beside = wait_new("relay", relays, "Relay all beside the remmina viewer")
+    dialog_gone()
+    time.sleep(1)
+    scr.click(run_button(0))                 # Disconnect
+    expect(wait_for(lambda: ["term", beside[1]] in calls(state) and gone(int(beside[1])), 6),
+           "Disconnect did not stop the relay beside the remmina viewer")
+    time.sleep(2.5)                          # (Disconnect's second round comes after 2 s)
+    expect(["term", shared[1]] not in calls(state) and not gone(int(shared[1])),
+           "Disconnect stopped the VNC viewer that remmina shows")
+    choose(0, 2)                             # KILL
+    scr.click(run_button(0))
+    expect(wait_for(lambda: not running(int(shared[1])), 5), "KILL left the VNC viewer that remmina shows")
+    flag("net-vnc-stays", False)
+    stop_proc(fx)
+
+    # 17. When no relay can be set up (here the key of the user who logs in
+    #     has a blank in its path, which xpra-view's --ssh= cannot carry),
+    #     Attach's menu says why, lists nothing and offers no Relay all,
+    #     but still Whole desktop (VNC), the VNC viewer.
+    config(localhost={"ssh_user": "relaytest"}, _user_keys={"relaytest": "/no such/relaytest key"})
+    lists, vncs, relays = count("list"), count("net-vnc"), count("relay")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    d = open_dialog()
+    scr.named_like(d, 'message: Cannot relay the applications of localhost :%d: the ssh argument '
+                      '"/no such/relaytest key" has a blank in it' % a)
+    scr.named(d, "hint: " + whole)
+    scr.named(d, "Close")
+    scr.click(scr.named(d, "Relay all"))     # (off)
+    time.sleep(0.5)
+    scr.click(scr.named(d, "Whole desktop (VNC)"))
+    viewer = wait_new("net-vnc", vncs, "Whole desktop (VNC) when nothing can be relayed")
+    dialog_gone()
+    expect(viewer[2] == "localhost:%d" % a, "Whole desktop ran net-vnc %s" % viewer[2:])
+    expect(count("list") == lists and count("relay") == relays, "a listing or a relay ran: %s" % calls(state))
+    stop_proc(fx)
+
+    # 18. An ordinary VNC row (b's, no -xpra) whose VNC viewer remmina
+    #     shows, on the row's first drawing: Attach runs it, and the
+    #     attached row's default, Disconnect, stops it at the first press,
+    #     as it always did, for the row holds nothing else (beside a relay
+    #     it is left running: step 16).  The row turns back: ▶ is Attach.
+    config(_vnc_viewer="remmina")
+    flag("net-vnc-stays", True)
+    vncs = count("net-vnc")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    rows()
+    scr.click(run_button(1))                 # Attach, b's default
+    shown = wait_new("net-vnc", vncs, "Attach on :%d, shown by remmina" % b)
+    expect(shown[2] == "localhost:%d" % b, "Attach ran net-vnc %s" % shown[2:])
+    time.sleep(1)
+    scr.click(run_button(1))                 # Disconnect
+    expect(wait_for(lambda: ["term", shown[1]] in calls(state), 5) and wait_for(lambda: gone(int(shown[1])), 5),
+           "the first Disconnect did not stop the VNC viewer that remmina shows, on a row that holds nothing else")
+    flag("net-vnc-stays", False)
+    time.sleep(1.5)                          # (the reap timer turns the row back)
+    scr.click(run_button(1))                 # Attach again
+    again = wait_new("net-vnc", vncs + 1, "▶ on :%d after Disconnect" % b)
+    expect(again[2] == "localhost:%d" % b, "▶ on :%d after Disconnect ran net-vnc %s" % (b, again[2:]))
+    stop_proc(fx)
+
+    # 19. A desktop on another machine whose ps is busybox's: it knows no
+    #     width, and cuts the name of the user who started the Xvnc to 8
+    #     characters with no "+" ("kevincam"), which cannot be told from a
+    #     name of 8.  That user, who logs in for the listing, Relay and Xpra
+    #     attach, is the owner of the display's socket instead, by the whole
+    #     name (stat, here its stand-in: "kevincameron").  The other machine
+    #     is this one, as bbhost, through the ssh stand-in; find-xpra
+    #     probes no other.
+    config(hosts=("bbhost",))
+    write_stat_stand_in(stub)
+    flag("ssh-here", True)
+    bbhost = find_xpra_argv(net_mgr, "--no-local", "--host=bbhost")
+    r = subprocess.run(bbhost + ["--list"], capture_output=True, text=True, timeout=90, env=env, cwd=workdir)
+    expect(["bbhost", ":%d" % a, "vnc+xpra", "kevincam"] in [line.split()[:4] for line in r.stdout.splitlines()],
+           "find-xpra --list does not show bbhost :%d (vnc+xpra) as kevincam's:\n%s%s" % (a, r.stdout, r.stderr))
+    lists, relays, xs = count("list"), count("relay"), count("xpra")
+    fx = procs.popen(bbhost, fx_log, env=env, cwd=workdir)
+    rows()
+    bb_title = "find-xpra: relay apps of bbhost :%d" % a
+    bb_ssh = ("--ssh=ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "
+              "-o ServerAliveInterval=3 -o ServerAliveCountMax=2")
+    bb_url = "ssh://kevincameron@bbhost/%d" % a
+    scr.click(run_button(0))                 # Attach: the menu
+    d = scr.window(bb_title)
+    listing = wait_new("list", lists, "the listing of bbhost :%d" % a)
+    expect(listing[2:] == ["--list", bb_ssh, bb_url], "listing: %s" % listing)
+    scr.named(d, "@3")
+    scr.click(scr.named(d, "Relay"))
+    relay = wait_new("relay", relays, "Relay on bbhost :%d" % a)
+    expect(wait_for(lambda: not scr.search(bb_title), 5), "the dialog stayed")
+    expect(relay[2:] == ["--app=@3", bb_ssh, bb_url], "relay: %s" % relay)    # (no --choose: step 8)
+    disconnect(relay, "the relay on bbhost")
+    choose(0, 1)                             # Xpra attach
+    scr.click(run_button(0))
+    stock = wait_new("xpra", xs, "Xpra attach on bbhost :%d" % a)
+    expect(stock[2:] == ["attach", bb_ssh, bb_url], "xpra: %s" % stock)
+    disconnect(stock, "the stock client on bbhost")
+    flag("ssh-here", False)
+    os.unlink(os.path.join(stub, "stat"))
+    stop_proc(fx)
+
+    # And all that without a Perl warning or a Tk error from find-xpra.
+    no_complaints("")
+
+
+def test_attach(workdir, procs):
+    need("Xvfb", "xdotool", "xwininfo", "xclock", "xpra")
+    if subprocess.run(["perl", "-MTk", "-e", "1"], capture_output=True).returncode != 0:
+        raise Skip("needs Perl/Tk")
+    tightvnc_xvnc()
+    screen_n, a = free_display(), free_display()
+    XServer(procs, workdir, screen_n,
+            ["Xvfb", ":%d" % screen_n, "-screen", "0", "1280x1024x24", "-nolisten", "tcp"], "xvfb")
+    start_xvnc(procs, workdir, a, "-xpra")
+    # A program on the desktop, with a title of its own, placed below where
+    # find-xpra's window will be: the client shows it at the same place on
+    # the Xvfb (which has no window manager), and above find-xpra's window
+    # it would take the test's clicks.
+    title = "fx-attach-%d" % a
+    procs.popen(["xclock", "-geometry", "120x120+400+400", "-title", title],
+                open(os.path.join(workdir, "xclock.log"), "ab"),
+                env=clean_env(DISPLAY=":%d" % a, XAUTHORITY=os.path.join(workdir, "xauth")))
+    net_mgr = start_net_mgr(procs, workdir)
+    cfg = write_config(workdir, keep=(a,), _geometry="1000x300+0+0", **{"*": {"dpi": 96}})
+    # A VNC action picked by mistake would start a viewer: net-vnc here only
+    # says it was run.  The xpra on PATH is the real one.
+    stub = os.path.join(workdir, "bin")
+    os.makedirs(stub)
+    with open(os.path.join(stub, "net-vnc"), "w") as f:
+        f.write('#!/bin/sh\necho "net-vnc $*" >> "%s"\n' % os.path.join(workdir, "net-vnc.log"))
+    os.chmod(os.path.join(stub, "net-vnc"), 0o755)
+    # The stock client's runtime directory (its client socket and the like),
+    # directly in /tmp: a unix socket's path has room for 107 bytes.  Its
+    # D-Bus address leads nowhere: no session bus is reached, none started.
+    runtime = tempfile.mkdtemp(prefix="fx-run-", dir="/tmp")
+    procs.dirs.append(runtime)
+    env = clean_env(DISPLAY=":%d" % screen_n, XDG_CONFIG_HOME=cfg, TMPDIR=workdir, XDG_RUNTIME_DIR=runtime,
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=" + os.path.join(runtime, "no-bus"),
+                    PATH=stub + os.pathsep + os.environ.get("PATH", ""))
+    for k in ("XPRA", "XPRA_VIEW"):
+        env.pop(k, None)
+    scr = Screen(screen_n)
+    main_title = "find-xpra: attach to X11 session"
+    client = r"(?:^|[ /])xpra attach (?:.* )?:%d$" % a
+
+    def row():
+        main = scr.window(main_title, 30)
+        found = wait_for(lambda: len(scr.rows(main)) == 1 and scr.rows(main), 10)
+        expect(found, "find-xpra's window has not the one row of :%d" % a)
+        return found[0]
+
+    def clients():
+        """The stock clients on :a running (each the test's to stop)."""
+        pids = pids_matching(client)
+        for pid in pids:
+            procs.others[pid] = client
+        return pids
+
+    def shown():
+        """The windows titled after the program on the Xvfb (the stock
+        client calls them "TITLE on :N" by default: its "title" setting)."""
+        out = scr.run("xdotool", "search", "--name", "^%s( |$)" % re.escape(title))
+        return out.split()
+
+    def attached(what):
+        pids = wait_for(clients, 15)
+        expect(pids, "%s started no `xpra attach :%d`" % (what, a))
+        expect("--dpi=96" in command_line(pids[0]), "no --dpi=96: %s" % command_line(pids[0]))
+        expect(wait_for(shown, 30), "the stock client did not show %r on :%d" % (title, screen_n))
+        say("%s: %s shows %r" % (what, command_line(pids[0]), title))
+        return pids
+
+    def disconnected(what):
+        scr.click(row()[1]["id"])             # Disconnect: the attached row's default
+        expect(wait_for(lambda: not clients(), 10), "Disconnect left the stock client of %s running" % what)
+        expect(wait_for(lambda: not shown(), 10), "the window stayed after Disconnect (%s)" % what)
+
+    fx_log = open(os.path.join(workdir, "find-xpra.log"), "ab")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+
+    # 1. Xpra attach, the second entry of the (detached) vnc+xpra row's
+    #    menu: the stock client, `xpra attach --dpi=96 :N`, shows the
+    #    desktop's program on the Xvfb.
+    scr.click(row()[0]["id"], 20, 10)
+    time.sleep(0.3)
+    scr.key("Down", "Return")
+    scr.click(row()[1]["id"])
+    attached("Xpra attach")
+
+    # 2. It holds the row: ▶ is now Disconnect, which ends it.
+    disconnected("step 1")
+    time.sleep(1.5)                           # the reap timer turns the row back
+
+    # 3. Again (now the row's default); find-xpra started again (as Rescan
+    #    does) finds the client running and adopts it: Disconnect ends it.
+    scr.click(row()[1]["id"])
+    pids = attached("Xpra attach again")
+    stop_proc(fx)
+    expect(all(running(pid) for pid in pids), "the stock client went with find-xpra")
+    fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
+    disconnected("the adopted client")
+    stop_proc(fx)
+    expect(not os.path.exists(os.path.join(workdir, "net-vnc.log")), "a VNC viewer was started")
+
+    # And all that without a Perl warning or a Tk error from find-xpra.
+    fx_log.flush()
+    with open(fx_log.name, errors="replace") as f:
+        bad = [line for line in f if ("%s line " % FIND_XPRA) in line or "Tk::Error" in line]
+    expect(not bad, "find-xpra complained:\n" + "".join(bad[:10]))
+
+
+TESTS = [("syntax", test_syntax), ("units", test_units), ("probe", test_probe), ("dialog", test_dialog),
+         ("attach", test_attach)]
+
+
+def main():
+    global VERBOSE, FIND_XPRA
+    args = sys.argv[1:]
+    if "-v" in args:
+        VERBOSE = True
+        args.remove("-v")
+    for a in [a for a in args if a.startswith("--find-xpra=")]:
+        FIND_XPRA = os.path.abspath(a.split("=", 1)[1])
+        args.remove(a)
+    if any(a.startswith("-") for a in args):
+        print(__doc__.strip())
+        return 2
+    names = [n for n, _ in TESTS]
+    for a in args:
+        if a not in names:
+            print("run-tests: no test %s (there are %s)" % (a, ", ".join(names)), file=sys.stderr)
+            return 2
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    os.makedirs(OUT, exist_ok=True)
+    passed = failed = skipped = 0
+    for name, fn in TESTS:
+        if args and name not in args:
+            continue
+        workdir = tempfile.mkdtemp(prefix=name + "-", dir=OUT)
+        procs = Procs()
+        t0 = time.time()
+        status, detail = "ok", ""
+        try:
+            fn(workdir, procs)
+        except Skip as e:
+            status, detail = "skip", str(e)
+        except Fail as e:
+            status, detail = "FAIL", str(e)
+        except Stopped:
+            procs.stop()
+            print("stopped")
+            return 1
+        except Exception as e:
+            status, detail = "FAIL", "%s: %s" % (type(e).__name__, e)
+        finally:
+            try:
+                procs.stop()
+            except Stopped:
+                pass
+        print("%-8s %-6s %5.1fs  %s" % (name, status, time.time() - t0, detail), flush=True)
+        if status == "ok":
+            passed += 1
+            shutil.rmtree(workdir, ignore_errors=True)
+        elif status == "skip":
+            skipped += 1
+            shutil.rmtree(workdir, ignore_errors=True)
+        else:
+            failed += 1
+    print("%d passed, %d failed, %d skipped" % (passed, failed, skipped))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

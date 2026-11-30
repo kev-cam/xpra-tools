@@ -1,0 +1,30 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# fake-net-vnc - stands in for net-vnc, the VNC viewer find-xpra runs
+# (Attach on a VNC row, Whole desktop (VNC), Secure VNC, ...), in its
+# tests: run-tests puts it first in PATH as "net-vnc".  Every run appends
+# "net-vnc PID ARGS" to $FX_STATE/calls.log (tab-separated, the arguments
+# joined by blanks).  It exits at once, unless $FX_STATE/net-vnc-stays
+# exists: then, as a viewer, it runs until it is stopped, logging "term
+# PID" when a TERM comes.  It names itself "net-vnc ARGS" for ps, so that
+# run-tests stops it when a test ends.
+
+use strict;
+use warnings;
+
+my $state = $ENV{FX_STATE} or die "fake-net-vnc: FX_STATE is not set\n";
+my @args = @ARGV;
+$0 = join(' ', 'net-vnc', @args);
+
+sub logline {
+    open my $fh, '>>', "$state/calls.log" or return;
+    print $fh join("\t", @_), "\n";
+    close $fh;
+}
+
+logline('net-vnc', $$, join(' ', @args));
+exit 0 unless -e "$state/net-vnc-stays";
+$SIG{TERM} = sub { logline('term', $$); exit 0 };
+sleep 1 while 1;

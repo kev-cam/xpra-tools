@@ -1,0 +1,633 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# units.pl FIND-XPRA - find-xpra's helpers for the relay of chosen
+# applications, run alone: each sub is taken out of find-xpra's source
+# (from "sub NAME {" to the "}" that ends it at the start of a line) and
+# evaluated here, where the file-level variables it reads are stand-ins
+# set by each case.  find-xpra itself cannot be loaded: it runs its
+# discovery as it loads.  Prints "ok"/"FAIL" per check; exits 1 on a FAIL.
+
+use strict;
+use warnings;
+
+my $src_path = shift or die "usage: units.pl FIND-XPRA\n";
+open my $fh, '<', $src_path or die "units.pl: $src_path: $!\n";
+my $src = do { local $/; <$fh> };
+close $fh;
+
+my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
+              _adopt_match _parse_app_list _ui_text _app_windows_text
+              _argv0_basename ssh_opts ssh_target _sess_target
+              _host_login_user _local_user _name_cut _relay_target _sh_word
+              _xpra_vnc_attach_cmd _dpi_for _xpra_bin _xpra_view_bin
+              _xpra_view_has _row_actions _last_action_key
+              _remembered_action _bump_usage _row_pids _row_forget
+              _row_start _relay_running _row_viewers _disconnect_pids
+              _drop_session_ui);
+
+# The stand-ins for find-xpra's file-level variables these subs read.
+my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
+my @sessions;                   # (the sessions listed)
+our %XPRA_VIEW_HELP;
+our $XPRA_BIN;
+$ENV{XPRA} = 'xpra';            # (what _xpra_bin runs: the stock client)
+sub _dbg { }
+sub _save_settings { }
+# Display :N's owner here, as its socket says (find-xpra's _display_owner,
+# tried alone further down as _display_owner_real).
+our %DISPLAY_OWNER;
+sub _display_owner { return $DISPLAY_OWNER{ $_[0] } }
+# spawn_attach: no process, a made-up pid; what it was asked is kept.  As
+# the real one, it says in $sess->{_remmina} whether remmina shows it
+# (here: a command "remmina-net-vnc").
+our (@SPAWNED, $NEXT_PID);
+$NEXT_PID = 1000;
+sub spawn_attach {
+    my ($sess, $label, @cmd) = @_;
+    push @SPAWNED, [$label, @cmd];
+    $sess->{_remmina} = (@cmd && $cmd[0] eq 'remmina-net-vnc') ? 1 : 0;
+    return ++$NEXT_PID;
+}
+# A widget: destroy() and Tk::Exists() are all the subs here ask of one.
+{
+    package FakeWidget;
+    sub new { my ($class, $name) = @_; return bless { name => $name, destroyed => 0 }, $class }
+    sub destroy { $_[0]{destroyed}++ }
+    package Tk;
+    sub Exists { my ($w) = @_; return ($w && !$w->{destroyed}) ? 1 : 0 }
+}
+use IO::Select;
+use POSIX ();
+use File::Temp qw(tempdir);
+
+my $code = '';
+for my $name (@SUBS) {
+    $src =~ /^(sub \Q$name\E \{\n.*?^\}\n)/ms
+        or die "units.pl: no sub $name in $src_path\n";
+    $code .= $1;
+}
+# _display_owner itself, under another name (the stand-in above takes its
+# place in what calls it).
+$src =~ /^sub _display_owner (\{\n.*?^\}\n)/ms
+    or die "units.pl: no sub _display_owner in $src_path\n";
+$code .= "sub _display_owner_real $1";
+eval "$code; 1" or die "units.pl: the subs do not compile here: $@";
+
+my ($passed, $failed) = (0, 0);
+sub check {
+    my ($what, $got, $want) = @_;
+    $got  //= '(undef)';
+    $want //= '(undef)';
+    if ($got eq $want) {
+        $passed++;
+    } else {
+        $failed++;
+        print "FAIL $what\n     got:  $got\n     want: $want\n";
+    }
+}
+sub dump_app {
+    my ($app) = @_;
+    return join('|', map { my $v = $app->{$_}; ref $v ? join(',', @$v) : $v }
+                     qw(sel pid windows hidden types class machine relayed
+                        title command desktop));
+}
+
+# --- the 6th field of a __psvnc__ record ---------------------------------
+for my $c (
+    ['Xvnc :1 -desktop X -auth /h/.Xauthority -geometry 1024x768 -depth 24 '
+     . '-rfbwait 120000 -rfbauth /h/.vnc/passwd -rfbport 5901 '
+     . '-fp /usr/share/fonts/X11/misc/ -co /etc/X11/rgb -xpra',     1],
+    ['/usr/bin/Xtightvnc :4 -xpra -geometry 3200x2000',             1],
+    ['/tmp/b/Xvnc-bb3213f :731 -auth /tmp/a -xpra -fp /f/',         1],
+    ['Xvnc :1 -xpra -xpraport 14501',                               1],
+    ['Xvnc :1 -xpra -xprasocket /tmp/s',                            0],
+    ['Xvnc :1 -xprasocket /tmp/s',                                  0],
+    ['Xvnc :1 -xpraport 14501',                                     0],
+    ['Xvnc :1 -geometry 800x600',                                   0],
+    ['Xvnc :1 -xprafoo',                                            0],
+    ['x11vnc -display :0 -xpra',                                    0],
+    ['Xtigervnc :1 -xpra',                                          0],
+    ['sh -c Xvnc :1 -xpra',                                         0],
+    ['/usr/bin/perl /usr/bin/tightvncserver -xpra :4',              0],
+) {
+    check("_xvnc_xpra_flag($c->[0])", _xvnc_xpra_flag($c->[0]), $c->[1]);
+}
+
+# --- a session marked as an Xvnc -xpra desktop, and its kind --------------
+{
+    my $s = { kind => 'xpra', xpra_listed => 1, user => 'claude' };
+    _mark_xpra_vnc($s, { user => 'wdkc', xpra => 1 });
+    check('_mark_xpra_vnc kind',      $s->{kind}, 'vnc');
+    check('_mark_xpra_vnc xpra_sock', $s->{xpra_sock}, 1);
+    check('_mark_xpra_vnc xpra_user', $s->{xpra_user}, 'wdkc');
+    check('_mark_xpra_vnc xpra_listed', exists $s->{xpra_listed} ? 1 : 0, 0);
+    check('_kind_label vnc+xpra', _kind_label($s), 'vnc+xpra');
+    check('_kind_label vnc',  _kind_label({ kind => 'vnc' }), 'vnc');
+    check('_kind_label xpra', _kind_label({ kind => 'xpra', xpra_sock => 1 }), 'xpra');
+    # The owner of the display's socket, as the probe's stat printed it,
+    # by the whole name, wins over ps (busybox's cuts it to 8, no "+").
+    my $bb = { kind => 'vnc', user => 'kevincam' };
+    _mark_xpra_vnc($bb, { user => 'kevincam', xpra => 1 }, 'kevincameron');
+    check('_mark_xpra_vnc: the socket\'s owner wins over ps', $bb->{xpra_user}, 'kevincameron');
+    check('_mark_xpra_vnc: user stays as ps shows it', $bb->{user}, 'kevincam');
+    my $np = { kind => 'vnc' };
+    _mark_xpra_vnc($np, { user => 'kevinca+', xpra => 1 }, '');
+    check('_mark_xpra_vnc: no socket owner, ps', $np->{xpra_user}, 'kevinca+');
+}
+
+# --- the viewers _scan_attached recognises --------------------------------
+for my $c (
+    ['xpra-view --app=@1 --choose :731',                 'relay local 731'],
+    ['/usr/local/bin/xpra-view --app=@1 --app=pid:42 --choose '
+     . '--ssh=ssh -o ConnectTimeout=3 -o HostName=192.168.1.3 '
+     . 'ssh://claude@nas3/4',                            'relay nas3 4'],
+    ['xpra-view --app=@2 ssh://wdkc@localhost/12',       'relay localhost 12'],
+    ['xpra-view ssh://nas3:2222/5 -v',                   'relay nas3 5'],
+    ['xpra-view ssh://nas3/:6',                          'relay nas3 6'],
+    ['xpra-view --list :731',                            'none'],
+    ['xpra-view --list --ssh=ssh -o X=1 ssh://u@h/4',    'none'],
+    ['bash -c xpra-view :731',                           'none'],
+    ['xpra-view-old --app=@1 :731',                      'none'],
+    ['xpra-view :731',                                   'relay local 731'],
+    ['xpra-view --ssh=ssh -o ConnectTimeout=3 ssh://wdkc@localhost/731',
+                                                         'relay localhost 731'],
+    ['/usr/bin/python3 /usr/bin/xpra attach ssh://nas3/20', 'xpra nas3 20'],
+    ['xpra attach :20',                                  'xpra local 20'],
+    ['/usr/bin/xpra attach --dpi=96 :731',               'xpra local 731'],
+    ['xpra attach --ssh=ssh -o ConnectTimeout=3 -i /k/x ssh://wdkc@localhost/731',
+                                                         'xpra localhost 731'],
+    ["xpra attach --ssh=ssh -i '/home/x/my key' -o HostName=192.168.15.3 "
+     . '--dpi=144 ssh://claude@nas3/4',                  'xpra nas3 4'],
+    ['vncviewer localhost:5',                            'vnc local 5'],
+    ['vncviewer localhost::15904',                       'vnc - 4'],
+) {
+    my $v = _viewer_of($c->[0]);
+    my $got = $v ? join(' ', $v->{type}, ($v->{local} ? 'local' : $v->{host} // '-'),
+                        $v->{disp_n}) : 'none';
+    check("_viewer_of($c->[0])", $got, $c->[1]);
+}
+
+# --- which row a viewer found running holds --------------------------------
+{
+    my %own  = (kind => 'vnc', xpra_sock => 1, host => 'localhost', local => 1,
+                disp_n => 731);
+    my %nas3 = (kind => 'vnc', xpra_sock => 1, host => 'nas3', ip => '192.168.15.3',
+                local => 0, disp_n => 4);
+    my %vnc  = (kind => 'vnc', host => 'localhost', local => 1, disp_n => 731);
+    my %xp   = (kind => 'xpra', host => 'localhost', local => 1, disp_n => 731);
+    for my $c (
+        [\%own,  'xpra attach :731',                                       1],
+        [\%own,  '/usr/bin/xpra attach --dpi=96 :731',                     1],
+        [\%own,  'xpra attach --ssh=ssh -o X=1 ssh://wdkc@localhost/731',  1],
+        [\%nas3, 'xpra attach --ssh=ssh -o HostName=192.168.15.3 ssh://claude@nas3/4', 1],
+        [\%nas3, 'xpra attach --ssh=ssh ssh://claude@192.168.15.3/4',      1],
+        [\%nas3, 'xpra attach --ssh=ssh ssh://claude@localhost/4',         0],
+        [\%nas3, 'xpra attach :4',                                         0],
+        [\%vnc,  'xpra attach :731',                                       0],
+        [\%xp,   'xpra attach :731',                                       1],
+        [\%own,  'xpra-view :731',                                         1],
+        [\%own,  'xpra-view --ssh=ssh -o X=1 ssh://wdkc@localhost/731',    1],
+        [\%nas3, 'xpra-view --ssh=ssh ssh://claude@192.168.15.3/4',        1],
+        [\%xp,   'xpra-view :731',                                         0],
+        [{ %own, disp_n => 5 }, 'vncviewer localhost:5',                   1],
+    ) {
+        my ($s, $cmd, $want) = @$c;
+        my $f = _viewer_of($cmd);
+        check("_adopt_match($s->{kind}" . ($s->{xpra_sock} ? '+xpra' : '')
+              . " $s->{host}, $cmd)", ($f ? _adopt_match($s, $f) : 'none'), $want);
+    }
+}
+
+# --- reading xpra-view --list ----------------------------------------------
+{
+    my $out = join('',
+        "#SELECTOR\tPID\tWINDOWS\tHIDDEN\tTYPES\tCLASS\tMACHINE\tRELAYED\tTITLE\tCOMMAND\n",
+        "# attached: xpra-view 0.4 on clevo-lx\n",
+        "\@2\t4100\t1\t0\tDESKTOP\tcaja.Caja\tclevo-lx\tno\tx-caja-desktop\tcaja -n\n",
+        "\@1\t4242\t1\t0\tNORMAL\txclock.XClock\tclevo-lx\tno\txclock\txclock -geometry 200x200\n",
+        "\@3\t4250\t2\t0\tNORMAL,DIALOG\tappwin-a.Appwin\tclevo-lx\tyes\tappwin-a\t/tmp/appwin appwin-a\n",
+        "\@4\t0\t0\t1\tnormal\t\t\tno\tTitle  with spaces\t\n",
+        "\@5\t4300\t1\t0\tDOCK\tmate-panel.Mate-panel\tclevo-lx\tno\tTop Panel\tmate-panel\n",
+        "garbage without tabs\n",
+        "\@6\t77\t1\t0\tNORMAL\tx.X\th\tYES\t\xc3\xa9t\xc3\xa9\n");    # 9 fields
+    my $l = _parse_app_list($out);
+    check('list: header', $l->{header}, 1);
+    check('list: attached', $l->{attached}, 'xpra-view 0.4 on clevo-lx');
+    check('list: order', join(' ', map { $_->{sel} } @{ $l->{apps} }), '@1 @3 @4 @6 @2 @5');
+    check('list: bad', join('|', @{ $l->{bad} }), 'garbage without tabs');
+    my %a = map { $_->{sel} => $_ } @{ $l->{apps} };
+    check('list: @1', dump_app($a{'@1'}),
+          '@1|4242|1|0|NORMAL|xclock.XClock|clevo-lx|0|xclock|xclock -geometry 200x200|0');
+    check('list: @3', dump_app($a{'@3'}),
+          '@3|4250|2|0|NORMAL,DIALOG|appwin-a.Appwin|clevo-lx|1|appwin-a|/tmp/appwin appwin-a|0');
+    check('list: @4 (empty fields, lower case type)', dump_app($a{'@4'}),
+          '@4|0|0|1|NORMAL|||0|Title  with spaces||0');
+    check('list: @2 desktop', dump_app($a{'@2'}),
+          '@2|4100|1|0|DESKTOP|caja.Caja|clevo-lx|0|x-caja-desktop|caja -n|1');
+    check('list: @5 panel', $a{'@5'}{desktop}, 1);
+    check('list: @6 no COMMAND, YES', dump_app($a{'@6'}),
+          "\@6|77|1|0|NORMAL|x.X|h|1|\xc3\xa9t\xc3\xa9||0");
+
+    my $stock = "#SELECTOR\tPID\tWINDOWS\tHIDDEN\tTYPES\tCLASS\tMACHINE\tRELAYED\tTITLE\tCOMMAND\r\n"
+              . "pid:1234\t1234\t2\t0\tNORMAL\tgedit.Gedit\tclevo-lx\tno\tdoc.txt\tgedit doc.txt\r\n"
+              . "class:xterm\t0\t1\t0\tNORMAL\txterm.XTerm\t\tno\tterm\t\r\n";
+    $l = _parse_app_list($stock);
+    check('stock: selectors', join(' ', map { $_->{sel} } @{ $l->{apps} }), 'pid:1234 class:xterm');
+    check('stock: CRLF title', $l->{apps}[0]{title}, 'doc.txt');
+    check('stock: no attached', $l->{attached}, undef);
+
+    $l = _parse_app_list("#SELECTOR\tPID\n# attached: \n");
+    check('only a header: apps', scalar @{ $l->{apps} }, 0);
+    check('only a header: header', $l->{header}, 1);
+    check('empty attached name', $l->{attached}, undef);
+    $l = _parse_app_list('');
+    check('nothing: header', $l->{header}, undef);
+    check('nothing: apps', scalar @{ $l->{apps} }, 0);
+    $l = _parse_app_list("\tno selector\t1\t0\tNORMAL\tx.X\th\tno\tt\tc\n");
+    check('empty selector is bad', scalar @{ $l->{bad} }, 1);
+}
+
+# --- what the dialog shows -------------------------------------------------
+{
+    check('_ui_text controls', _ui_text("a\tb\x01c\x7fd"), 'a b c d');
+    check('_ui_text C1 after decoding', _ui_text("x\xc2\x85y"), 'x y');
+    check('_ui_text cut', _ui_text('abcdefghij', 8), 'abcde...');
+    check('_ui_text lines', _ui_text("l1\n\tl2\x02", -1), "l1\n\tl2 ");
+    check('_ui_text bad UTF-8', _ui_text("a\xffb"), "a\x{fffd}b");
+    my $app = sub { my %a = (types => ['NORMAL'], windows => 1, hidden => 0, desktop => 0, @_); \%a };
+    check('windows: 1', _app_windows_text($app->()), '1 window');
+    check('windows: 2+1', _app_windows_text($app->(windows => 2, hidden => 1)), '2 windows, 1 hidden');
+    check('windows: 0+2', _app_windows_text($app->(windows => 0, hidden => 2)), '0 windows, 2 hidden');
+    check('windows: desktop', _app_windows_text($app->(types => ['DESKTOP'], desktop => 1)),
+          'desktop background: not shown');
+    check('windows: panel', _app_windows_text($app->(types => ['DOCK'], desktop => 1)), 'panel');
+}
+
+# --- the relay's login, URL and --ssh= ---------------------------------------
+{
+    my $me = _local_user();
+    my $T = sub {
+        my $t = _relay_target({ @_ });
+        return defined $t->{error} ? "error: $t->{error}"
+             : join(' | ', $t->{url}, $t->{ssh} // '-');
+    };
+    my $base = 'ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new '
+             . '-o ServerAliveInterval=3 -o ServerAliveCountMax=2';
+    my %own   = (host => 'localhost', disp => ':731', disp_n => 731, local => 1);
+    my %nas3  = (host => 'nas3', ip => '192.168.15.3', disp => ':4', disp_n => 4,
+                 local => 0, user => 'claude', xpra_user => 'claude');
+
+    check('relay: own desktop here', $T->(%own, user => $me, xpra_user => $me), ':731 | -');
+    check('relay: own, owner unknown', $T->(%own), ':731 | -');
+    check('relay: another user here', $T->(%own, user => 'wdkc', xpra_user => 'wdkc'),
+          "ssh://wdkc\@localhost/731 | $base");
+    $SETTINGS = { _user_keys => { wdkc => '/k/wdkc_ed25519', claude => '/k/claude' } };
+    check('relay: another user here, with a key', $T->(%own, xpra_user => 'wdkc'),
+          "ssh://wdkc\@localhost/731 | $base -i /k/wdkc_ed25519");
+    $SETTINGS = {};
+    $ssh_user = 'dkc';          # --ssh-user: not who logs in to the socket's owner
+    check('relay: remote, the owner logs in', $T->(%nas3),
+          "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3");
+    check('relay: xpra_user wins over user', $T->(%nas3, user => 'dkc'),
+          "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3");
+    $SETTINGS = { nas3 => { ssh_user => 'wdkc', ssh_port => 2222 } };
+    check('relay: per-host ssh user and port', $T->(%nas3),
+          "ssh://wdkc\@nas3/4 | $base -o HostName=192.168.15.3 -p 2222");
+    $SETTINGS = { _extra_hosts => [ { name => 'nas3', ip => '192.168.15.3', user => 'kc' } ] };
+    check('relay: Add-host user', $T->(%nas3),
+          "ssh://kc\@nas3/4 | $base -o HostName=192.168.15.3");
+    $SETTINGS = { _ssh_extra_args => '-C  -Y' };
+    $ssh_key = '/k/explicit';
+    $no_prompt = 1;             # interactive: no BatchMode even so
+    check('relay: --ssh-key, extra args, no BatchMode', $T->(%nas3),
+          "ssh://claude\@nas3/4 | $base -i /k/explicit -C -Y -o HostName=192.168.15.3");
+    ($ssh_key, $no_prompt) = (undef, undef);
+    $SETTINGS = { _user_keys => { claude => '/home/x/my key' } };
+    check('relay: a blank in an ssh argument', $T->(%nas3),
+          "error: the ssh argument \"/home/x/my key\" has a blank in it, "
+          . "and xpra-view's --ssh= cannot quote it");
+    $SETTINGS = {};
+    check('relay: an added host by its address',
+          $T->(%nas3, host => 'vm1', ip => '10.0.0.5', _extra => 1),
+          "ssh://claude\@10.0.0.5/4 | $base");
+    check('relay: owner unknown', $T->(%nas3, user => '', xpra_user => undef),
+          'error: who started its Xvnc is not known');
+    check('relay: no display number', $T->(%nas3, disp_n => undef),
+          'error: it has no display number');
+    $ssh_user = undef;
+
+    # A long user name, which ps cuts short ("kevinca+"): here the owner of
+    # the display's socket logs in, whole; elsewhere it is refused, unless
+    # the host's SSH user says who.
+    my $cut = 'error: ps on nas3 shows the name of the user who started its Xvnc '
+            . 'cut short ("kevinca+"): set that user as the SSH user in the '
+            . "host's Settings";
+    %DISPLAY_OWNER = (731 => $me);
+    check('relay: own desktop here, ps cut the name',
+          $T->(%own, user => 'kevinca+', xpra_user => 'kevinca+'), ':731 | -');
+    %DISPLAY_OWNER = (731 => 'kevincameron');
+    check('relay: another user here, ps cut the name',
+          $T->(%own, user => 'kevinca+', xpra_user => 'kevinca+'),
+          "ssh://kevincameron\@localhost/731 | $base");
+    check('relay: the socket\'s owner wins over ps',
+          $T->(%own, user => 'wdkc', xpra_user => 'wdkc'),
+          "ssh://kevincameron\@localhost/731 | $base");
+    %DISPLAY_OWNER = ();
+    check('relay: here, no socket, ps cut the name',
+          $T->(%own, user => 'kevinca+', xpra_user => 'kevinca+'),
+          'error: ps here shows the name of the user who started its Xvnc '
+          . 'cut short ("kevinca+"): set that user as the SSH user in the '
+          . "host's Settings");
+    check('relay: remote, ps cut the name',
+          $T->(%nas3, user => 'kevinca+', xpra_user => 'kevinca+'), $cut);
+    my $cut32 = ('k' x 31) . '+';
+    check('relay: remote, cut at 32',
+          $T->(%nas3, user => $cut32, xpra_user => $cut32) =~ /cut short/ ? 1 : 0, 1);
+    $SETTINGS = { nas3 => { ssh_user => 'kevincameron' } };
+    check('relay: remote, ps cut the name, the host\'s SSH user set',
+          $T->(%nas3, user => 'kevinca+', xpra_user => 'kevinca+'),
+          "ssh://kevincameron\@nas3/4 | $base -o HostName=192.168.15.3");
+    $SETTINGS = {};
+    for my $c (['kevinca+', 1], ['systemd+', 1], ['claude', 0], ['kevincameron', 0],
+               ['abcdefgh', 0], ['a+', 0], [$cut32, 1], ['k' x 32, 0], [undef, 0]) {
+        check('_name_cut(' . ($c->[0] // 'undef') . ')', _name_cut($c->[0]), $c->[1]);
+    }
+    my $X = _xpra_vnc_attach_cmd({ %nas3, user => 'kevinca+', xpra_user => 'kevinca+' });
+    check('xpra attach: remote, ps cut the name', "error: $X->{error}", $cut);
+}
+
+# --- display :N's owner, as its socket in /tmp/.X11-unix says ----------------
+{
+    my ($sock) = grep { -S $_ || -e $_ } glob('/tmp/.X11-unix/X*');
+    if ($sock && $sock =~ /X(\d+)\z/) {
+        my $n = $1;
+        check("_display_owner($n)", _display_owner_real($n), scalar getpwuid((stat $sock)[4]));
+    } else {
+        print "skip _display_owner on a display: /tmp/.X11-unix has none\n";
+    }
+    my $none = 0;
+    $none++ while -e "/tmp/.X11-unix/X" . (98765 + $none);
+    check('_display_owner of no display', _display_owner_real(98765 + $none), undef);
+}
+
+# --- shell words, as xpra's shlex.split takes them back ----------------------
+{
+    check('_sh_word plain', _sh_word('-oHostName=192.168.1.3'), '-oHostName=192.168.1.3');
+    check('_sh_word path',  _sh_word('/home/u/.ssh/id_ed25519'), '/home/u/.ssh/id_ed25519');
+    check('_sh_word blank', _sh_word('/home/x/my key'), "'/home/x/my key'");
+    check('_sh_word quote', _sh_word("it's"), q{'it'\''s'});
+    check('_sh_word empty', _sh_word(''), "''");
+    check('_sh_word $ " \\', _sh_word('a$b"c\\d'), q{'a$b"c\\d'});
+}
+
+# --- Xpra attach on a vnc+xpra row: the stock client's command ---------------
+{
+    my $me = _local_user();
+    my $X = sub {
+        my $x = _xpra_vnc_attach_cmd({ @_ });
+        return defined $x->{error} ? "error: $x->{error}"
+             : join(' ', @{ $x->{cmd} }) . " | ssh $x->{ssh}";
+    };
+    my $base = 'ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new '
+             . '-o ServerAliveInterval=3 -o ServerAliveCountMax=2';
+    my %own  = (host => 'localhost', disp => ':731', disp_n => 731, local => 1,
+                kind => 'vnc', xpra_sock => 1);
+    my %nas3 = (host => 'nas3', ip => '192.168.15.3', disp => ':4', disp_n => 4,
+                local => 0, kind => 'vnc', xpra_sock => 1, user => 'claude',
+                xpra_user => 'claude');
+
+    $SETTINGS = {};
+    check('xpra attach: own desktop here', $X->(%own, user => $me, xpra_user => $me),
+          'xpra attach :731 | ssh 0');
+    $SETTINGS = { '*' => { dpi => 96 } };
+    check('xpra attach: --dpi', $X->(%own), 'xpra attach --dpi=96 :731 | ssh 0');
+    $SETTINGS = { '*' => { dpi => 96 }, localhost => { dpi => 120 } };
+    check('xpra attach: the host\'s --dpi', $X->(%own), 'xpra attach --dpi=120 :731 | ssh 0');
+    $SETTINGS = { _user_keys => { wdkc => '/k/wdkc' } };
+    check('xpra attach: another user here',
+          $X->(%own, user => 'wdkc', xpra_user => 'wdkc'),
+          "xpra attach --ssh=$base -i /k/wdkc ssh://wdkc\@localhost/731 | ssh 1");
+    $SETTINGS = {};
+    $ssh_user = 'dkc';          # --ssh-user: not who logs in to the socket's owner
+    check('xpra attach: remote, the owner logs in', $X->(%nas3),
+          "xpra attach --ssh=$base -o HostName=192.168.15.3 ssh://claude\@nas3/4 | ssh 1");
+    $SETTINGS = { nas3 => { ssh_user => 'wdkc', ssh_port => 2222, dpi => 144 } };
+    check('xpra attach: per-host ssh user, port and dpi', $X->(%nas3),
+          "xpra attach --ssh=$base -o HostName=192.168.15.3 -p 2222 --dpi=144 "
+          . "ssh://wdkc\@nas3/4 | ssh 1");
+    my $key = "/home/x/my key's";
+    $SETTINGS = { _user_keys => { claude => $key } };
+    my $x = _xpra_vnc_attach_cmd({ %nas3 });
+    my $want = "$base -i '/home/x/my key'\\''s' -o HostName=192.168.15.3";
+    check('xpra attach: a blank in an ssh argument is quoted', $X->(%nas3),
+          "xpra attach --ssh=$want ssh://claude\@nas3/4 | ssh 1");
+    # ... as xpra splits it again (Python's shlex.split, as xpra does).
+    my ($ssh_arg) = grep { /^--ssh=/ } @{ $x->{cmd} || [] };
+    $ssh_arg //= '';
+    $ssh_arg =~ s/^--ssh=//;
+    my @words = ('ssh', ssh_opts(interactive => 1, key_user => 'claude'),
+                 '-o', 'HostName=192.168.15.3');
+    if (open my $py, '-|', 'python3', '-c',
+            'import shlex, sys; print("\0".join(shlex.split(sys.argv[1])), end="")',
+            $ssh_arg) {
+        my $split = do { local $/; <$py> };
+        close $py;
+        check('xpra attach: shlex.split gives the words back',
+              join('|', split /\0/, $split // ''), join('|', @words));
+    } else {
+        print "skip shlex.split check: cannot run python3\n";
+    }
+    $SETTINGS = {};
+    check('xpra attach: an added host by its address',
+          $X->(%nas3, host => 'vm1', ip => '10.0.0.5', _extra => 1),
+          "xpra attach --ssh=$base ssh://claude\@10.0.0.5/4 | ssh 1");
+    check('xpra attach: owner unknown', $X->(%nas3, user => '', xpra_user => undef),
+          'error: who started its Xvnc is not known');
+    $ssh_user = undef;
+}
+
+# --- the rows' menus ----------------------------------------------------------
+{
+    my $menu = sub { my ($d, $a, $def) = _row_actions({ @_ }); [join(', ', @$d), join(', ', @$a), $def] };
+    my $m = $menu->(kind => 'vnc', xpra_sock => 1, host => 'localhost', disp_n => 731);
+    check('menu: vnc+xpra, detached', $m->[0],
+          'Attach, Xpra attach, Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, ---, '
+          . 'SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+    check('menu: vnc+xpra, attached', $m->[1],
+          'Disconnect, Force kill, KILL, Relay apps..., Secure VNC, Insecure VNC, X11-VNC, '
+          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+    check('menu: vnc+xpra, attached default', $m->[2], 'Disconnect');
+    $m = $menu->(kind => 'vnc', host => 'localhost', disp_n => 5);
+    check('menu: vnc, detached', $m->[0],
+          'Attach, Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, ---, '
+          . 'SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+    check('menu: vnc, attached', $m->[1],
+          'Disconnect, Force kill, KILL, Secure VNC, Insecure VNC, X11-VNC, '
+          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+    $m = $menu->(kind => 'vnc', xpra_sock => 1, _remmina => 1, _extra => 1, host => 'h');
+    check('menu: remmina, added host', join(' | ', @$m[1, 2]),
+          'Force kill, KILL, Relay apps..., Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, '
+          . '---, SSH, Apps, Settings, ---, Edit, Hide, Remove, Probe, Show last log | Secure VNC');
+    $m = $menu->(kind => 'xpra', xpra_sock => 1, host => 'h');
+    check('menu: xpra (no Xpra attach, no Relay apps)',
+          (grep { /Xpra attach|Relay apps/ } split /, /, "$m->[0], $m->[1]") ? 'has' : 'none', 'none');
+}
+
+# --- the action a row runs by default (its remembered one) ----------------------
+{
+    my %xv  = (kind => 'vnc', xpra_sock => 1, host => 'localhost', disp_n => 731);
+    my %vnc = (kind => 'vnc', host => 'localhost', disp_n => 5);
+    my %x   = (kind => 'X', host => 'localhost', disp_n => 0);
+    my $def = sub { my %s = @_; my ($d) = _row_actions(\%s); _remembered_action(\%s, $d) };
+    check('key: vnc+xpra', _last_action_key(\%xv), "localhost\t731");
+    check('key: vnc', _last_action_key(\%vnc), 'localhost');
+    $SETTINGS = {};
+    check('default: vnc+xpra, nothing remembered', $def->(%xv), 'Attach');
+    check('default: X, nothing remembered', $def->(%x), 'Secure VNC');
+    # The VNC viewer, picked on another desktop of the host (another user's
+    # plain VNC desktop): that desktop's default, never the vnc+xpra one's.
+    $SETTINGS = { _last_action => { localhost => 'Secure VNC' } };
+    check('default: vnc, the host remembers Secure VNC', $def->(%vnc), 'Secure VNC');
+    check('default: vnc+xpra, the host remembers Secure VNC', $def->(%xv), 'Attach');
+    $SETTINGS = { _last_action => { localhost => 'Xpra attach', "localhost\t5" => 'X11-VNC' } };
+    check('default: vnc+xpra, the host remembers Xpra attach', $def->(%xv), 'Attach');
+    check('default: vnc, another display remembers', $def->(%vnc), 'Attach');
+    # Its own remembered action, if its menu has it.
+    $SETTINGS = { _last_action => { "localhost\t731" => 'Xpra attach' } };
+    check('default: vnc+xpra, its own Xpra attach', $def->(%xv), 'Xpra attach');
+    $SETTINGS = { _last_action => { "localhost\t731" => 'Relay apps...' } };
+    check('default: vnc+xpra, its own, not in its menu', $def->(%xv), 'Attach');
+    $SETTINGS = { _last_action => { "localhost\t731" => 'Secure VNC' } };
+    check('default: vnc+xpra, its own Secure VNC', $def->(%xv), 'Secure VNC');
+    # Where an action is remembered.
+    $SETTINGS = {};
+    _bump_usage({ %xv }, 'Attach');
+    _bump_usage({ %vnc }, 'Insecure VNC');
+    check('remembered: per display and per host',
+          join(' | ', map { "$_=$SETTINGS->{_last_action}{$_}" } sort keys %{ $SETTINGS->{_last_action} }),
+          "localhost=Insecure VNC | localhost\t731=Attach");
+    check('remembered: usage counts the host', $SETTINGS->{_usage}{localhost}, 2);
+    check('default: vnc+xpra after the plain desktop\'s action', $def->(%xv), 'Attach');
+    $SETTINGS = {};
+}
+
+# --- what a row holds: everything it starts, until it has gone ---------------
+{
+    my $s = { kind => 'vnc', xpra_sock => 1, host => 'localhost', disp => ':731', disp_n => 731 };
+    my $sets = 0;
+    my $default = 'Attach';
+    $s->{_set_actions}      = sub { $sets++ };
+    $s->{_actions_attached} = ['Disconnect'];
+    $s->{_attached_default} = \do { my $d = 'Disconnect' };
+    $s->{_detached_default} = \$default;
+    my $gone = { %$s, host => 'gone' };
+    @sessions = ($s);
+    @SPAWNED = ();
+
+    check('start: a session no longer listed', _row_start($gone, 'Attach', 'Relay apps', 'relay', 'xpra-view', ':731'), undef);
+    check('start: ... starts nothing', scalar @SPAWNED, 0);
+    check('start: ... remembers nothing', exists $SETTINGS->{_last_action} ? 'yes' : 'no', 'no');
+
+    my $r1 = _row_start($s, 'Attach', 'Relay apps', 'relay', 'xpra-view', '--app=@1', ':731');
+    check('start: the relay is shown', $s->{pid}, $r1);
+    check('start: a relay', _relay_running($s), 'relay');
+    check('start: the row shows its attached actions', $sets, 1);
+    check('start: remembered as Attach', $SETTINGS->{_last_action}{"localhost\t731"} . " $default", 'Attach Attach');
+    my $v1 = _row_start($s, 'Secure VNC', 'Secure VNC', undef, 'net-vnc', 'localhost:731');
+    check('start: a VNC viewer beside the relay', join(' ', _row_pids($s)), "$v1 $r1");
+    check('start: the relay is still held', _relay_running($s), 'relay');
+    check('start: the viewer is a viewer', join(' ', _row_viewers($s)), $v1);
+    check('start: remembered', $default, 'Secure VNC');
+    my $v2 = _row_start($s, 'Attach', 'Whole desktop (VNC)', undef, 'net-vnc', 'localhost:731');
+    check('start: another viewer', join(' ', _row_pids($s)), "$v2 $r1 $v1");
+    check('start: what was run', join(' | ', map { join(' ', @$_) } @SPAWNED),
+          'Relay apps xpra-view --app=@1 :731 | Secure VNC net-vnc localhost:731 | '
+          . 'Whole desktop (VNC) net-vnc localhost:731');
+
+    # The relay is stopped (_stop_relay_then): the viewers stay.
+    _row_forget($s, $r1);
+    check('forget: the relay', join(' ', _row_pids($s)), "$v2 $v1");
+    check('forget: no relay held', _relay_running($s), '');
+    # The viewer shown goes: the other takes its place.
+    _row_forget($s, $v2);
+    check('forget: the one shown', $s->{pid} . ' ' . join(' ', @{ $s->{_others} || [] }), "$v1 ");
+    my $x1 = _row_start($s, 'Xpra attach', 'Xpra attach', 'xpra', 'xpra', 'attach', ':731');
+    check('start: the stock client', _relay_running($s), 'xpra');
+    my $r2 = _row_start($s, 'Attach', 'Relay apps', 'relay', 'xpra-view', ':731');
+    check('start: a relay after the stock client', _relay_running($s) . ' ' . ($s->{_xpra_pid} // '-'), 'relay -');
+    check('disconnect: all of them', join(' ', sort { $a <=> $b } _disconnect_pids($s)),
+          join(' ', sort { $a <=> $b } $v1, $x1, $r2));
+    _row_forget($s, $_) for $x1, $r2, $v1;
+    check('forget: all', join(' ', _row_pids($s)) . '|' . (exists $s->{_others} ? 'others' : '')
+                         . '|' . ($s->{pid} // 'none'), '||none');
+
+    # Viewers that remmina shows (the one process of every remmina
+    # connection), one or more, when the row holds nothing else:
+    # Disconnect stops them, as it always did.
+    my $rv = _row_start($s, 'Secure VNC', 'Secure VNC', undef, 'remmina-net-vnc', 'localhost:731');
+    check('disconnect: remmina alone', join(' ', _disconnect_pids($s)), $rv);
+    my $rv2 = _row_start($s, 'Secure VNC', 'Secure VNC', undef, 'remmina-net-vnc', 'localhost:731');
+    check('disconnect: remmina viewers alone', join(' ', sort { $a <=> $b } _disconnect_pids($s)),
+          join(' ', sort { $a <=> $b } $rv, $rv2));
+    _row_forget($s, $rv2);
+    # Beside something else, Disconnect leaves it; it goes from the row as
+    # any other.
+    my $r3 = _row_start($s, 'Attach', 'Relay apps', 'relay', 'xpra-view', ':731');
+    check('disconnect: not remmina', join(' ', _disconnect_pids($s)), $r3);
+    check('disconnect: Force kill and KILL take it', join(' ', _row_pids($s)), "$r3 $rv");
+    _row_forget($s, $r3);
+    check('disconnect: remmina alone again', join(' ', _disconnect_pids($s)), $rv);
+    _row_forget($s, $rv);
+    check('forget: remmina', exists $s->{_remmina_pids} ? 'kept' : 'gone', 'gone');
+    check('disconnect: nothing held', scalar(() = _disconnect_pids($s)), 0);
+    @sessions = ();
+}
+
+# --- a session that leaves the list: its widgets and its dialog go -------------
+{
+    my @w = map { FakeWidget->new($_) } qw(menu run host);
+    my $dialog = FakeWidget->new('dialog');
+    my $s = { _widgets => [@w], _relay_dialog => $dialog };
+    _drop_session_ui($s);
+    check('drop: widgets destroyed', join(' ', map { $_->{destroyed} } @w), '1 1 1');
+    check('drop: dialog destroyed', $dialog->{destroyed}, 1);
+    check('drop: forgotten', join(' ', sort keys %$s), '');
+    my $closed = FakeWidget->new('closed dialog');
+    $closed->destroy;
+    _drop_session_ui({ _relay_dialog => $closed });
+    check('drop: a dialog already closed is left alone', $closed->{destroyed}, 1);
+    _drop_session_ui({});
+    check('drop: nothing to drop', 1, 1);
+}
+
+# --- what the xpra-view here can do (its --help) ------------------------------
+{
+    my $dir = tempdir(CLEANUP => 1);
+    my $script = sub {
+        my ($name, $body) = @_;
+        open my $fh, '>', "$dir/$name" or die "units.pl: $dir/$name: $!\n";
+        print $fh "#!/bin/sh\n$body\n";
+        close $fh;
+        chmod 0755, "$dir/$name";
+        return "$dir/$name";
+    };
+    local $ENV{XPRA_VIEW} = $script->('new', q{echo '  --list   print' >&2; echo '  --choose   a window' >&2});
+    check('has --list',    _xpra_view_has('--list'), 1);
+    check('has --choose',  _xpra_view_has('--choose'), 1);
+    check('no --chooser',  _xpra_view_has('--chooser'), 0);
+    check('no --app',      _xpra_view_has('--app'), 0);
+    $ENV{XPRA_VIEW} = $script->('old', q{echo 'usage: xpra-view [options] SERVER' >&2; echo '  --ssh=COMMAND' >&2});
+    check('old: no --list', _xpra_view_has('--list'), 0);
+    $ENV{XPRA_VIEW} = "$dir/missing";
+    check('cannot run: unknown', _xpra_view_has('--list'), undef);
+    $ENV{XPRA_VIEW} = $script->('hangs', q{exec sleep 60});
+    my $t0 = time;
+    check('hangs: unknown', _xpra_view_has('--list'), undef);
+    check('hangs: given up within 7 s', (time - $t0 <= 7 ? 1 : 0), 1);
+    check('hangs: killed', (`pgrep -f '^sleep 60\$' -P $$` eq '' ? 1 : 0), 1);
+}
+
+printf "%d passed, %d failed\n", $passed, $failed;
+exit($failed ? 1 : 0);

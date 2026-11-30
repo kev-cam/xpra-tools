@@ -1,0 +1,114 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# fake-xpra-view - stands in for xpra-view in find-xpra's tests (run-tests
+# puts it first in PATH as "xpra-view").  $FX_STATE is a directory: every
+# run appends a line to $FX_STATE/calls.log ("list|relay PID ARGS...",
+# tab-separated; "child PID PARENT" for a process it forks), and
+#   xpra-view --list ...  does what $FX_STATE/list-mode says:
+#       ok      print $FX_STATE/list-output and exit 0
+#       fail    print a message on standard error and exit 1
+#       hang    never answer (logs "hang PID CHILD"), with a child in its
+#               process group as xpra-view has its ssh: find-xpra's Cancel
+#               kills both
+#       orphan  leave a child behind in its process group, as an
+#               ssh-askpass outlives an ssh that xpra-view gave up on, and
+#               fail as xpra-view does when no answer comes in time
+#   xpra-view --help      prints a usage that has --list and --choose, but
+#                         not --choose when $FX_STATE/no-choose exists, and
+#                         neither (as xpra-view 0.3) when $FX_STATE/no-list
+#                         does
+#   xpra-view ...         (a relay) waits until it is stopped, logging
+#                         "term PID" when a TERM comes.  If
+#                         $FX_STATE/ignore-term exists when it starts, it
+#                         outlives TERMs, and so does a child it forks
+#                         into its process group: only a KILL of the group
+#                         ends both.
+# It names itself "xpra-view ARGS" for ps, as the real one shows there, so
+# that find-xpra's scan for running relays sees it (its children have the
+# same name, and run-tests stops them when a test ends).
+
+use strict;
+use warnings;
+
+my $state = $ENV{FX_STATE} or die "fake-xpra-view: FX_STATE is not set\n";
+my @args = @ARGV;
+$0 = join(' ', 'xpra-view', @args);
+
+sub logline {
+    open my $fh, '>>', "$state/calls.log" or return;
+    print $fh join("\t", @_), "\n";
+    close $fh;
+}
+
+sub slurp {
+    my ($path) = @_;
+    open my $fh, '<', $path or return undef;
+    local $/;
+    my $t = <$fh>;
+    close $fh;
+    return $t;
+}
+
+# A child in this process group that sleeps until it is stopped (by TERM,
+# unless $ignore), logged as "child PID PARENT".  Its standard output is
+# not its parent's (an ssh's is its connection, an ssh-askpass's a pipe to
+# its ssh): what reads the parent's sees the end when the parent exits.
+sub child {
+    my ($ignore) = @_;
+    my $parent = $$;
+    my $pid = fork;
+    die "fake-xpra-view: fork: $!\n" unless defined $pid;
+    if (!$pid) {
+        open STDOUT, '>', '/dev/null';
+        $SIG{TERM} = $ignore ? 'IGNORE' : 'DEFAULT';
+        sleep 1 while 1;
+    }
+    logline('child', $pid, $parent);
+    return $pid;
+}
+
+if (grep { $_ eq '--help' || $_ eq '-h' } @args) {
+    logline('help', $$, @args);
+    my $old = -e "$state/no-list";
+    print STDERR "usage: xpra-view [options] SERVER\n",
+                 ($old ? ()
+                  : ("  --list                   print the session's applications and exit\n",
+                     "  --app=PATTERN            show only the windows of the applications PATTERN\n")),
+                 ($old || -e "$state/no-choose" ? ()
+                  : "  --choose                 a window to choose the applications in\n"),
+                 "  --ssh=COMMAND            the ssh to run (default: ssh)\n";
+    exit 0;
+}
+
+if (grep { $_ eq '--list' } @args) {
+    my $mode = slurp("$state/list-mode") // 'ok';
+    $mode =~ s/\s+//g;
+    logline('list', $$, @args);
+    if ($mode eq 'hang') {
+        my $kid = child(0);
+        logline('hang', $$, $kid);
+        sleep 1 while 1;
+    }
+    if ($mode eq 'orphan') {
+        child(0);
+        print STDERR "xpra-view: no answer from $args[-1] within 120 seconds\n";
+        exit 1;
+    }
+    if ($mode eq 'fail') {
+        print STDERR "xpra-view: cannot reach the session: a test failure\n";
+        exit 1;
+    }
+    print slurp("$state/list-output") // '';
+    exit 0;
+}
+
+logline('relay', $$, @args);
+if (-e "$state/ignore-term") {
+    child(1);
+    $SIG{TERM} = sub { logline('term', $$) };
+} else {
+    $SIG{TERM} = sub { logline('term', $$); exit 0 };
+}
+sleep 1 while 1;

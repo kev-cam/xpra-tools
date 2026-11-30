@@ -6,6 +6,16 @@
 # then `ssh host show-x11 -ns` in parallel and aggregate.  Local sessions
 # are included by running show-x11 directly.  Choice pops up a zenity menu;
 # selection runs `xpra attach ssh://HOST/DISPLAY` (or local `:DISPLAY`).
+#
+# A VNC desktop whose TightVNC Xvnc was started with -xpra ("vnc+xpra") is
+# an Xpra server as well.  Attach on its row asks which of the desktop's
+# applications to relay: the Relay apps menu lists them (xpra-view --list);
+# Relay relays the ones ticked (xpra-view --app=...), Relay all every
+# window, also of programs started later (plain xpra-view), and Whole
+# desktop (VNC) runs the VNC viewer, as Attach does on any VNC row.  Each
+# relayed window is a window of its own here.  "Xpra attach" runs the stock
+# Xpra client instead (every window, no menu); "Relay apps..." on a row
+# that holds a relay changes what it relays.
 
 use strict;
 use warnings;
@@ -320,11 +330,24 @@ sub ssh_opts {
         '-o', 'ServerAliveInterval=3',
         '-o', 'ServerAliveCountMax=2',
     );
-    my $key = $ssh_key;
-    if (!defined $key && defined $ssh_user) {
-        $key = $SETTINGS->{_user_keys}{$ssh_user};
+    if (defined $o{key_user}) {
+        # Logging in as a given user (Relay apps: the Xvnc's owner): that
+        # user's key from the Keys dialog first, then an explicit
+        # --ssh-key.  ssh tries each -i in turn.
+        my $ukeys = $SETTINGS->{_user_keys};
+        my $ukey  = $ukeys ? $ukeys->{$o{key_user}} : undef;
+        my @keys;
+        push @keys, $ukey if defined $ukey && length $ukey;
+        push @keys, $ssh_key if defined $ssh_key && length $ssh_key
+                             && !grep { $_ eq $ssh_key } @keys;
+        push @opts, '-i', $_ for @keys;
+    } else {
+        my $key = $ssh_key;
+        if (!defined $key && defined $ssh_user) {
+            $key = $SETTINGS->{_user_keys}{$ssh_user};
+        }
+        push @opts, '-i', $key if defined $key && length $key;
     }
-    push @opts, '-i', $key if defined $key && length $key;
     if ($no_prompt && !$o{interactive}) {
         push @opts,
             '-o', 'BatchMode=yes',
@@ -543,6 +566,10 @@ usage: find-xpra [options]
   --no-scan             don't fall back to scanning the subnet for net-mgr
   --timeout SEC         per-host ssh ConnectTimeout (default: 3)
   --list                print rows to stdout instead of popping a chooser
+                        (KIND vnc+xpra: a TightVNC Xvnc started with -xpra;
+                        Attach on its row asks which of its applications to
+                        relay, or offers the whole desktop in the VNC
+                        viewer; Xpra attach relays every window)
   --no-local            skip local show-x11 probe; also skip our own IP
                         when scanning for net-mgr
   --any                 show sessions belonging to all users, not just
@@ -557,6 +584,8 @@ usage: find-xpra [options]
                         leave ssh's stderr attached so failures show why
   --version             print the version and build date, then exit
   -h, --help            this message
+environment:
+  XPRA, XPRA_VIEW       the xpra and xpra-view to run (default: on PATH)
 EOF
 
 sub probe_net_mgr {
@@ -1160,6 +1189,45 @@ sub _tk_mw {
     return $TK_MW;
 }
 
+# The 6th field of a __psvnc__ record: 1 when the VNC server process is a
+# TightVNC Xvnc (Xtightvnc on Debian) started with -xpra, so it is an Xpra
+# server as well, with its socket where xpra-view's ssh relay looks
+# (~/.xpra/HOST-N of the user who started it); else 0.  -xprasocket puts
+# that socket somewhere else (even beside -xpra) and -xpraport alone opens
+# no socket at all, so neither counts.
+sub _xvnc_xpra_flag {
+    my ($cmd) = @_;
+    return 0 unless $cmd =~ m{^(?:\S*/)?X(?:tight)?vnc\b};
+    return 0 if $cmd =~ /(?:^|\s)-xprasocket(?:\s|$)/;
+    return $cmd =~ /(?:^|\s)-xpra(?:\s|$)/ ? 1 : 0;
+}
+
+# Mark session $s as served by an Xvnc started with -xpra ($v: its
+# __psvnc__ record, with the xpra flag set).  `xpra list` lists its socket
+# as a LIVE session too, but it is a VNC desktop first: it stays a VNC row
+# (VNC's actions, and the ~/.xpra-start pivot keeps VNC rows), shown as
+# "vnc+xpra", whose Attach asks which applications to relay.  xpra_user is
+# the user who started it (the socket is in that user's ~/.xpra): $owner,
+# the owner of the display's socket as the probe's stat printed it, by its
+# whole name, if there is one; else as ps shows it, which may be cut short
+# ("kevinca+" from procps, "kevincam" with no mark from busybox).
+sub _mark_xpra_vnc {
+    my ($s, $v, $owner) = @_;
+    $s->{kind}      = 'vnc';
+    $s->{xpra_sock} = 1;
+    my $u = (defined $owner && length $owner) ? $owner : $v->{user};
+    $s->{xpra_user} = $u if defined $u && length $u;
+    delete $s->{xpra_listed};      # its Info reads "(vnc)", not "(empty xpra)"
+}
+
+# The kind of a session as shown: "vnc+xpra" for a VNC desktop whose Xvnc
+# also serves Xpra clients (-xpra).
+sub _kind_label {
+    my ($s) = @_;
+    my $k = $s->{kind} // '';
+    return ($k eq 'vnc' && $s->{xpra_sock}) ? 'vnc+xpra' : $k;
+}
+
 # --- parallel show-x11 probe ----------------------------------------------
 
 # Mount the on-demand key store (if configured) before we fork — child
@@ -1209,12 +1277,21 @@ for my $c (@candidates) {
         # The cat is `cat -- ~/.xpra-start || true` so a missing file
         # doesn't tank the pipeline; the surrounding parens make it work
         # in both bourne-style and csh-style shells.
+        # ps's user column is 8 wide by default: a longer name comes out
+        # cut ("kevinca+"), and the Xvnc's owner logs in for Relay apps and
+        # Xpra attach.  A ps that knows no width (busybox, BSD) says so and
+        # fails: then the plain column, where busybox cuts a long name to 8
+        # characters with no "+".  So the owner of every display's socket
+        # comes too, by its whole name (stat; last, as a pattern that
+        # matches nothing is an error in csh): the Xvnc's owner where its
+        # display has one (_mark_xpra_vnc), and with --any a session for
+        # each display.  (No 2>/dev/null, for csh: the probe's standard
+        # error goes nowhere anyway.)
         my $remote = 'show-x11 -ns -id; echo __XPRA__; xpra list; '
                    . 'echo __XSTART__; cat ~/.xpra-start; '
                    . 'echo __VNC__; (ss -tln 2>/dev/null || netstat -tln 2>/dev/null); '
-                   . 'echo __PSVNC__; ps -eo user,pid,args';
-        $remote .= q{; echo __DISPLAYS__; stat -c '%n %U' /tmp/.X11-unix/X*}
-            if $any;
+                   . 'echo __PSVNC__; ps -eo user:32,pid,args || ps -eo user,pid,args; '
+                   . q{echo __DISPLAYS__; stat -c '%n %U' /tmp/.X11-unix/X*};
         my @cmd = $c->{local}
             ? ('sh', '-c', $remote)
             : ('ssh', ssh_opts(), ssh_target($c), $remote);
@@ -1258,7 +1335,8 @@ for my $c (@candidates) {
                         $port //= 5900 + ($disp_n // 0) if defined $disp_n;
                         $disp_n //= ($port - 5900) if defined $port && $port >= 5900;
                         print { $pipe } join("\t", '__psvnc__', $c->{name},
-                                             $disp_n // '', $port // '', $ps_user), "\n";
+                                             $disp_n // '', $port // '', $ps_user,
+                                             _xvnc_xpra_flag($ps_cmd)), "\n";
                     }
                     # Xpra server processes (Xdummy/Xvfb started by xpra)
                     if ($ps_cmd =~ /\b(?:xpra_Xdummy|Xdummy|Xvfb)\b.*(?:^|\s):(\d+)\b/) {
@@ -1327,8 +1405,11 @@ for my $c (@candidates) {
 my @rows;
 my %xpra_listed;     # "$host\t$disp" -> 1 (display reported by `xpra list`)
 my %vnc_ports;       # "$host\t$disp_n" -> port (VNC port from ss/netstat)
-my %any_displays;    # "$host\t$disp_n" -> user (from /tmp/.X11-unix stat)
-my @psvnc;           # [{host, disp_n, port, user}, ...] (from ps VNC scan)
+my %any_displays;    # "$host\t$disp_n" -> its socket's owner, by the whole
+                     # name (from /tmp/.X11-unix stat; a session for each
+                     # only with --any)
+my @psvnc;           # [{host, disp_n, port, user, xpra}, ...] (from ps VNC
+                     # scan; xpra: an Xvnc started with -xpra)
 my @psxpra;          # [{host, disp_n, user}, ...] (from ps xpra scan)
 my %vnc_users;       # "$host\t$user" -> 1 (users running a VNC server)
 my %remote_id;       # candidate-name -> machine-id (from `show-x11 -id`)
@@ -1364,7 +1445,8 @@ while ($sel->count) {
                 if (length $f[2]) {
                     push @psvnc, { host => $f[1], disp_n => $f[2]+0,
                                    port => (length $f[3] ? $f[3]+0 : undef),
-                                   user => $f[4] };
+                                   user => $f[4],
+                                   xpra => (($f[5] // '') eq '1' ? 1 : 0) };
                 }
                 $vnc_users{"$f[1]\t$f[4]"} = 1 if defined $f[4];
             } elsif ($line =~ /^__psxpra__\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
@@ -1466,6 +1548,7 @@ for my $pid (keys %pid_for) {
             $vnc_relabelled{"$h2\t$d"} = $vnc_ports{$key};
         }
         %vnc_ports = %vnc_relabelled;
+        # Relabel in place: the record keeps the rest (its xpra flag too).
         for my $v (@psvnc) {
             $v->{host} = $canonical{$v->{host}} // $v->{host};
         }
@@ -1529,7 +1612,8 @@ for my $key (keys %vnc_ports) {
                                cmds=>[], procs=>[], n=>0, kind=>'vnc',
                                vnc_port=>$vnc_ports{$key} };
 }
-for my $key (keys %any_displays) {
+# --any: a session for every display, its socket's owner as its user.
+for my $key ($any ? keys %any_displays : ()) {
     my ($host, $disp_n) = split /\t/, $key, 2;
     my $disp = ":$disp_n";
     my $sess_key = "$host\t$disp";
@@ -1553,15 +1637,20 @@ for my $key (keys %any_displays) {
 for my $v (@psvnc) {
     my $disp = ":$v->{disp_n}";
     my $sess_key = "$v->{host}\t$disp";
+    # (Who started an Xvnc -xpra, by the whole name: its display's socket's
+    # owner, where the probe's stat found one.)
+    my $owner = $any_displays{"$v->{host}\t$v->{disp_n}"};
     if (my $existing = $by_session{$sess_key}) {
         $existing->{kind} = 'vnc' unless $existing->{kind} eq 'xpra';
         $existing->{vnc_port} //= $v->{port} if defined $v->{port};
         $existing->{user} = $v->{user} if defined $v->{user} && length $v->{user};
+        _mark_xpra_vnc($existing, $v, $owner) if $v->{xpra};
         next;
     }
     $by_session{$sess_key} = { host=>$v->{host}, disp=>$disp, user=>$v->{user},
                                cmds=>[], procs=>[], n=>0, kind=>'vnc',
                                vnc_port=>$v->{port} };
+    _mark_xpra_vnc($by_session{$sess_key}, $v, $owner) if $v->{xpra};
 }
 for my $v (@psxpra) {
     my $disp = ":$v->{disp_n}";
@@ -1584,7 +1673,8 @@ for my $r (@rows) {
     my $kind_default = (defined $n && $n >= 20) ? 'xpra' : 'X';
     my $s = $by_session{$key} //= { host=>$host, disp=>$disp, user=>$user,
                                      cmds=>[], procs=>[], n=>0, kind=>$kind_default };
-    $s->{kind} = 'xpra' if $xpra_listed{$key};
+    # (Not an Xvnc -xpra desktop: `xpra list` lists it, but it stays VNC.)
+    $s->{kind} = 'xpra' if $xpra_listed{$key} && !$s->{xpra_sock};
     # Prefer a non-empty user — some procs (eg. pulseaudio in xpra
     # sessions) report no USER and would otherwise lock in the session
     # owner as ''.
@@ -2043,11 +2133,12 @@ unless (@sessions) {
 }
 
 if ($list_only) {
-    printf "%-16s %-6s %-5s %-8s %-4s %s\n",
+    # KIND "vnc+xpra": a VNC desktop whose Xvnc also serves Xpra clients.
+    printf "%-16s %-6s %-8s %-8s %-4s %s\n",
         'HOST','DISP','KIND','USER','PROC','APPS';
     for my $s (@sessions) {
-        printf "%-16s %-6s %-5s %-8s %-4d %s\n",
-            $s->{host}, $s->{disp}, $s->{kind}, $s->{user}, $s->{n}, $s->{apps};
+        printf "%-16s %-6s %-8s %-8s %-4d %s\n",
+            $s->{host}, $s->{disp}, _kind_label($s), $s->{user}, $s->{n}, $s->{apps};
     }
     exit 0;
 }
@@ -2058,6 +2149,39 @@ if ($list_only) {
 # find-xpra instance or manually), so we track them with kill(0) instead
 # of waitpid.
 
+# Which viewer a `ps -eo args` command line is, if one we know:
+# { type => 'relay' | 'xpra' | 'vnc', host => H or local => 1, disp_n },
+# or undef.
+sub _viewer_of {
+    my ($cmd) = @_;
+    # A relay of chosen applications (Relay apps...): xpra-view on a VNC
+    # desktop's Xpra socket, ssh://[user@]HOST/N or :N.  Tried first:
+    # \bxpra\b below would match the "xpra" of "xpra-view".  An
+    # xpra-view --list (a find-xpra asking what to offer) is none.
+    return undef if $cmd =~ m{^(?:\S*/)?xpra-view\s(?:.*\s)?--list(?:\s|$)};
+    if ($cmd =~ m{^(?:\S*/)?xpra-view\s.*\bssh://(?:\S+@)?([^\s/]+)/:?(\d+)\b}) {
+        my ($host, $dn) = ($1, $2 + 0);
+        $host =~ s/:\d+$//;                # a port in the URL
+        return { type => 'relay', host => $host, disp_n => $dn };
+    }
+    if ($cmd =~ m{^(?:\S*/)?xpra-view\s(?:.*\s)?:(\d+)(?:\s|$)}) {
+        return { type => 'relay', local => 1, disp_n => $1 + 0 };
+    }
+    if ($cmd =~ /\bxpra\b.*\battach\b.*\bssh:\/\/(?:\S+@)?([^\s\/]+)\/(\d+)\b/) {
+        return { type => 'xpra', host => $1, disp_n => $2 + 0 };
+    }
+    if ($cmd =~ /\bxpra\b.*\battach\b.*\s:(\d+)\s*$/) {
+        return { type => 'xpra', local => 1, disp_n => $1 + 0 };
+    }
+    if ($cmd =~ /\bvncviewer\s+localhost:(\d+)\s*$/ && $1 < 100) {
+        return { type => 'vnc', local => 1, disp_n => $1 + 0 };
+    }
+    if ($cmd =~ /\bvncviewer\s+localhost::(\d+)\b/ && $1 >= 15900) {
+        return { type => 'vnc', disp_n => $1 - 15900, cmd => $cmd };
+    }
+    return undef;
+}
+
 sub _scan_attached {
     my @found;
     open my $h, '-|', 'ps', '-eo', 'pid,args' or return [];
@@ -2066,21 +2190,51 @@ sub _scan_attached {
         my ($pid, $cmd) = /^(\d+)\s+(.+)/ or next;
         $pid += 0;
         next if $pid == $$;
-        if ($cmd =~ /\bxpra\b.*\battach\b.*\bssh:\/\/(?:\S+@)?([^\s\/]+)\/(\d+)\b/) {
-            push @found, { pid => $pid, type => 'xpra', host => $1, disp_n => $2 + 0 };
-        }
-        elsif ($cmd =~ /\bxpra\b.*\battach\b.*\s:(\d+)\s*$/) {
-            push @found, { pid => $pid, type => 'xpra', local => 1, disp_n => $1 + 0 };
-        }
-        elsif ($cmd =~ /\bvncviewer\s+localhost:(\d+)\s*$/ && $1 < 100) {
-            push @found, { pid => $pid, type => 'vnc', local => 1, disp_n => $1 + 0 };
-        }
-        elsif ($cmd =~ /\bvncviewer\s+localhost::(\d+)\b/ && $1 >= 15900) {
-            push @found, { pid => $pid, type => 'vnc', disp_n => $1 - 15900, cmd => $cmd };
-        }
+        my $v = _viewer_of($cmd) or next;
+        push @found, { pid => $pid, %$v };
     }
     close $h;
     return \@found;
+}
+
+# Is viewer $f (one of _scan_attached's, on the same display number) the
+# one holding session row $s?  1 or 0.
+sub _adopt_match {
+    my ($s, $f) = @_;
+    if ($f->{type} eq 'relay') {
+        return 0 unless $s->{kind} eq 'vnc';
+        # ssh://USER@localhost/N: another user's desktop here.
+        return 1 if  $s->{local}
+                 && ($f->{local} || $f->{host} eq 'localhost');
+        return 1 if !$f->{local} && defined $f->{host}
+                 && ($f->{host} eq $s->{host}
+                     || (defined $s->{ip} && $f->{host} eq $s->{ip}));
+        return 0;
+    }
+    if ($f->{type} eq 'xpra') {
+        # (An Xvnc -xpra desktop is a VNC row that xpra attaches to too.)
+        return 0 if $s->{kind} eq 'vnc' && !$s->{xpra_sock};
+        return 1 if  $s->{local} &&  $f->{local};
+        return 1 if !$s->{local} && !$f->{local}
+                 && defined $f->{host} && $f->{host} eq $s->{host};
+        # Xpra attach reaches a vnc+xpra desktop as a relay does (see
+        # _xpra_vnc_attach_cmd): ssh://OWNER@localhost/N for another
+        # user's desktop here, an added host by its address.
+        if ($s->{xpra_sock} && !$f->{local} && defined $f->{host}) {
+            return 1 if  $s->{local} && $f->{host} eq 'localhost';
+            return 1 if !$s->{local} && defined $s->{ip}
+                     && $f->{host} eq $s->{ip};
+        }
+        return 0;
+    }
+    if ($f->{type} eq 'vnc') {
+        return 0 unless $s->{kind} eq 'vnc';
+        return 1 if  $s->{local} &&  $f->{local};
+        return 1 if !$s->{local} && !$f->{local}
+                 && defined $f->{cmd} && $f->{cmd} =~ /\Q$s->{host}\E/;
+        return 0;
+    }
+    return 0;
 }
 
 {
@@ -2088,25 +2242,21 @@ sub _scan_attached {
     _dbg("[debug] adopt: " . scalar(@$found) . " viewer processes found");
     for my $s (@sessions) {
         my $dn = $s->{disp_n} // next;
+        # Every one of them (a relay and a VNC viewer, say, that a
+        # find-xpra before a Rescan started): the row holds them all
+        # (_row_pids), the first found shown.
         for my $f (@$found) {
             next unless $f->{disp_n} == $dn;
-            my $match = 0;
-            if ($f->{type} eq 'xpra' && $s->{kind} ne 'vnc') {
-                $match = 1 if  $s->{local} &&  $f->{local};
-                $match = 1 if !$s->{local} && !$f->{local}
-                           && defined $f->{host} && $f->{host} eq $s->{host};
-            }
-            elsif ($f->{type} eq 'vnc' && $s->{kind} eq 'vnc') {
-                $match = 1 if  $s->{local} &&  $f->{local};
-                $match = 1 if !$s->{local} && !$f->{local}
-                           && defined $f->{cmd} && $f->{cmd} =~ /\Q$s->{host}\E/;
-            }
-            if ($match) {
-                $s->{pid} = $f->{pid};
-                $s->{_adopted} = 1;
-                _dbg("[debug] adopt: $s->{host} $s->{disp} -> pid $f->{pid}");
-                last;
-            }
+            next unless _adopt_match($s, $f);
+            if ($s->{pid}) { push @{ $s->{_others} }, $f->{pid} }
+            else           { $s->{pid} = $f->{pid} }
+            $s->{_adopted} = 1;
+            # An Xpra client of a vnc+xpra desktop's socket: a relay
+            # started from the row replaces it (_relay_running).
+            $s->{_relay_pid} //= $f->{pid} if $f->{type} eq 'relay';
+            $s->{_xpra_pid}  //= $f->{pid} if $f->{type} eq 'xpra'
+                                            && $s->{xpra_sock};
+            _dbg("[debug] adopt: $s->{host} $s->{disp} -> pid $f->{pid}");
         }
     }
 }
@@ -2245,6 +2395,16 @@ sub _ask_host {
     return $ok ? $result : undef;
 }
 
+# Session $s has left the list (@sessions): its row's widgets go, and so
+# does its Relay apps dialog, which ends a listing it runs.  (Nothing can
+# be started for it any more: _row_start.)
+sub _drop_session_ui {
+    my ($s) = @_;
+    for my $w (@{ delete $s->{_widgets} // [] }, delete $s->{_relay_dialog}) {
+        $w->destroy if $w && Tk::Exists($w);
+    }
+}
+
 sub _remove_extra_host {
     # $all_rows: also tear down rows that aren't flagged _extra (used when
     # editing a discovered host — its old rows must go before the re-probe
@@ -2253,17 +2413,14 @@ sub _remove_extra_host {
     my $extras = $SETTINGS->{_extra_hosts} // [];
     @$extras = grep { $_->{name} ne $host && $_->{ip} ne $host } @$extras;
     _save_settings($SETTINGS);
-    my @keep;
+    my (@keep, @gone);
     for my $s (@sessions) {
         my $match = ($s->{host} eq $host || ($s->{ip} // '') eq $host)
                  && ($all_rows || $s->{_extra});
-        if ($match) {
-            $_->destroy for @{ $s->{_widgets} // [] };
-        } else {
-            push @keep, $s;
-        }
+        if ($match) { push @gone, $s } else { push @keep, $s }
     }
     @sessions = @keep;
+    _drop_session_ui($_) for @gone;
 }
 
 # Soft-hide a single session row (host+display) — the "Hide" action.
@@ -2293,9 +2450,11 @@ sub _remove_session {
     my $ip   = $sess->{ip} // '';
     my $dn   = $sess->{disp_n};
 
-    # Drop the clicked row from the model; _rerender_rows re-packs the
-    # grid (avoids a gap where the destroyed row used to be).
+    # Drop the clicked row from the model, and its widgets and dialog;
+    # _rerender_rows re-packs the grid (avoids a gap where the destroyed
+    # row used to be).
     @sessions = grep { $_ != $sess } @sessions;
+    _drop_session_ui($sess);
 
     # Permanently blocklist this exact display against future scans.
     $SETTINGS->{_removed}{"$host\t$dn"} = 1 if defined $dn;
@@ -2371,12 +2530,13 @@ sub _add_host_probe {
     push @$extras, $entry;
     _save_settings($SETTINGS);
     _keys_ensure();
+    # (ps: the whole user name where ps can print it, and the owners of
+    # the displays' sockets by their whole names, as at startup.)
     my $remote = 'show-x11 -ns -id; echo __XPRA__; xpra list; '
                . 'echo __XSTART__; cat ~/.xpra-start; '
                . 'echo __VNC__; (ss -tln 2>/dev/null || netstat -tln 2>/dev/null); '
-               . 'echo __PSVNC__; ps -eo user,pid,args';
-    $remote .= q{; echo __DISPLAYS__; stat -c '%n %U' /tmp/.X11-unix/X*}
-        if $any;
+               . 'echo __PSVNC__; ps -eo user:32,pid,args || ps -eo user,pid,args; '
+               . q{echo __DISPLAYS__; stat -c '%n %U' /tmp/.X11-unix/X*};
     pipe(my $rd, my $wr) or do { warn "add-host pipe: $!\n"; return };
     my $cpid = fork;
     if (!defined $cpid) { warn "add-host fork: $!\n"; close $rd; close $wr; return }
@@ -2441,7 +2601,8 @@ sub _add_host_probe {
                             my $port;
                             $port = $1 if $cmd =~ /-rfbport\s+(\d+)/;
                             print { $wr } join("\t", "__psvnc__", $host,
-                                               $dn // '', $port // '', $u), "\n"
+                                               $dn // '', $port // '', $u,
+                                               _xvnc_xpra_flag($cmd)), "\n"
                                 if defined $dn;
                         }
                         elsif ($cmd =~ m{(?:Xdummy|Xvfb|xpra\s+start)\b}) {
@@ -2507,7 +2668,9 @@ sub _add_host_probe {
             my @f = split /\t/, $line;
             push @ah_psvnc, { host => $f[1], disp_n => $f[2]+0,
                               port => (length $f[3] ? $f[3]+0 : undef),
-                              user => $f[4] } if length $f[2];
+                              user => $f[4],
+                              xpra => (($f[5] // '') eq '1' ? 1 : 0) }
+                if length $f[2];
         } elsif ($line =~ /^__psxpra__\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
             push @ah_psxpra, { host => $1, disp_n => $2+0, user => $3 };
         } elsif ($line =~ /^__id__\t/) {
@@ -2540,7 +2703,8 @@ sub _add_host_probe {
                                    vnc_port=>$ah_vnc{$key} };
             }
         }
-        for my $key (keys %ah_disp) {
+        # (--any: a session for every display, as at startup.)
+        for my $key ($any ? keys %ah_disp : ()) {
             my ($h, $dn) = split /\t/, $key, 2;
             my $sk = "$h\t:$dn";
             my $owner = $ah_disp{$key};
@@ -2569,6 +2733,8 @@ sub _add_host_probe {
                                    user=>$v->{user}, cmds=>[], procs=>[], n=>0,
                                    kind=>'vnc', vnc_port=>$v->{port} };
             }
+            _mark_xpra_vnc($by_sess{$sk}, $v, $ah_disp{"$v->{host}\t$v->{disp_n}"})
+                if $v->{xpra};
         }
         for my $v (@ah_psxpra) {
             my $sk = "$v->{host}\t:$v->{disp_n}";
@@ -2588,7 +2754,7 @@ sub _add_host_probe {
             my $kind_default = (defined $dn && $dn >= 20) ? 'xpra' : 'X';
             my $s = $by_sess{$sk} //= { host=>$h, disp=>$disp, user=>$user,
                                           cmds=>[], procs=>[], n=>0, kind=>$kind_default };
-            $s->{kind} = 'xpra' if $ah_xpra{"$h\t$disp"};
+            $s->{kind} = 'xpra' if $ah_xpra{"$h\t$disp"} && !$s->{xpra_sock};
             $s->{user} = $user if length $user && !length($s->{user} // '');
             $s->{n}++;
             next if $cmd =~ m{\b(?:dbus-daemon|dbus-launch|dconf-service|gvfsd|gvfs-?\S*|xdg-\S+|ibus-\S+|pulseaudio|gnome-keyring|at-spi\S*|xpra/?\S*daemonizer|sleep)\b};
@@ -2921,7 +3087,7 @@ sub _render_row {
     my ($s) = @_;
     return 0 unless _row_visible($s);
     my @info;
-    push @info, $s->{kind} if defined $s->{kind} && $s->{kind} ne 'xpra';
+    push @info, _kind_label($s) if defined $s->{kind} && $s->{kind} ne 'xpra';
     if (defined $s->{apps} && $s->{apps} ne '(root display)'
         && $s->{apps} ne '(daemons only)') {
         push @info, $s->{apps};
@@ -2958,62 +3124,23 @@ sub _render_row {
         push @widgets, $w;
     }
     my $sess = $s;
-    my @ACTIONS_DETACHED = $sess->{kind} eq 'vnc'
-        ? ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Kill x11vnc', '---', 'SSH', 'Apps', 'Settings')
-        : $sess->{kind} eq 'X'
-        ? ('Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Kill x11vnc', '---', 'SSH', 'Settings')
-        : ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
-           'Kill session',
-           '---', 'SSH', 'Helper', 'Apps', 'Settings');
-    my @ACTIONS_ATTACHED = $sess->{kind} eq 'vnc'
-        ? ('Disconnect', 'Force kill', 'KILL',
-           'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
-           '---', 'SSH', 'Apps', 'Settings')
-        : $sess->{kind} eq 'X'
-        ? ('Disconnect', 'Force kill', 'KILL',
-           'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
-           '---', 'SSH', 'Settings')
-        : ('Disconnect', 'Force kill', 'KILL', 'Terminal',
-           'Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
-           'Kill session',
-           '---', 'SSH', 'Helper', 'Apps', 'Settings');
-    # remmina hosts every connection in ONE shared client process/window, so a
-    # Disconnect (kill of the attach + its group) would tear down everyone's
-    # windows.  Drop Disconnect for remmina-backed rows and default to a benign
-    # re-attach instead; Force kill/KILL stay for deliberate teardown.
-    @ACTIONS_ATTACHED = grep { $_ ne 'Disconnect' } @ACTIONS_ATTACHED
-        if $sess->{_remmina};
-    my $attached_default = $sess->{_remmina} ? 'Secure VNC' : 'Disconnect';
-    # Hide (soft, reversible) sits beside Remove (hard, permanent).  Hide
-    # is on every row; Remove only on manually-added (_extra) hosts — a
-    # discovered host would just reappear on the next scan.
-    if ($sess->{_extra}) {
-        push @ACTIONS_DETACHED, '---', 'Edit', 'Hide', 'Remove';
-        push @ACTIONS_ATTACHED, '---', 'Edit', 'Hide', 'Remove';
-    } else {
-        push @ACTIONS_DETACHED, '---', 'Edit', 'Hide';
-        push @ACTIONS_ATTACHED, '---', 'Edit', 'Hide';
-    }
-    # "Probe" + "Show last log" on every row: Probe dumps what's actually
-    # running on the host into the log; Show last log re-opens that output.
-    push @ACTIONS_DETACHED, 'Probe', 'Show last log';
-    push @ACTIONS_ATTACHED, 'Probe', 'Show last log';
-    my $fallback = $sess->{kind} eq 'X' ? 'Secure VNC' : 'Attach';
-    my $last = $SETTINGS->{_last_action}{$sess->{host}};
-    my $detached_default = (defined $last
-        && grep { $_ eq $last } @ACTIONS_DETACHED) ? $last : $fallback;
+    my ($det, $att, $attached_default) = _row_actions($sess);
+    my @ACTIONS_DETACHED = @$det;
+    my @ACTIONS_ATTACHED = @$att;
+    my $detached_default = _remembered_action($sess, \@ACTIONS_DETACHED);
     my $action = $detached_default;
     my $current_opts = \@ACTIONS_DETACHED;
     my $default_action = sub {
         return $sess->{pid} ? $attached_default : $detached_default;
     };
     my ($action_mb, $action_menu);
+    # (Also called later through $sess->{_set_actions}: by the reap timer,
+    # by _row_start when a dialog starts something, ...  If the row has
+    # been drawn again since, or hidden, this drawing's menu is gone, and
+    # there is nothing to set: the next drawing reads $sess->{pid}.)
     my $set_actions = sub {
         my ($opts, $default) = @_;
+        return unless Tk::Exists($action_menu);
         $current_opts = $opts if defined $opts;
         my %immediate = (
             Settings        => sub { _show_settings($sess) },
@@ -3063,36 +3190,26 @@ sub _render_row {
     } else {
         $set_actions->(\@ACTIONS_DETACHED, $detached_default);
     }
+    # What ▶ starts, the row holds (_row_start), beside what it held
+    # already: Disconnect stops them all.
     my $go_btn = $rows_f->Button(-text => "\x{25B6}",
         -command => sub {
             my $picked = $action;
             if ($picked eq 'Secure VNC') {
                 _keys_ensure() unless $sess->{local};
-                _bump_usage($sess->{host}, $picked);
-                $detached_default = $picked;
-                my $pid = spawn_attach($sess, 'Secure VNC',
-                                       _vnc_attach_cmd($sess));
-                $sess->{pid} = $pid;
-                $set_actions->(\@ACTIONS_ATTACHED, $attached_default);
+                _row_start($sess, $picked, 'Secure VNC', undef,
+                           _vnc_attach_cmd($sess));
                 return;
             }
             if ($picked eq 'Insecure VNC') {
-                _bump_usage($sess->{host}, $picked);
-                $detached_default = $picked;
-                my $pid = spawn_attach($sess, 'Insecure VNC',
-                                       _vnc_direct_cmd($sess));
-                $sess->{pid} = $pid;
-                $set_actions->(\@ACTIONS_ATTACHED, $attached_default);
+                _row_start($sess, $picked, 'Insecure VNC', undef,
+                           _vnc_direct_cmd($sess));
                 return;
             }
             if ($picked eq 'X11-VNC') {
                 _keys_ensure() unless $sess->{local};
-                _bump_usage($sess->{host}, $picked);
-                $detached_default = $picked;
-                my $pid = spawn_attach($sess, 'X11-VNC',
-                                       _x11vnc_cmd($sess));
-                $sess->{pid} = $pid;
-                $set_actions->(\@ACTIONS_ATTACHED, $attached_default);
+                _row_start($sess, $picked, 'X11-VNC', undef,
+                           _x11vnc_cmd($sess));
                 return;
             }
             if ($picked eq 'Kill x11vnc') {
@@ -3133,16 +3250,44 @@ sub _render_row {
                 $action = $default_action->();
                 return;
             }
+            if ($picked eq 'Xpra attach') {
+                # The stock Xpra client on a vnc+xpra desktop's Xpra
+                # socket: every window of the desktop comes over, as with
+                # Attach on an Xpra row, and no menu asks which.  It holds
+                # the row as Attach does (Disconnect ends it); a relay
+                # started from the row replaces it (the server serves one
+                # Xpra client at a time).
+                my $x = _xpra_vnc_attach_cmd($sess);
+                if (defined $x->{error}) {
+                    _relay_refusal($sess, $x->{error},
+                                   'attach the Xpra client to',
+                                   "find-xpra: xpra attach to $sess->{host} $sess->{disp}");
+                    return;
+                }
+                _keys_ensure() if $x->{ssh};
+                _row_start($sess, $picked, 'Xpra attach', 'xpra', @{ $x->{cmd} });
+                return;
+            }
+            if ($picked eq 'Relay apps...'
+                || ($picked eq 'Attach' && $sess->{kind} eq 'vnc'
+                    && $sess->{xpra_sock})) {
+                # A connection to a vnc+xpra desktop asks first which of
+                # its applications to relay (xpra-view --list): Relay
+                # starts xpra-view --app=... for the ticked ones, Relay all
+                # plain xpra-view (every window), Whole desktop (VNC) the
+                # VNC viewer that Attach runs on any VNC row.  What starts
+                # holds the row (Disconnect ends it); Cancel leaves the row
+                # as it was.  On a row that holds a relay, Relay apps...
+                # changes what is relayed.
+                _relay_apps_dialog($sess);
+                return;
+            }
             if ($picked eq 'Attach') {
                 _keys_ensure() unless $sess->{local};
-                _bump_usage($sess->{host}, $picked);
-                $detached_default = $picked;
-                my $pid = spawn_attach($sess, 'Attach',
-                    $sess->{kind} eq 'vnc'
-                        ? _vnc_attach_cmd($sess)
-                        : _attach_cmd($sess));
-                $sess->{pid} = $pid;
-                $set_actions->(\@ACTIONS_ATTACHED, $attached_default);
+                _row_start($sess, $picked, 'Attach', undef,
+                           $sess->{kind} eq 'vnc'
+                               ? _vnc_attach_cmd($sess)
+                               : _attach_cmd($sess));
                 return;
             }
             if ($picked eq 'Attach Browser') {
@@ -3182,36 +3327,45 @@ sub _render_row {
                 _keys_ensure() unless $sess->{local};
                 spawn_detached(_launch_xpra_cmd($sess, $picked));
             }
-            elsif (my $pid = $sess->{pid}) {
-                # User-initiated termination: drop the attach-info so
-                # the reap timer doesn't mistake the kill for a failed
-                # connection and pop up a diagnostics window.  Keep the
-                # log file — "Show last log" still points at it via
-                # $sess->{_last_log}; it's replaced on the next command.
-                delete $ATTACH_INFO{$pid};
+            elsif ($sess->{pid}) {
+                # User-initiated termination of everything the row holds
+                # (_row_pids: the viewer it shows and the others it
+                # started; Disconnect leaves a shared remmina alone while
+                # the row holds something else, and so always has
+                # something to stop, _disconnect_pids): drop the
+                # attach-info so the reap timer doesn't mistake the kill
+                # for a failed connection and pop up a diagnostics window.
+                # Keep the log file — "Show last log" still points at it
+                # via $sess->{_last_log}; it's replaced on the next
+                # command.
+                my @pids = $picked eq 'Disconnect' ? _disconnect_pids($sess)
+                                                   : _row_pids($sess);
+                delete @ATTACH_INFO{@pids};
+                # (Those of @pids the row still holds: each one goes from
+                # it when the reap timer finds it gone.)
+                my $left = sub {
+                    my %held = map { $_ => 1 } _row_pids($sess);
+                    return grep { $held{$_} } @pids;
+                };
                 if ($picked eq 'Disconnect') {
-                    kill 'TERM', $pid;
+                    kill 'TERM', @pids;
                     $action = 'Force kill';
                     $mw->after(2000, sub {
-                        return unless $sess->{pid} && $sess->{pid} == $pid;
-                        kill 'TERM', -$pid;
-                        kill 'TERM',  $pid;
+                        my @still = $left->() or return;
+                        kill 'TERM', map { (-$_, $_) } @still;
                         $action = 'KILL';
                         $mw->after(2000, sub {
-                            return unless $sess->{pid} && $sess->{pid} == $pid;
-                            kill 'KILL', -$pid;
-                            kill 'KILL',  $pid;
+                            my @still = $left->() or return;
+                            kill 'KILL', map { (-$_, $_) } @still;
                         });
                     });
                     return;
                 }
                 elsif ($picked eq 'Force kill') {
-                    kill 'TERM', -$pid;
-                    kill 'TERM',  $pid;
+                    kill 'TERM', map { (-$_, $_) } @pids;
                 }
                 elsif ($picked eq 'KILL') {
-                    kill 'KILL', -$pid;
-                    kill 'KILL',  $pid;
+                    kill 'KILL', map { (-$_, $_) } @pids;
                 }
             }
             $action = $default_action->();
@@ -3231,10 +3385,77 @@ sub _render_row {
         splice(@ACTIONS_ATTACHED, 1, 0, 'Attach Browser');
         $set_actions->();
     };
+    # What a later caller (the reap timer, _row_start) acts through: this
+    # drawing's, until the row is drawn again.
     $sess->{_set_actions}      = $set_actions;
     $sess->{_actions_detached} = \@ACTIONS_DETACHED;
+    $sess->{_actions_attached} = \@ACTIONS_ATTACHED;
     $sess->{_detached_default} = \$detached_default;
+    $sess->{_attached_default} = \$attached_default;
     $r++;
+}
+
+# The actions of session row $s's menu: (\@detached, \@attached,
+# $attached_default), what it offers while it holds nothing and while it
+# holds a viewer.
+sub _row_actions {
+    my ($s) = @_;
+    my $kind = $s->{kind} // '';
+    my @det = $kind eq 'vnc'
+        ? ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
+           'Kill x11vnc', '---', 'SSH', 'Apps', 'Settings')
+        : $kind eq 'X'
+        ? ('Secure VNC', 'Insecure VNC', 'X11-VNC',
+           'Kill x11vnc', '---', 'SSH', 'Settings')
+        : ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
+           'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
+           'Kill session',
+           '---', 'SSH', 'Helper', 'Apps', 'Settings');
+    my @att = $kind eq 'vnc'
+        ? ('Disconnect', 'Force kill', 'KILL',
+           'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
+           '---', 'SSH', 'Apps', 'Settings')
+        : $kind eq 'X'
+        ? ('Disconnect', 'Force kill', 'KILL',
+           'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
+           '---', 'SSH', 'Settings')
+        : ('Disconnect', 'Force kill', 'KILL', 'Terminal',
+           'Secure VNC', 'Insecure VNC', 'X11-VNC',
+           'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
+           'Kill session',
+           '---', 'SSH', 'Helper', 'Apps', 'Settings');
+    # A VNC desktop whose Xvnc serves Xpra clients too (-xpra): its Attach
+    # asks which applications to relay (_relay_apps_dialog, which offers the
+    # VNC viewer too); "Xpra attach" is the stock Xpra client on it (every
+    # window, as Attach on an Xpra row), and once the row holds something,
+    # "Relay apps..." changes what is relayed.  Relayed windows are windows
+    # of their own here.
+    if ($kind eq 'vnc' && $s->{xpra_sock}) {
+        splice @det, 1, 0, 'Xpra attach';
+        my ($k) = grep { $att[$_] eq 'KILL' } 0 .. $#att;
+        splice @att, (defined $k ? $k + 1 : 0), 0, 'Relay apps...';
+    }
+    # remmina hosts every connection in ONE shared client process/window, so a
+    # Disconnect (kill of the attach + its group) would tear down everyone's
+    # windows.  Drop Disconnect for remmina-backed rows and default to a benign
+    # re-attach instead; Force kill/KILL stay for deliberate teardown.
+    @att = grep { $_ ne 'Disconnect' } @att if $s->{_remmina};
+    my $att_default = $s->{_remmina} ? 'Secure VNC' : 'Disconnect';
+    # Hide (soft, reversible) sits beside Remove (hard, permanent).  Hide
+    # is on every row; Remove only on manually-added (_extra) hosts — a
+    # discovered host would just reappear on the next scan.
+    if ($s->{_extra}) {
+        push @det, '---', 'Edit', 'Hide', 'Remove';
+        push @att, '---', 'Edit', 'Hide', 'Remove';
+    } else {
+        push @det, '---', 'Edit', 'Hide';
+        push @att, '---', 'Edit', 'Hide';
+    }
+    # "Probe" + "Show last log" on every row: Probe dumps what's actually
+    # running on the host into the log; Show last log re-opens that output.
+    push @det, 'Probe', 'Show last log';
+    push @att, 'Probe', 'Show last log';
+    return (\@det, \@att, $att_default);
 }
 for my $s (@sessions) { _render_row($s) }
 $mw->after(50, $_update_scroll);
@@ -3344,23 +3565,29 @@ sub _rerender_rows {
 }
 
 # Reap exited viewer processes so the UI flips back when the viewer closes
-# on its own.  Try waitpid first — it handles both freshly spawned children
-# AND children inherited through exec (Rescan).  For truly external
-# processes (adopted from a different find-xpra PID), waitpid returns -1
-# (ECHILD); fall back to kill(0) for those.
+# on its own: every process a row holds (_row_pids), each by its pid
+# (never waitpid(-1), which would take a listing's or a probe's exit from
+# the code that waits for it).  The row flips back once it holds nothing.
+# Try waitpid first — it handles both freshly spawned children AND
+# children inherited through exec (Rescan).  For truly external processes
+# (adopted from a different find-xpra PID), waitpid returns -1 (ECHILD);
+# fall back to kill(0) for those.
 $mw->repeat(750, sub {
     for my $s (@sessions) {
-        my $pid = $s->{pid} // next;
-        my $r = waitpid($pid, POSIX::WNOHANG());
-        my $status = $?;
-        my $gone = $r > 0              ? 1
-                 : $r == 0             ? 0
-                 : !kill(0, $pid);      # -1 (ECHILD): not our child
-        if ($gone) {
-            $s->{pid} = undef;
-            $s->{_adopted} = 0;
-            $s->{_set_actions}->($s->{_actions_detached},
-                                 ${$s->{_detached_default}});
+        for my $pid (_row_pids($s)) {
+            my $r = waitpid($pid, POSIX::WNOHANG());
+            my $status = $?;
+            my $gone = $r > 0              ? 1
+                     : $r == 0             ? 0
+                     : !kill(0, $pid);      # -1 (ECHILD): not our child
+            next unless $gone;
+            _row_forget($s, $pid);
+            unless ($s->{pid}) {
+                $s->{_adopted} = 0;
+                $s->{_set_actions}->($s->{_actions_detached},
+                                     ${$s->{_detached_default}})
+                    if $s->{_set_actions};
+            }
             # Diagnostic pop-up: a viewer that exits non-zero shortly
             # after launch is almost certainly a failed connection, not
             # a user-initiated close.  Show the command + captured
@@ -3388,7 +3615,7 @@ sub _copy_sessions_to_clipboard {
     my @lines = (join("\t", qw(Host Disp User Info)));
     for my $s (@sessions) {
         my @info;
-        push @info, $s->{kind} if defined $s->{kind} && $s->{kind} ne 'xpra';
+        push @info, _kind_label($s) if defined $s->{kind} && $s->{kind} ne 'xpra';
         if (defined $s->{apps} && $s->{apps} ne '(root display)'
             && $s->{apps} ne '(daemons only)') {
             push @info, $s->{apps};
@@ -3603,7 +3830,7 @@ sub _show_settings {
     }
     my $usage = $SETTINGS->{_usage}{$host} // 0;
     push @info_rows, ['Connections:', $usage] if $usage;
-    my $last = $SETTINGS->{_last_action}{$host};
+    my $last = $SETTINGS->{_last_action}{ _last_action_key($s) };
     push @info_rows, ['Last action:', $last] if defined $last;
     for my $i (0 .. $#info_rows) {
         $info_f->Label(-text => $info_rows[$i][0], -font => 'sans-serif 10 bold',
@@ -4346,11 +4573,907 @@ sub _kill_session_cmd {
     return ('ssh', @sopts, @tgt, $remote);
 }
 
+# --- Relay apps: chosen applications of a VNC desktop, through xpra-view --
+#
+# A TightVNC Xvnc started with -xpra is an Xpra server as well: an Xpra
+# client shows each window of the desktop as a window of its own.
+# "Relay apps..." asks it which applications (X client connections) the
+# desktop has (xpra-view --list), lets the user tick some, and runs
+# xpra-view --app=SELECTOR... for those: only their windows (with their
+# dialogs and menus) come over.  "and a chooser" adds --choose: a window of
+# xpra-view's to change the choice while it relays.  "Relay all" runs
+# plain xpra-view, which chooses nothing and so gets every window, also of
+# programs started later.  "Xpra attach" runs the stock Xpra client
+# (xpra attach) on the same socket instead.
+
+# The xpra-view to run: $XPRA_VIEW when set (as $XPRA is for xpra), else
+# the one on PATH.
+sub _xpra_view_bin {
+    return (defined $ENV{XPRA_VIEW} && length $ENV{XPRA_VIEW})
+         ? $ENV{XPRA_VIEW} : 'xpra-view';
+}
+
+# Does the xpra-view to run know option $opt?  Its --help says (asked once
+# per binary; it opens no display): 1 or 0, undef when it says nothing (it
+# cannot be run).  The relay runs here, so this is the one that counts,
+# whichever machine the desktop is on.
+our %XPRA_VIEW_HELP;
+sub _xpra_view_has {
+    my ($opt) = @_;
+    my $bin = _xpra_view_bin();
+    unless (defined $XPRA_VIEW_HELP{$bin}) {
+        my $help = '';
+        my $pid = open(my $h, '-|');
+        if (defined $pid && $pid == 0) {
+            open STDERR, '>&', \*STDOUT;       # (usage goes to stderr)
+            open STDIN, '<', '/dev/null';
+            { no warnings 'exec'; exec { $bin } $bin, '--help' };
+            POSIX::_exit(127);
+        }
+        if (defined $pid) {
+            # Read in this (the Tk) process: so not for ever.
+            my $sel = IO::Select->new($h);
+            my $deadline = time + 5;
+            while ((my $left = $deadline - time) > 0) {
+                last unless $sel->can_read($left);
+                my $n = sysread($h, my $chunk, 4096);
+                last unless $n;
+                $help .= $chunk;
+            }
+            kill 'KILL', $pid if waitpid($pid, POSIX::WNOHANG()) == 0;
+            close $h;                          # (reaps it)
+        }
+        $XPRA_VIEW_HELP{$bin} = $help;
+    }
+    return undef unless length $XPRA_VIEW_HELP{$bin};
+    return $XPRA_VIEW_HELP{$bin} =~ /(?:^|\s)\Q$opt\E(?![\w-])/ ? 1 : 0;
+}
+
+# Who runs this program: the owner of what xpra-view finds by :N.
+sub _local_user {
+    my $u = getpwuid($<);
+    return (defined $u && length $u) ? $u : ($ENV{USER} // '');
+}
+
+# Who owns display :N here: the owner of its socket /tmp/.X11-unix/XN, the
+# user who started its X server, by name; undef if there is none.  Unlike
+# ps, which cuts a long name ("kevinca+"), this is the whole name.
+sub _display_owner {
+    my ($dn) = @_;
+    my @st = stat("/tmp/.X11-unix/X$dn") or return undef;
+    my $name = getpwuid($st[4]);
+    return (defined $name && length $name) ? $name : undef;
+}
+
+# Does user name $u look cut short by ps?  procps prints a name longer
+# than its column as the column's width less one, then "+": "kevinca+" in
+# its default 8, 31 characters and "+" in the 32 the probe asks for.  ("+"
+# is no character of a user name.)  busybox cuts to 8 characters with no
+# mark, which cannot be told from a name of 8: there the owner of the
+# display's socket stands in for what ps says (_mark_xpra_vnc).
+sub _name_cut {
+    my ($u) = @_;
+    return (defined $u && $u =~ /\A(?:.{7}|.{31,})\+\z/) ? 1 : 0;
+}
+
+# Where xpra-view reaches a desktop's Xpra socket.  The socket is in the
+# home of the user who started the Xvnc (~/.xpra/HOST-N), so that user
+# logs in: an explicit per-host ssh user (host Settings, or the Add/Edit
+# host dialog) if there is one; else the owner of the display's socket
+# (here as it is now, on another machine as the probe found it:
+# xpra_user), and the Xvnc's owner from the ps record failing that.  A
+# name that ps cut short ("kevinca+") cannot log in: that is refused,
+# pointing to the host's SSH user setting.  The local
+# user's own desktop here is :N, another user's here
+# ssh://OWNER@localhost/N, one on another machine ssh://OWNER@NAME/N with
+# the host's ssh arguments (HostName, port) and this program's ssh options
+# (with OWNER's key from the Keys dialog) in --ssh=.  xpra-view splits
+# --ssh= at blanks and cannot quote, so an argument with a blank in it is
+# refused; with quote => 1 (for the stock xpra, which splits --ssh= as a
+# shell would) it is quoted instead.  Returns { url, ssh (absent for :N),
+# login } or { error }.
+sub _relay_target {
+    my ($s, %o) = @_;
+    my $dn = $s->{disp_n};
+    return { error => "it has no display number" } unless defined $dn;
+    my $login = _host_login_user($s->{host}, $s->{ip});
+    unless (defined $login) {
+        $login = _display_owner($dn) if $s->{local};
+        $login //= $s->{xpra_user} // $s->{user};
+        $login = undef if defined $login && !length $login;
+        return { error => "ps " . ($s->{local} ? 'here' : "on $s->{host}")
+                        . " shows the name of the user who started its Xvnc "
+                        . "cut short (\"$login\"): set that user as the SSH "
+                        . "user in the host's Settings" }
+            if _name_cut($login);
+    }
+    my $me = _local_user();
+    if ($s->{local} && (!defined $login || $login eq $me)) {
+        return { url => ":$dn", login => $me };
+    }
+    return { error => "who started its Xvnc is not known" }
+        unless defined $login;
+    my @tgt;
+    my $name = 'localhost';
+    unless ($s->{local}) {
+        @tgt  = ssh_target(_sess_target($s));
+        $name = pop @tgt;              # the login: OWNER takes its place
+        $name =~ s/^.*\@//;
+    }
+    my @ssh = ('ssh', ssh_opts(interactive => 1, key_user => $login), @tgt);
+    if ($o{quote}) {
+        @ssh = map { _sh_word($_) } @ssh;
+    } elsif (my ($bad) = grep { /\s/ } @ssh) {
+        return { error => "the ssh argument \"$bad\" has a blank in it, "
+                        . "and xpra-view's --ssh= cannot quote it" };
+    }
+    return { url => "ssh://$login\@$name/$dn", ssh => join(' ', @ssh),
+             login => $login };
+}
+
+# $w as one word of a shell command line (as Python's shlex.split, which
+# xpra reads --ssh= with, takes it back): as it is when plain, else in
+# single quotes.
+sub _sh_word {
+    my ($w) = @_;
+    return $w if $w =~ m{\A[\w@%+=:,./-]+\z};
+    (my $q = $w) =~ s/'/'\\''/g;
+    return "'$q'";
+}
+
+# "Xpra attach" on a vnc+xpra row: the stock Xpra client on the desktop's
+# Xpra socket, which gets every window of the desktop, each a window of its
+# own here, as Attach does for an Xpra row.  Built as _attach_cmd builds
+# Attach's command (the xpra here, the host's --dpi), but it reaches the
+# socket as a relay does (_relay_target): the Xvnc's owner logs in, so
+# another user's desktop here is ssh://OWNER@localhost/N.  Returns
+# { cmd => [...], ssh => 1 if it goes through ssh, else 0 } or { error }.
+sub _xpra_vnc_attach_cmd {
+    my ($s) = @_;
+    my $tgt = _relay_target($s, quote => 1);
+    return { error => $tgt->{error} } if defined $tgt->{error};
+    my @dpi_opts;
+    if (defined(my $dpi = _dpi_for($s->{host}))) {
+        push @dpi_opts, "--dpi=$dpi";
+    }
+    my @opts = defined $tgt->{ssh} ? ("--ssh=$tgt->{ssh}") : ();
+    return { cmd => [ _xpra_bin(), 'attach', @opts, @dpi_opts, $tgt->{url} ],
+             ssh => @opts ? 1 : 0 };
+}
+
+# The processes row $s holds: the one it shows ($s->{pid}: the one started
+# last, or found running) first, then the others it started that still
+# run ($s->{_others}).  Whatever a row starts, it keeps until it has gone:
+# the reap timer waits for each by its pid, and Force kill and KILL stop
+# them all, Disconnect all but a remmina viewer beside the others
+# (_disconnect_pids).  (The row holds nothing while $s->{pid} is unset:
+# _row_forget moves another into its place.)
+sub _row_pids {
+    my ($s) = @_;
+    return grep { defined $_ && $_ > 0 } $s->{pid}, @{ $s->{_others} || [] };
+}
+
+# Row $s no longer holds process $pid: it has gone, or _stop_relay_then
+# stops it.  If it was the one shown, the last of the others takes its
+# place, so the row stays attached while it holds anything.
+sub _row_forget {
+    my ($s, $pid) = @_;
+    my @others = grep { $_ != $pid } @{ $s->{_others} || [] };
+    if (defined $s->{pid} && $s->{pid} == $pid) {
+        $s->{pid} = @others ? pop @others : undef;
+    }
+    if (@others) { $s->{_others} = \@others } else { delete $s->{_others} }
+    delete $s->{_relay_pid} if $s->{_relay_pid} && $s->{_relay_pid} == $pid;
+    delete $s->{_xpra_pid}  if $s->{_xpra_pid}  && $s->{_xpra_pid}  == $pid;
+    if (my $rem = $s->{_remmina_pids}) {
+        delete $rem->{$pid};
+        delete $s->{_remmina_pids} unless %$rem;
+    }
+}
+
+# What Disconnect stops of what row $s holds: all of it but a remmina
+# viewer (_cmd_uses_remmina), the one process that hosts every remmina
+# connection, everyone's windows, while the row holds something else
+# beside it.  A row that holds nothing but remmina viewers has them
+# stopped, as Disconnect always did: it is never left with nothing to
+# stop.  Force kill and KILL stop everything.
+sub _disconnect_pids {
+    my ($s) = @_;
+    my $rem = $s->{_remmina_pids} || {};
+    my @held = _row_pids($s);
+    my @others = grep { !$rem->{$_} } @held;
+    return @others ? @others : @held;
+}
+
+# Start @cmd for row $sess as its action $picked (spawn_attach; $label
+# names it in the row's log): the row holds it and shows its attached
+# actions, and $picked becomes its remembered action (_bump_usage).  What
+# the row held already keeps running and stays the row's (_row_pids).
+# $kind 'relay' or 'xpra': it is an Xpra client of a vnc+xpra desktop
+# (_relay_running).  This acts through $sess alone, never through what a
+# drawing of the row left behind: the row may have been drawn again since
+# (_rerender_rows), or hidden, when a dialog or a timer starts something
+# for it; and it starts nothing for a session no longer listed (Edit
+# host, Remove).  Returns the new pid, or undef.
+sub _row_start {
+    my ($sess, $picked, $label, $kind, @cmd) = @_;
+    unless (grep { $_ == $sess } @sessions) {
+        _dbg("[debug] $label: $sess->{host} $sess->{disp} is listed no more");
+        return undef;
+    }
+    _bump_usage($sess, $picked);
+    ${ $sess->{_detached_default} } = $picked if ref $sess->{_detached_default};
+    my $pid = spawn_attach($sess, $label, @cmd);
+    push @{ $sess->{_others} }, $sess->{pid} if $sess->{pid};
+    $sess->{pid} = $pid;
+    # (spawn_attach tells whether remmina shows it: _disconnect_pids.)
+    $sess->{_remmina_pids}{$pid} = 1 if $sess->{_remmina};
+    $kind //= '';
+    if ($kind eq 'relay') {
+        $sess->{_relay_pid} = $pid;
+        delete $sess->{_xpra_pid};
+    } elsif ($kind eq 'xpra') {
+        $sess->{_xpra_pid} = $pid;
+        delete $sess->{_relay_pid};
+    }
+    $sess->{_set_actions}->($sess->{_actions_attached},
+                            ${ $sess->{_attached_default} })
+        if $sess->{_set_actions} && ref $sess->{_attached_default};
+    return $pid;
+}
+
+# The Xpra client of a vnc+xpra desktop's socket that this row holds, if
+# any: 'relay' for a relay (Relay, Relay all, or one found running, see
+# _scan_attached), 'xpra' for the stock client (Xpra attach, or one found
+# running); else ''.  The server serves one Xpra client at a time, so a
+# relay started from the row replaces it.
+sub _relay_running {
+    my ($s) = @_;
+    my %held = map { $_ => 1 } _row_pids($s);
+    return 'relay' if $s->{_relay_pid} && $held{ $s->{_relay_pid} };
+    return 'xpra'  if $s->{_xpra_pid}  && $held{ $s->{_xpra_pid} };
+    return '';
+}
+
+# What row $s holds besides its Xpra client: VNC viewers (Whole desktop,
+# Secure VNC, ...).  Relay and Relay all leave them running.
+sub _row_viewers {
+    my ($s) = @_;
+    return grep { $_ != ($s->{_relay_pid} // 0) && $_ != ($s->{_xpra_pid} // 0) }
+           _row_pids($s);
+}
+
+# Stop the Xpra client this row holds (_relay_running), then run $then: a
+# new relay replaces it.  Started while the old one still ran, the new one
+# would take the session over (and two relays would take it from each
+# other at every reconnect).  What else the row holds keeps running.  As
+# Disconnect does: TERM, its process group too after a second, KILL after
+# two; $then runs once it has gone, or after three seconds whatever
+# happened.
+sub _stop_relay_then {
+    my ($s, $then) = @_;
+    my $held = _relay_running($s);
+    my $pid = $held eq 'relay' ? $s->{_relay_pid}
+            : $held eq 'xpra'  ? $s->{_xpra_pid} : undef;
+    unless ($pid) { $then->(); return }
+    _dbg("[debug] Relay apps: stopping $pid first");
+    delete $ATTACH_INFO{$pid};     # not a failed connection: no diagnostics
+    _row_forget($s, $pid);         # the reap timer leaves it to us now
+    kill 'TERM', $pid;
+    my $polls = 0;
+    my $poll;
+    $poll = sub {
+        my $r = waitpid($pid, POSIX::WNOHANG());
+        my $gone = $r > 0 || ($r < 0 && !kill(0, $pid));
+        $polls++;
+        if (!$gone && $polls < 30) {
+            if ($polls == 10) { kill 'TERM', -$pid; kill 'TERM', $pid }
+            if ($polls == 20) { kill 'KILL', -$pid; kill 'KILL', $pid }
+            $mw->after(100, $poll);
+            return;
+        }
+        undef $poll;               # (the closure held itself)
+        $then->();
+    };
+    $poll->();
+}
+
+# Read what `xpra-view --list` printed to a pipe (one tab between fields):
+# a header line starting with "#", "# attached: NAME" when an Xpra client
+# is attached, then one line per application,
+#   SELECTOR PID WINDOWS HIDDEN TYPES CLASS MACHINE RELAYED TITLE COMMAND
+# SELECTOR being what --app= takes (@ID from TightVNC; pid:N or class:NAME
+# from a stock server), TYPES the window types comma separated, CLASS
+# "instance.class", RELAYED yes or no (being sent to the attached client).
+# Returns { apps => [ { sel, pid, windows, hidden, types => [...], class,
+# machine, relayed, title, command, desktop } ... ], attached => NAME or
+# undef, header => 1 when the header came, bad => [ other lines ] }, the
+# text left as bytes.  Desktop and panel applications (whose windows are
+# all DESKTOP or DOCK) come after the others, which keep their order.
+sub _parse_app_list {
+    my ($text) = @_;
+    my (@apps, @bad, $attached, $header);
+    for my $line (split /\r?\n/, $text // '') {
+        next if $line =~ /^\s*$/;
+        if ($line =~ /^#/) {
+            if ($line =~ /^#\s*attached:\s*(.*?)\s*$/) {
+                $attached = $1 if length $1;
+            } else {
+                $header = 1;
+            }
+            next;
+        }
+        my @f = split /\t/, $line, 10;
+        if (@f < 9 || $f[0] !~ /\S/) {
+            push @bad, $line;
+            next;
+        }
+        my ($sel, $pid, $win, $hid, $types, $class, $machine, $relayed,
+            $title, $command) = @f;
+        my $num = sub { ($_[0] // '') =~ /^\s*(\d+)\s*$/ ? $1 + 0 : 0 };
+        my @types = grep { length }
+                    map  { (my $t = uc $_) =~ s/^\s+|\s+$//g; $t }
+                    split /,/, $types // '';
+        push @apps, {
+            sel      => $sel,
+            pid      => $num->($pid),
+            windows  => $num->($win),
+            hidden   => $num->($hid),
+            types    => \@types,
+            class    => $class   // '',
+            machine  => $machine // '',
+            relayed  => (lc($relayed // '') =~ /^\s*yes\s*$/ ? 1 : 0),
+            title    => $title   // '',
+            command  => $command // '',
+            desktop  => ((@types && !grep { $_ ne 'DESKTOP' && $_ ne 'DOCK' }
+                                          @types) ? 1 : 0),
+        };
+    }
+    @apps = ((grep { !$_->{desktop} } @apps), (grep { $_->{desktop} } @apps));
+    return { apps => \@apps, attached => $attached, header => $header,
+             bad => \@bad };
+}
+
+# Text from a program's output for a Tk widget: decoded from UTF-8 (a bad
+# byte shows as U+FFFD), control characters as spaces, at most $max
+# characters (cut with "...").  $max -1: several lines, kept as lines
+# (with their tabs), not cut.
+sub _ui_text {
+    my ($t, $max) = @_;
+    require Encode;
+    $t = Encode::decode('UTF-8', $t // '');
+    if (defined $max && $max < 0) {
+        $t =~ s/[\x00-\x08\x0b-\x1f\x7f-\x9f]/ /g;
+        return $t;
+    }
+    $t =~ s/[\x00-\x1f\x7f-\x9f]/ /g;
+    $t = substr($t, 0, $max - 3) . '...' if defined $max && $max > 3
+                                            && length($t) > $max;
+    return $t;
+}
+
+# What the dialog says of an application's windows.
+sub _app_windows_text {
+    my ($app) = @_;
+    my @t = @{ $app->{types} };
+    if ($app->{desktop}) {
+        return 'panel' unless grep { $_ eq 'DESKTOP' } @t;
+        # xpra-view leaves DESKTOP windows out unless --show-desktop.
+        return 'desktop background: not shown';
+    }
+    my $w = $app->{windows};
+    my $txt = $w == 1 ? '1 window' : "$w windows";
+    $txt .= ", $app->{hidden} hidden" if $app->{hidden};
+    return $txt;
+}
+
+# Give widget $w's X window the name $name (WM_NAME).  Nothing shows it:
+# it lets a test find the widget with xwininfo and click it with xdotool,
+# the way xpra-view's chooser rows are found.
+sub _x_name {
+    my ($w, $name) = @_;
+    $name =~ s/[\r\n]+/ /g;
+    eval { $w->property('set', 'WM_NAME', 'STRING', 8, $name, hex($w->id)) };
+}
+
+# Run `xpra-view --list` for _relay_target's $tgt in the background, as
+# _add_host_probe runs its probe: in a session of its own (cancelling kills
+# it and the ssh under it as one process group; once xpra-view has exited,
+# what is left of that group is sent a TERM too), with no terminal input
+# (ssh asks through ssh-askpass), its standard output through a pipe that
+# fileevent watches, its standard error into a temp file (an ssh
+# ControlPersist master can hold standard error open long after xpra-view
+# has gone: a pipe would wait for it).  find-xpra sets no time limit of its
+# own: xpra-view has its own, and the dialog's Cancel ends the wait.
+# $done->($status, $stdout, $stderr) runs once xpra-view has exited
+# ($status as $?, -1 if it could not be started), unless the job was
+# cancelled first.  Returns the job: { pid, cmd => [...], cancel => sub,
+# done }.
+sub _xpra_view_list_job {
+    my ($tgt, $done) = @_;
+    my @cmd = (_xpra_view_bin(), '--list',
+               (defined $tgt->{ssh} ? "--ssh=$tgt->{ssh}" : ()),
+               $tgt->{url});
+    _dbg("[debug] Relay apps: " . join(' ', map { /\s/ ? "'$_'" : $_ } @cmd));
+    my $job = { cmd => \@cmd, done => 0, cancel => sub {} };
+    my $fail = sub {
+        my ($why) = @_;
+        $job->{done} = 1;
+        $mw->after(0, sub { $done->(-1, '', "find-xpra: $why\n") });
+        return $job;
+    };
+    my ($efh, $epath) = eval { tempfile('find-xpra-list-XXXXXX',
+                                        TMPDIR => 1, SUFFIX => '.log') };
+    my ($rd, $wr);
+    unless (pipe($rd, $wr)) {
+        my $why = "pipe: $!";
+        if ($efh) { close $efh; unlink $epath }
+        return $fail->($why);
+    }
+    my $pid = fork;
+    if (!defined $pid) {
+        my $why = "fork: $!";
+        close $rd; close $wr;
+        if ($efh) { close $efh; unlink $epath }
+        return $fail->($why);
+    }
+    if (!$pid) {
+        # In the child: POSIX::_exit, never exit (Tk's END would close the
+        # X connection the parent shares).
+        close $rd;
+        POSIX::setsid();
+        open STDIN, '<', '/dev/null';
+        open STDOUT, '>&', $wr or POSIX::_exit(127);
+        close $wr;
+        if ($efh) { open STDERR, '>&', $efh or open STDERR, '>', '/dev/null' }
+        else      { open STDERR, '>', '/dev/null' }
+        _apply_target_display();       # where ssh-askpass shows
+        { no warnings 'exec'; exec { $cmd[0] } @cmd };
+        print STDERR "find-xpra: cannot run $cmd[0]: $!\n";
+        POSIX::_exit(127);
+    }
+    close $wr;
+    close $efh if $efh;
+    $job->{pid} = $pid;
+    my $out = '';
+    my $read_err = sub {
+        my $err = '';
+        if (defined $epath) {
+            if (open my $fh, '<', $epath) { local $/; $err = <$fh> // ''; close $fh }
+            unlink $epath;
+        }
+        return $err;
+    };
+    my $reap;
+    $reap = sub {
+        if ($job->{done}) { undef $reap; return }
+        my $r = waitpid($pid, POSIX::WNOHANG());
+        if ($r == 0) { $mw->after(50, $reap); return }
+        my $status = $r > 0 ? $? : -1;
+        $job->{done} = 1;
+        undef $reap;
+        # What it left in its session goes too: an ssh-askpass that its
+        # ssh started outlives that ssh when xpra-view gave up on it (a
+        # prompt left unanswered), and answering it would do nothing.
+        kill 'TERM', -$pid;
+        $done->($status, $out, $read_err->());
+    };
+    $mw->fileevent($rd, 'readable', sub {
+        my $n = sysread($rd, my $chunk, 4096);
+        if ($n) { $out .= $chunk; return }
+        $mw->fileevent($rd, 'readable', '');
+        close $rd;
+        $reap->() if $reap;
+    });
+    $job->{cancel} = sub {
+        return if $job->{done};
+        $job->{done} = 1;              # $done is not called
+        _dbg("[debug] Relay apps: cancelling the listing $pid");
+        if (defined fileno $rd) {
+            $mw->fileevent($rd, 'readable', '');
+            close $rd;
+        }
+        unlink $epath if defined $epath;   # (what it says is not wanted now)
+        kill 'TERM', -$pid;
+        kill 'TERM',  $pid;
+        my $polls = 0;
+        my $poll;
+        $poll = sub {
+            my $r = waitpid($pid, POSIX::WNOHANG());
+            $polls++;
+            if ($r == 0 && $polls < 60) {
+                if ($polls == 20) { kill 'KILL', -$pid; kill 'KILL', $pid }
+                $mw->after(100, $poll) if Tk::Exists($mw);
+                return;
+            }
+            undef $poll;
+        };
+        $poll->();
+    };
+    return $job;
+}
+
+# Say why an action cannot run for this row: "Cannot WHAT HOST :N: WHY."
+# (Xpra attach; by default WHAT is relaying its applications, which the
+# Relay apps menu itself says instead.)
+sub _relay_refusal {
+    my ($s, $why, $what, $title) = @_;
+    $what  //= 'relay the applications of';
+    $title //= "find-xpra: relay apps of $s->{host} $s->{disp}";
+    my $top = $mw->Toplevel(-title => $title);
+    $top->transient($mw);
+    my $lbl = $top->Label(-text => "Cannot $what $s->{host} $s->{disp}: $why.",
+                          -justify => 'left', -wraplength => 520,
+                          -padx => 24, -pady => 18)->pack;
+    _x_name($lbl, "message: $why");
+    my $close = $top->Button(-text => 'Close', -command => sub { $top->destroy })
+                    ->pack(-pady => [0, 12]);
+    _x_name($close, 'Close');
+    $top->bind('<Escape>', sub { $top->destroy });
+}
+
+# The menu that Attach opens on a vnc+xpra row (and "Relay apps..." on the
+# row while it holds a relay, to change what is relayed): which of the
+# desktop's applications to relay.  It lists them (xpra-view --list;
+# "Asking..." meanwhile, which Cancel ends, killing the listing), one check
+# box each, ticked where the attached client is being sent it already:
+#   Relay                xpra-view --app=SELECTOR... [--choose]: the ticked
+#   Relay all            plain xpra-view: every window of the desktop, also
+#                        of programs started later
+#   Whole desktop (VNC)  the VNC viewer, as Attach on any VNC row
+#   Cancel
+# Relay all and Whole desktop need no list: they can be pressed while it
+# runs, after it failed, or with an xpra-view from before --list, which
+# lists nothing; Whole desktop also when no relay can be set up at all
+# (_relay_target says why).  An Xpra client the row holds (a relay, or the
+# stock client of Xpra attach) is stopped before Relay or Relay all starts
+# (the server serves one at a time); a VNC viewer it holds keeps running.
+# What the buttons start, the row holds (_row_start): it is remembered as
+# Attach, so ▶ brings this menu again next time.
+sub _relay_apps_dialog {
+    my ($sess) = @_;
+    return unless grep { $_ == $sess } @sessions;
+    # One at a time per row: ▶ again brings the open one up.
+    if (my $open = $sess->{_relay_dialog}) {
+        if (Tk::Exists($open)) {
+            $open->deiconify;
+            $open->raise;
+            return;
+        }
+    }
+    my $tgt = _relay_target($sess);
+    my $cannot = $tgt->{error};        # why nothing can be relayed, if so
+    # An xpra-view from before --list would only print its usage: then the
+    # dialog lists nothing and offers Relay all, which needs no list.  (One
+    # that cannot be run at all is left to the listing, which says so.)
+    my $no_list;
+    unless (defined $cannot) {
+        my $has_list = _xpra_view_has('--list');
+        $no_list = defined $has_list && !$has_list;
+        _keys_ensure() if defined $tgt->{ssh};
+    }
+    my $where = "$sess->{host} $sess->{disp}";
+    my $top = $mw->Toplevel(-title => "find-xpra: relay apps of $where");
+    $top->transient($mw);
+    $sess->{_relay_dialog} = $top;
+    $top->Label(-text => "Relay applications of $where",
+                -font => 'sans-serif 12 bold')
+        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 2]);
+    my $msg = '';
+    my $msg_lbl = $top->Label(-textvariable => \$msg, -justify => 'left',
+                              -anchor => 'w', -wraplength => 600)
+        ->pack(-anchor => 'w', -fill => 'x', -padx => 12, -pady => [2, 6]);
+    my $say = sub { $msg = $_[0]; _x_name($msg_lbl, "message: $_[0]") };
+    my $btns = $top->Frame->pack(-side => 'bottom', -pady => 10);
+    my $hint = '';
+    my $hint_lbl = $top->Label(-textvariable => \$hint, -foreground => '#555555',
+                               -justify => 'left', -anchor => 'w',
+                               -wraplength => 600)
+        ->pack(-side => 'bottom', -anchor => 'w', -padx => 12, -pady => [6, 0]);
+    my $set_hint = sub { $hint = $_[0]; _x_name($hint_lbl, "hint: $_[0]") };
+    my $err = '';
+    my $err_lbl = $top->Label(-textvariable => \$err, -foreground => '#c00000',
+                              -justify => 'left', -anchor => 'w',
+                              -wraplength => 600)
+        ->pack(-side => 'bottom', -anchor => 'w', -padx => 12);
+    my $body = $top->Frame->pack(-side => 'top', -fill => 'both', -expand => 1,
+                                 -padx => 12);
+    # What becomes of what the row holds (_show_notes), above the rest.
+    my $notes = $body->Frame->pack(-side => 'top', -fill => 'x');
+    my ($relay_btn, $all_btn, $whole_btn, $cancel_btn, $job);
+    my $close = sub { $top->destroy if Tk::Exists($top) };
+    # Start relay @cmd for the row (the dialog closes), once the Xpra client
+    # the row holds, if any, has gone.
+    my $go = sub {
+        my @cmd = @_;
+        $close->();                    # (and a listing still running ends)
+        return unless grep { $_ == $sess } @sessions;
+        _keys_ensure() if defined $tgt->{ssh};
+        my $start = sub { _row_start($sess, 'Attach', 'Relay apps', 'relay', @cmd) };
+        if (_relay_running($sess)) {
+            _stop_relay_then($sess, $start);
+        } else {
+            $start->();
+        }
+    };
+    # Relay all: plain xpra-view.  A client that chooses nothing gets every
+    # window of the desktop, also of programs started later.  Never with
+    # --choose: without --app its chooser would start with nothing ticked.
+    my $relay_all = sub {
+        $go->(_xpra_view_bin(),
+              (defined $tgt->{ssh} ? "--ssh=$tgt->{ssh}" : ()),
+              $tgt->{url});
+    };
+    # Whole desktop (VNC): the VNC viewer, as Attach runs it on a VNC row
+    # (the same command); what the row holds keeps running beside it.
+    my $whole = sub {
+        $close->();
+        return unless grep { $_ == $sess } @sessions;
+        _keys_ensure() unless $sess->{local};
+        _row_start($sess, 'Attach', 'Whole desktop (VNC)', undef,
+                   _vnc_attach_cmd($sess));
+    };
+    $relay_btn = $btns->Button(-text => 'Relay', -width => 8,
+                               -state => 'disabled')
+        ->pack(-side => 'left', -padx => 6);
+    $all_btn = $btns->Button(-text => 'Relay all', -width => 8,
+                             -command => $relay_all,
+                             (defined $cannot ? (-state => 'disabled') : ()))
+        ->pack(-side => 'left', -padx => 6);
+    $whole_btn = $btns->Button(-text => 'Whole desktop (VNC)',
+                               -command => $whole)
+        ->pack(-side => 'left', -padx => 6);
+    $cancel_btn = $btns->Button(-text => 'Cancel', -width => 8,
+                                -command => $close)
+        ->pack(-side => 'left', -padx => 6);
+    _x_name($relay_btn, 'Relay');
+    _x_name($all_btn, 'Relay all');
+    _x_name($whole_btn, 'Whole desktop (VNC)');
+    _x_name($cancel_btn, 'Cancel');
+    $top->protocol('WM_DELETE_WINDOW' => $close);
+    $top->bind('<Escape>', $close);
+    # Closing the dialog while it lists kills the listing.
+    $top->OnDestroy(sub { $job->{cancel}->() if $job });
+    # What the row holds now, and what becomes of it here.
+    my $show_notes = sub {
+        $_->destroy for $notes->children;
+        my @lines;
+        my $holder = defined $cannot ? '' : _relay_running($sess);
+        push @lines, ['The relay running from this row is stopped first '
+                      . '(Whole desktop leaves it running).', 'stopped first']
+            if $holder eq 'relay';
+        push @lines, ['The Xpra client running from this row (Xpra attach) '
+                      . 'is stopped first (Whole desktop leaves it running).',
+                      'stopped first (Xpra attach)']
+            if $holder eq 'xpra';
+        my $viewers = () = _row_viewers($sess);
+        push @lines, [($viewers == 1
+                       ? 'The VNC viewer running from this row keeps running.'
+                       : 'The VNC viewers running from this row keep running.'),
+                      'keeps running (VNC viewer)']
+            if $viewers;
+        for my $l (@lines) {
+            my $w = $notes->Label(-text => $l->[0], -foreground => '#a05000',
+                                  -anchor => 'w', -justify => 'left',
+                                  -wraplength => 600)
+                ->pack(-anchor => 'w', -pady => [0, 6]);
+            _x_name($w, $l->[1]);
+        }
+    };
+    $show_notes->();
+    my $whole_hint = 'Whole desktop (VNC) shows the whole desktop in a VNC '
+                   . 'viewer, as one window.';
+    if (defined $cannot) {
+        $say->("Cannot relay the applications of $where: $cannot.");
+        $set_hint->($whole_hint);
+        $cancel_btn->configure(-text => 'Close');
+        _x_name($cancel_btn, 'Close');
+        return;
+    }
+    $say->("Asking $where which applications it has...");
+    my $needs_no_list = 'Relay all needs no list: it relays every window of '
+                      . 'the desktop, also of programs started later. '
+                      . $whole_hint;
+    $set_hint->($needs_no_list);
+
+    # $ran: xpra-view could be run (then Relay all may still work, e.g.
+    # with a TightVNC from before application support).
+    my $failed = sub {
+        my ($why, $text, $ran) = @_;
+        $say->($why);
+        unless ($ran) {
+            $all_btn->configure(-state => 'disabled');
+            $set_hint->($whole_hint);
+        }
+        my $txt = $body->Scrolled('Text', -scrollbars => 'osoe',
+                                  -width => 90, -height => 10,
+                                  -font => 'monospace 9', -wrap => 'none')
+            ->pack(-fill => 'both', -expand => 1, -pady => [0, 4]);
+        my $shown = length $text ? _ui_text($text, -1)
+                                 : "(nothing on its standard error)\n";
+        $txt->insert('end', $shown);
+        $txt->configure(-state => 'disabled');
+        _x_name($txt->Subwidget('scrolled'), "stderr: $text");
+        my $cmd = join(' ', map { /[\s'"\\]/ ? "'$_'" : $_ } @{ $job->{cmd} });
+        $body->Label(-text => "Command: $cmd", -font => 'monospace 9',
+                     -foreground => '#555555', -justify => 'left',
+                     -anchor => 'w', -wraplength => 600)
+            ->pack(-anchor => 'w');
+        $relay_btn->configure(-text => 'Retry', -state => 'normal',
+                              -command => sub {
+                                  $close->();
+                                  _relay_apps_dialog($sess);
+                              });
+        _x_name($relay_btn, 'Retry');
+        $cancel_btn->configure(-text => 'Close');
+        _x_name($cancel_btn, 'Close');
+    };
+
+    my $listed = sub {
+        my ($status, $out, $errtext) = @_;
+        return unless Tk::Exists($top);
+        if ($status != 0) {
+            my $code = $status >> 8;
+            my $why = $status == -1   ? 'could not be started'
+                    : $status & 0x7f  ? 'was killed by signal ' . ($status & 0x7f)
+                    : $code == 127    ? 'could not be run (exit 127)'
+                    :                   "failed (exit $code)";
+            $failed->("xpra-view --list $why:", $errtext,
+                      $status != -1 && $code != 127);
+            return;
+        }
+        my $list = _parse_app_list($out);
+        _dbg("[debug] Relay apps: not understood: $_") for @{ $list->{bad} };
+        if (!$list->{header} && !@{ $list->{apps} }) {
+            $failed->('xpra-view --list printed no list of applications:',
+                      join("\n", grep { length } $out, $errtext), 1);
+            return;
+        }
+        my @apps = @{ $list->{apps} };
+        # (An xpra-view without --choose would refuse the whole command.)
+        my $can_choose = _xpra_view_has('--choose');
+        $show_notes->();               # (what the row holds may have changed)
+        # The attached client is another's, unless this row holds it.
+        if (!_relay_running($sess) && defined $list->{attached}) {
+            my $who = _ui_text($list->{attached}, 60);
+            my $w = $body->Label(-text => "$who is attached to this desktop: "
+                                        . "a relay takes over from it.",
+                                 -foreground => '#a05000', -anchor => 'w',
+                                 -justify => 'left', -wraplength => 600)
+                ->pack(-anchor => 'w', -pady => [0, 6]);
+            _x_name($w, "attached: $list->{attached}");
+        }
+        $say->(@apps ? 'Tick the applications to relay:'
+                     : 'This desktop has no applications to relay yet: '
+                       . 'Relay all relays their windows as programs start'
+                       . ($can_choose ? ', or with a chooser, tick them as '
+                                        . 'they come.'
+                                      : '.'));
+        $set_hint->('Relay all relays every window of the desktop, also of '
+                    . 'programs started later, whatever is ticked, and '
+                    . 'opens no chooser. ' . $whole_hint);
+        my @tick = map { $_->{relayed} ? 1 : 0 } @apps;
+        if (@apps) {
+            # Rows in a canvas that scrolls once they would fill more than
+            # 3/5 of the screen (as in the --pick host chooser).
+            my $outer = $body->Frame->pack(-fill => 'both', -expand => 1);
+            my $canvas = $outer->Canvas(-borderwidth => 0,
+                                        -highlightthickness => 0);
+            my $sb = $outer->Scrollbar(-orient => 'vertical',
+                                       -command => ['yview', $canvas]);
+            $canvas->configure(-yscrollcommand => ['set', $sb]);
+            $canvas->pack(-side => 'left', -fill => 'both', -expand => 1);
+            my $grid = $canvas->Frame;
+            $canvas->createWindow(0, 0, -window => $grid, -anchor => 'nw');
+            my $cap_h = int($top->screenheight * 0.6);
+            $grid->bind('<Configure>', sub {
+                $canvas->configure(-scrollregion => [ $canvas->bbox('all') ]);
+                my $h = $grid->reqheight;
+                $canvas->configure(-width  => $grid->reqwidth,
+                                   -height => $h > $cap_h ? $cap_h : $h);
+                $sb->pack(-side => 'right', -fill => 'y', -before => $canvas)
+                    if $h > $cap_h && !$sb->ismapped;
+            });
+            for my $ev ('<Button-4>', '<Button-5>') {
+                my $d = $ev eq '<Button-4>' ? -3 : 3;
+                $canvas->Tk::bind($ev, sub { $canvas->yview('scroll', $d, 'units') });
+            }
+            for my $i (0 .. $#apps) {
+                my $app = $apps[$i];
+                my $cb = $grid->Checkbutton(-text => _ui_text($app->{sel}, 40),
+                                            -variable => \$tick[$i],
+                                            -anchor => 'w');
+                $cb->grid(-row => $i, -column => 0, -sticky => 'w',
+                          -padx => [0, 10]);
+                _x_name($cb, $app->{sel});
+                my $what = length $app->{class} ? $app->{class}
+                                                : _argv0_basename($app->{command});
+                my @cells = (
+                    $grid->Label(-text => _ui_text($what, 32), -anchor => 'w'),
+                    $grid->Label(-text => _ui_text($app->{title}, 50), -anchor => 'w'),
+                    $grid->Label(-text => _app_windows_text($app), -anchor => 'w',
+                                 -foreground => '#555555'),
+                );
+                for my $c (0 .. $#cells) {
+                    $cells[$c]->grid(-row => $i, -column => $c + 1,
+                                     -sticky => 'w', -padx => [0, 10]);
+                    # A click on the row's text ticks it too.
+                    $cells[$c]->bind('<Button-1>', sub { $cb->toggle });
+                }
+            }
+        }
+        my $choose = $can_choose ? 1 : 0;
+        my $choose_cb = $body->Checkbutton(
+            -text     => 'and a chooser, to change the choice while it relays'
+                       . ($can_choose ? '' : ' (this xpra-view has none)'),
+            -variable => \$choose, -anchor => 'w',
+            -state    => $can_choose ? 'normal' : 'disabled')
+            ->pack(-anchor => 'w', -pady => [8, 0]);
+        _x_name($choose_cb, $can_choose ? 'and a chooser' : 'no chooser');
+        my $relay = sub {
+            my %seen;
+            my @sel = grep { !$seen{$_}++ }
+                      map  { $apps[$_]{sel} } grep { $tick[$_] } 0 .. $#apps;
+            unless (@sel || $choose) {
+                $err = ($can_choose
+                        ? 'Tick an application, or "and a chooser" to choose in it'
+                        : 'Tick an application')
+                     . ', or press Relay all for every window.';
+                _x_name($err_lbl, "error: $err");
+                return;
+            }
+            $go->(_xpra_view_bin(), (map { "--app=$_" } @sel),
+                  ($choose ? '--choose' : ()),
+                  (defined $tgt->{ssh} ? "--ssh=$tgt->{ssh}" : ()),
+                  $tgt->{url});
+        };
+        $relay_btn->configure(-state => 'normal', -command => $relay);
+        $top->bind('<Return>', $relay);
+    };
+    if ($no_list) {
+        $say->('The xpra-view here (' . _xpra_view_bin() . ') is older than '
+             . '--list: it cannot list the applications (install a newer '
+             . 'one, then Rescan).');
+        $cancel_btn->configure(-text => 'Close');
+        _x_name($cancel_btn, 'Close');
+        return;
+    }
+    $job = _xpra_view_list_job($tgt, $listed);
+}
+
+# Row $s ran action $action: count a connection to its host (hosts are
+# listed by it), and remember the action as the row's default
+# (_remembered_action), under _last_action_key.
 sub _bump_usage {
-    my ($host, $action) = @_;
+    my ($s, $action) = @_;
+    my $host = $s->{host};
     $SETTINGS->{_usage}{$host} = ($SETTINGS->{_usage}{$host} // 0) + 1;
-    $SETTINGS->{_last_action}{$host} = $action if defined $action;
+    $SETTINGS->{_last_action}{ _last_action_key($s) } = $action if defined $action;
     _save_settings($SETTINGS);
+}
+
+# Where row $s's last action is remembered: under its host, for all the
+# host's rows; but under its host and display for a vnc+xpra desktop,
+# whose Attach (the Relay apps menu) only that desktop's own remembered
+# action may replace.  An action picked on another desktop of the host
+# (the VNC viewer on another user's plain VNC desktop, say) must never
+# skip its menu.
+sub _last_action_key {
+    my ($s) = @_;
+    return (($s->{kind} // '') eq 'vnc' && $s->{xpra_sock}
+            && defined $s->{disp_n})
+         ? "$s->{host}\t$s->{disp_n}" : $s->{host};
+}
+
+# The action row $s runs by default while it holds nothing ($actions: its
+# menu then): the one remembered for it (_last_action_key) if the menu has
+# it, else Attach (Secure VNC on a plain X display).
+sub _remembered_action {
+    my ($s, $actions) = @_;
+    my $fallback = ($s->{kind} // '') eq 'X' ? 'Secure VNC' : 'Attach';
+    my $last = $SETTINGS->{_last_action}
+             ? $SETTINGS->{_last_action}{ _last_action_key($s) } : undef;
+    return (defined $last && grep { $_ eq $last } @$actions) ? $last : $fallback;
 }
 
 # Build a launch-xpra invocation for the given session and action

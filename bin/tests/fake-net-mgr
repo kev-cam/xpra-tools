@@ -1,0 +1,41 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# fake-net-mgr PORTFILE - a net-mgr that knows no machines, for testing
+# find-xpra on this machine alone.  It listens on a free port of the
+# loopback interface, writes the port to PORTFILE, and answers what
+# find-xpra asks at startup: HELLO with OK, every snapshot SUBSCRIBE with
+# an empty table (EOS, then OK), BYE by closing.  With no machines, find-
+# xpra probes only this machine ("localhost") and ssh's into nothing.
+# It serves one connection at a time until it is killed.
+
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+my $portfile = shift or die "usage: fake-net-mgr PORTFILE\n";
+my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
+                                Proto => 'tcp', Listen => 5, ReuseAddr => 1)
+    or die "fake-net-mgr: listen: $!\n";
+open my $pf, '>', "$portfile.tmp" or die "fake-net-mgr: $portfile: $!\n";
+print $pf $srv->sockport, "\n";
+close $pf;
+rename "$portfile.tmp", $portfile or die "fake-net-mgr: $portfile: $!\n";
+
+while (my $c = $srv->accept) {
+    $c->autoflush(1);
+    while (defined(my $line = <$c>)) {
+        $line =~ s/[\r\n]+\z//;
+        if ($line =~ /^HELLO\b/i) {
+            print $c "OK\n";
+        } elsif ($line =~ /^SUBSCRIBE\b.*\bsub=(\d+)/i) {
+            print $c "EOS sub=$1\nOK\n";
+        } elsif ($line =~ /^BYE\b/i) {
+            last;
+        } else {
+            print $c "ERR msg=unknown\n";
+        }
+    }
+    close $c;
+}
