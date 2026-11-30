@@ -20,11 +20,17 @@ far end.  A test for a server that is not installed is skipped, and so is
 every test if Xvfb, xdotool, xwd or xwininfo is missing.
 
 The TightVNC server is $TIGHTVNC_XVNC, or the one built in
-/usr/local/src/TightVNC, or an Xtightvnc on the PATH that knows -xpra.
+/usr/local/src/TightVNC, or an Xtightvnc on the PATH that knows -xpra.  The
+tests of --list and --app also run against a TightVNC without application
+support: $TIGHTVNC_OLD_XVNC, or else that server if it is one.
 """
 
+import fcntl
 import os
+import pty
 import random
+import re
+import select
 import shutil
 import signal
 import socket
@@ -33,6 +39,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import traceback
@@ -40,7 +47,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from xpraproto import rfb_grab, rencode, rdecode, lz4_store  # noqa: E402
+from xpraproto import rfb_grab, rencode, rdecode, lz4_store, lz4_decompress  # noqa: E402
 
 DEFAULT_CLIENT = os.path.join(os.path.dirname(HERE), "xpra-view")
 FONT_DIRS = ["/usr/share/fonts/X11/misc", "/usr/share/fonts/X11/75dpi", "/usr/share/fonts/X11/100dpi"]
@@ -186,6 +193,15 @@ def started(pid):
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return 0
+
+
+def proc_state(pid):
+    """A process's state ("S", "R", "Z" for one that has ended...); "" if it has gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
 
 
 def sweep_display(n):
@@ -546,6 +562,35 @@ class TightServer(XDisplay):
         self.stopped = True
 
 
+def knows_apps(path):
+    """Whether a TightVNC Xvnc lists its applications: what it would say so
+    with is in the program."""
+    try:
+        with open(path, "rb") as f:
+            return b"tightvnc.apps" in f.read()
+    except OSError:
+        return False
+
+
+class OldTightServer(TightServer):
+    """A TightVNC Xvnc -xpra without application support: what xpra-view
+    then does itself.  $TIGHTVNC_OLD_XVNC, or the TightVNC server the other
+    tests use, if it is one."""
+    kind = "oldtightvnc"
+
+    @staticmethod
+    def binary():
+        path = os.environ.get("TIGHTVNC_OLD_XVNC", "")
+        if path:
+            if not os.access(path, os.X_OK):
+                raise Skip("TIGHTVNC_OLD_XVNC=%s is not a program" % path)
+            return path
+        path = TightServer.binary()
+        if knows_apps(path):
+            raise Skip("%s lists its applications: set TIGHTVNC_OLD_XVNC to an Xvnc that does not" % path)
+        return path
+
+
 class StockServer(XDisplay):
     """A stock xpra server ("xpra seamless")."""
     kind = "stock"
@@ -680,6 +725,8 @@ class StockServer(XDisplay):
 
 
 SERVERS = {"tightvnc": TightServer, "stock": StockServer}
+# the kinds a test can ask for (KINDS below): an old TightVNC too
+ALL_SERVERS = dict(SERVERS, oldtightvnc=OldTightServer)
 
 
 def same_pictures(srv, cli, title, tries=6):
@@ -712,12 +759,27 @@ def same_pictures(srv, cli, title, tries=6):
 # the tests; ctx.srv is the server, ctx.cli the client's display
 
 
+def start_xterm(srv, title, *options):
+    """An xterm on the server, called title, once the server has it at its
+    size.  A stock server now and then has an xterm at 10x17, one character,
+    with or without a client (about one in five here, whichever client, when
+    the client came 1.5 seconds after the xterm): it is waited for, and
+    started again if it stays so."""
+    for _ in range(4):
+        app = srv.run("xterm", "-T", title, *options)
+        if wait_for(lambda: (srv.windows().get(title) or (0, 0, 0, 0, 0))[3] > 100, 3):
+            break
+        stop(app, group=True)
+        time.sleep(0.5)
+    return app
+
+
 def test_windows(ctx):
     """every window of the session is shown, with its title and class"""
     need("xclock", "xterm")
     srv, cli = ctx.server(), ctx.display()
     srv.run("xclock", "-geometry", "200x200", "-name", "tclock", "-title", "the clock")
-    srv.run("xterm", "-geometry", "80x24", "-T", "the terminal", "-e", "sleep", "100")
+    start_xterm(srv, "the terminal", "-geometry", "80x24", "-e", "sleep", "100")
     time.sleep(1.5)
     cli.attach(ctx.client, srv.target())
     clock, term = cli.window("the clock", 15), cli.window("the terminal")
@@ -748,14 +810,7 @@ def test_typing(ctx):
     need("xterm")
     srv, cli = ctx.server(), ctx.display()
     out = os.path.join(ctx.dir, "typed.txt")
-    # A stock server now and then leaves an xterm at 10x17, one character,
-    # with or without a client (about one in twelve here): start it again.
-    for _ in range(4):
-        app = srv.run("xterm", "-T", "typing", "-e", "sh", "-c", "cat > '%s'" % out)
-        if wait_for(lambda: (srv.windows().get("typing") or (0, 0, 0, 0, 0))[3] > 100, 3):
-            break
-        stop(app, group=True)
-        time.sleep(0.5)
+    app = start_xterm(srv, "typing", "-e", "sh", "-c", "cat > '%s'" % out)
     time.sleep(0.5)
     cli.attach(ctx.client, srv.target())
     win = cli.window("typing", 15)
@@ -808,7 +863,7 @@ def test_popup(ctx):
     """a menu appears where it is on the server, measured from its window"""
     need("xterm")
     srv, cli = ctx.server(), ctx.display()
-    srv.run("xterm", "-geometry", "80x24", "-T", "menus", "-e", "sleep", "100")
+    start_xterm(srv, "menus", "-geometry", "80x24", "-e", "sleep", "100")
     time.sleep(1.5)
     cli.attach(ctx.client, srv.target())
     win = cli.window("menus", 15)
@@ -1329,39 +1384,156 @@ def test_ssh(ctx):
     same_pictures(srv, cli, "over ssh")
 
 
-class FakeServer(threading.Thread):
-    """Says hello like a server, then sends whatever the test gives it."""
+class FakeConnection:
+    """A client's connection to a fake server.  What the client sends is
+    decoded as it comes and kept, in order, in packets."""
 
-    def __init__(self, script):
+    def __init__(self, sock):
+        self.sock = sock
+        self.sock.settimeout(5)         # for sending: a client that stops reading
+        self.packets = []
+        self.closed = self.closing = False
+        self.pings = 0
+        self.cond = threading.Condition()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        buf, chunks = b"", {}
+        try:
+            while not self.closing:
+                try:
+                    data = self.sock.recv(1 << 16)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                buf += data
+                while len(buf) >= 8:
+                    magic, flags, level, index, size = struct.unpack_from("!cBBBL", buf)
+                    if magic != b"P" or size > 64 << 20:
+                        raise ValueError("not a packet header: %r" % buf[:8])
+                    if len(buf) < 8 + size:
+                        break
+                    payload, buf = buf[8:8 + size], buf[8 + size:]
+                    if level & 0x10:
+                        payload = lz4_decompress(payload)
+                    if index:
+                        chunks[index] = payload
+                        continue
+                    packet = rdecode(payload)
+                    for i, chunk in chunks.items():
+                        packet[i] = chunk
+                    chunks = {}
+                    with self.cond:
+                        self.packets.append(packet)
+                        self.cond.notify_all()
+        except (OSError, ValueError, IndexError, KeyError, struct.error):
+            pass
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def send(self, *packet):
+        self.sock.sendall(FakeServer.frame(rencode(list(packet))))
+
+    def send_raw(self, data):
+        self.sock.sendall(data)
+
+    def wait(self, ptype, timeout=10, start=0, test=None):
+        """The first packet of that type from index start on (and that test
+        is true of), waiting for it as long as timeout; None if none comes."""
+        end = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                for p in self.packets[start:]:
+                    if p and p[0] == ptype and (test is None or test(p)):
+                        return p
+                left = end - time.monotonic()
+                if left <= 0 or self.closed:
+                    return None
+                self.cond.wait(left)
+
+    def sync(self, timeout=10):
+        """A ping, answered: whatever the client sent before is in packets.
+        Returns how many packets there are by then."""
+        self.pings += 1
+        mark = 990000 + self.pings
+        self.send("ping", mark)
+        expect(self.wait("ping_echo", timeout, test=lambda p: len(p) > 1 and p[1] == mark),
+               "the client did not answer a ping")
+        with self.cond:
+            return len(self.packets)
+
+    def of_type(self, ptype):
+        with self.cond:
+            return [p for p in self.packets if p and p[0] == ptype]
+
+    def close(self):
+        self.closing = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class FakeServer(threading.Thread):
+    """Says hello like a server, then sends whatever the test gives it
+    (script, started as a thread).  Or the test drives it: accept() gives a
+    client's connection, on which it sends and waits for what it likes."""
+
+    HELLO = {"version": "6.5", "rencodeplus": True, "pointer.relative": True, "windows": True}
+
+    def __init__(self, script=None, hello=None):
         super().__init__(daemon=True)
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
+        self.sock.listen(4)
         self.port = self.sock.getsockname()[1]
-        self.script = script
-        self.received = []
+        self.script = script or []
+        self.hello = dict(self.HELLO, **(hello or {}))
+        self.conns = []
         self.error = None
 
     @staticmethod
     def frame(payload, flags=0x10, level=0, index=0, size=None):
         return struct.pack("!BBBBL", 80, flags, level, index, len(payload) if size is None else size) + payload
 
+    def target(self):
+        return "tcp://127.0.0.1:%d/" % self.port
+
+    def accept(self, timeout=10, hello=True):
+        """The next client's connection, once its hello has come, answered
+        with this server's unless hello is false; None if no client comes."""
+        self.sock.settimeout(timeout)
+        try:
+            sock, _ = self.sock.accept()
+        except socket.timeout:
+            return None
+        conn = FakeConnection(sock)
+        self.conns.append(conn)
+        expect(conn.wait("hello", 10), "the client sent no hello")
+        if hello:
+            conn.send("hello", self.hello)
+        return conn
+
     def run(self):
         try:
-            conn, _ = self.sock.accept()
-            conn.settimeout(5)
-            buf = b""
-            while len(buf) < 8:
-                buf += conn.recv(65536)
-            conn.sendall(self.frame(rencode(["hello", {"version": "6.5", "rencodeplus": True,
-                                                       "pointer.relative": True, "windows": True}])))
+            conn = self.accept(20)
+            if not conn:
+                return
             for item in self.script:
-                conn.sendall(item if isinstance(item, bytes) else self.frame(rencode(item)))
+                conn.send_raw(item if isinstance(item, bytes) else self.frame(rencode(item)))
                 time.sleep(0.02)
             time.sleep(1.0)
             conn.close()
-        except OSError as e:
+        except (OSError, AssertionError) as e:
             self.error = e
+
+    def close(self):
+        for conn in self.conns:
+            conn.close()
+        self.sock.close()
 
 
 def test_bad_server(ctx):
@@ -1416,10 +1588,49 @@ def test_bad_server(ctx):
         scripts["random %d" % _] = [win] + [[rnd.choice(types)] + [rnd.choice(junk) for _ in range(rnd.randrange(12))]
                                             for _ in range(60)]
 
-    for name, script in scripts.items():
-        fake = FakeServer(script)
+    # With --app: the applications a TightVNC server lists, and the windows
+    # xpra-view makes applications of for other servers, as hostile.
+    stock = {}
+    junk_apps = [None, 5, "x", [], [1, 2], [{}], [{"id": "x"}], [{"id": True}], [{"id": 1.5}], [{"id": -1}],
+                 [{"id": 2 ** 40}], [{"id": 3, "class-instance": 5, "window-types": "DESKTOP", "windows": "x",
+                                     "hidden": -7, "title": [1], "command": {"a": 1}, "pid": "y"}],
+                 [{"id": 1, "window-types": ["x" * 99, "lower", 7, "DOCK"] * 10, "class-instance": ["a" * 5000]}],
+                 [{"id": i % 50 + 1, "pid": 5} for i in range(5000)]]
+    app_scripts = {
+        "applications that lie": (TIGHT_HELLO, [["startup-complete"]] + [["applications", j] for j in junk_apps] +
+                                  [["applications"], ["applications", {"id": 1}], ["select-applications", [1]]]),
+        "windows that belong to each other": (stock, [
+            ["new-window", 1, 0, 0, 50, 50, {"transient-for": 2, "pid": 0}, {}],
+            ["new-window", 2, 0, 0, 50, 50, {"transient-for": 1, "class-instance": ["xclock", "XClock"]}, {}],
+            ["new-override-redirect", 3, 0, 0, 9, 9, {"parent": 3, "transient-for": 3, "override-redirect": True}, {}],
+            ["new-override-redirect", 4, 0, 0, 9, 9, {"parent": 3, "class-instance": ["xclock", "XClock"]}, {}],
+            ["startup-complete"],
+            ["new-window", 5, 0, 0, 50, 50, {"pid": 5, "transient-for": 99, "tray": True}, {}],
+            ["window-metadata", 1, {"pid": 5, "transient-for": 0}], ["window-metadata", 2, {"pid": -9}],
+            ["window-metadata", 4, {"override-redirect": False, "class-instance": []}],
+            ["draw", 3, 0, 0, 9, 9, "rgb24", b"\x00" * 324, 1, 36, {"rgb_format": "BGRX"}],
+            ["window-move-resize", 3, 5, 5, 0, 0], ["window-resized", 5, 70000, 1], ["lost-window", 2],
+            ["lost-window", 1], ["window-metadata", 4, {"pid": 5}], ["lost-window", 4], ["lost-window", 4]]),
+    }
+    for _ in range(4):
+        types = ["new-window", "new-override-redirect", "lost-window", "window-metadata", "startup-complete",
+                 "applications", "draw", "window-move-resize"]
+        junk = [None, True, -1, 0, 1, 5, 2 ** 40, 1.5, "", "x" * 300, [], [1, 2], {}, {"pid": 5},
+                {"transient-for": 1, "pid": 0}, {"class-instance": ["xclock", "XClock"], "override-redirect": True},
+                {"window-type": ["DESKTOP"]}, [{"id": 1, "pid": 5}]]
+        app_scripts["random applications %d" % _] = (TIGHT_HELLO if _ % 2 else stock, [
+            [rnd.choice(types)] + [rnd.choice(junk) for _ in range(rnd.randrange(9))] for _ in range(80)])
+
+    runs = [(name, script, {}, ()) for name, script in scripts.items()]
+    # (--app=@1 only where there are numbers: elsewhere it ends the client at
+    # once; and the chooser, drawing whatever comes)
+    runs += [(name, script, hello, ("--app=xclock", "--app=pid:5", "--choose") +
+              (("--app=@1",) if hello is TIGHT_HELLO else ()))
+             for name, (hello, script) in app_scripts.items()]
+    for name, script, hello, options in runs:
+        fake = FakeServer(script, hello=hello)
         fake.start()
-        client = cli.attach(ctx.client, "tcp://127.0.0.1:%d/" % fake.port, "--no-reconnect")
+        client = cli.attach(ctx.client, "tcp://127.0.0.1:%d/" % fake.port, "--no-reconnect", *options)
         fake.join(20)
         try:
             client.wait(10)
@@ -1427,8 +1638,9 @@ def test_bad_server(ctx):
             client.kill()
             client.wait()
             raise AssertionError("%s: the client hung: %s" % (name, cli.client_log()[-300:]))
-        # leaving with a message is right; dying of a signal is not
-        expect(client.returncode in (0, 1), "%s: the client died (status %r): %s"
+        # leaving with a message is right (2 for --app=@1 where there are no
+        # numbers); dying of a signal is not
+        expect(client.returncode in (0, 1, 2), "%s: the client died (status %r): %s"
                % (name, client.returncode, cli.client_log()[-600:]))
         expect("AddressSanitizer" not in cli.client_log() and "runtime error" not in cli.client_log(),
                "%s: %s" % (name, cli.client_log()[-1500:]))
@@ -1499,10 +1711,1311 @@ def test_backlog(ctx):
         lsock.close()
 
 
+# ---------------------------------------------------------------------------
+# applications: --list and --app
+
+# --list's columns, as its first line names them
+COLUMNS = ["SELECTOR", "PID", "WINDOWS", "HIDDEN", "TYPES", "CLASS", "MACHINE", "RELAYED", "TITLE", "COMMAND"]
+
+# the hello of a TightVNC server that lists its applications
+TIGHT_HELLO = {"tightvnc": "TightVNC-fake (build 0000000)", "tightvnc.apps": 1,
+               "tightvnc.instance": "00112233445566aa", "server.mode": "seamless"}
+
+
+def fake_app(id, name, pid=0, title=None, command=None, cls=None, windows=1, hidden=0, types=("NORMAL",),
+             machine="fakehost", relayed=False):
+    """An application as a TightVNC server lists it."""
+    return {"id": id, "pid": pid, "command": name if command is None else command,
+            "class-instance": [name, cls or name.capitalize()], "title": name if title is None else title,
+            "windows": windows, "hidden": hidden, "window-types": list(types), "client-machine": machine,
+            "selected": False, "relayed": relayed}
+
+
+def run_list(ctx, target, *options, tty=False, timeout=40):
+    """xpra-view --list: (status, standard output, standard error), the two
+    kept apart.  There is no DISPLAY in its environment: it opens none.
+    With tty, its standard output is a terminal 160 columns wide."""
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    argv = [ctx.client, "--list"] + list(options) + [target]
+    if not tty:
+        with steady():
+            p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop(p)
+            raise AssertionError("xpra-view --list did not end")
+        return p.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+        with steady():
+            p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+        os.close(slave)
+        slave = None
+        out, end = b"", time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                stop(p)
+                raise AssertionError("xpra-view --list did not end")
+            if not select.select([master], [], [], left)[0]:
+                continue
+            try:
+                data = os.read(master, 65536)
+            except OSError:         # EIO: nothing has the terminal open any more
+                break
+            if not data:
+                break
+            out += data
+        err = p.stderr.read()
+        p.wait(10)
+        return p.returncode, out.decode(errors="replace").replace("\r\n", "\n"), err.decode(errors="replace")
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+
+
+def start_list(ctx, name, target, *options, env=None, ignore=()):
+    """xpra-view --list, started and left to run: the process, and a function
+    that gives (status, standard output, standard error) once it has ended.
+    The output goes to files, so that a program it leaves behind (an ssh)
+    cannot hold up the reading.  In a process group of its own: the test
+    ends what is left of it with os.killpg.  With ignore, it starts with
+    those of SIGHUP, SIGINT and SIGTERM ignored (as nohup leaves SIGHUP, and
+    a shell SIGINT for a job a script starts in the background), and the
+    others not, whatever this run was started with."""
+    e = dict(os.environ, **(env or {}))
+    e.pop("DISPLAY", None)
+    out, err = (os.path.join(ctx.dir, "%s.%s" % (name, s)) for s in ("out", "err"))
+
+    def ignoring():
+        for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, signal.SIG_IGN if s in ignore else signal.SIG_DFL)
+    with open(out, "wb") as o, open(err, "wb") as r, steady():
+        p = subprocess.Popen([ctx.client, "--list"] + list(options) + [target], env=e, stdin=subprocess.DEVNULL,
+                             stdout=o, stderr=r, start_new_session=True, preexec_fn=ignoring if ignore else None)
+
+    def result():
+        return p.returncode, open(out, errors="replace").read(), open(err, errors="replace").read()
+    return p, result
+
+
+def kill_group(p):
+    """What is left of a process started in a group of its own, gone."""
+    if p is None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def fake_ssh(ctx, stubborn=False):
+    """A stand-in for an ssh that waits at a password prompt nobody answers:
+    it says nothing, ever.  It writes its pid to $FAKE_SSH_PIDFILE.  A
+    stubborn one does not end on SIGTERM."""
+    path = os.path.join(ctx.dir, "fake-ssh-stubborn" if stubborn else "fake-ssh")
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n%secho $$ > \"$FAKE_SSH_PIDFILE\"\nexec sleep 300\n" % ("trap '' TERM\n" if stubborn else ""))
+    os.chmod(path, 0o755)
+    return path
+
+
+def pid_in(path, seconds=5):
+    """The pid a file is to hold, once it is there."""
+    def read():
+        try:
+            with open(path) as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+    pid = wait_for(read, seconds)
+    expect(pid, "nothing wrote its pid to " + path)
+    return pid
+
+
+def list_rows(out):
+    """The applications in --list's output for programs, as dictionaries."""
+    return [dict(zip(COLUMNS, line.split("\t"))) for line in out.splitlines() if line and not line.startswith("#")]
+
+
+def serve_list(hello=None, packets=(), keep=0.5):
+    """A fake server for one --list: it answers the request with this hello
+    (and nothing if hello is None), or with these packets.  Returns the
+    server, and a dictionary that gets the request ("request")."""
+    fake = FakeServer(hello=hello or {})
+    got = {}
+
+    def run():
+        try:
+            conn = fake.accept(20, hello=hello is not None)
+        except AssertionError:
+            return
+        if conn:
+            got["request"] = conn.packets[0][1]
+            for p in packets:
+                conn.send(*p)
+            time.sleep(keep)
+            conn.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return fake, got
+
+
+def test_list_fake(ctx):
+    """--list: TightVNC's list and a stock server's windows, for programs and for people; what fails, and how"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+
+    # TightVNC's list: in order of number, the desktop and the panel last,
+    # control characters made spaces
+    apps = [fake_app(1, "desktop", pid=100, types=("DESKTOP",), title="the desk"),
+            fake_app(2, "xterm", pid=200, title="a\tb\nc\x7fd\u0085e \u00e9t\u00e9", command="xterm -e top",
+                     cls="XTerm", relayed=True),
+            fake_app(3, "xclock", pid=0, command="", title="T" * 80, cls="XClock", windows=0, hidden=1,
+                     types=("NORMAL", "DIALOG")),
+            fake_app(4, "mc", pid=300, machine="far.example", types=()),
+            fake_app(5, "panel", pid=101, types=("DOCK",))]
+    hello = dict(TIGHT_HELLO, applications=apps, **{"tightvnc.attached": "127.0.0.1:5555"})
+    fake, got = serve_list(hello)
+    status, out, err = run_list(ctx, fake.target())
+    fake.close()
+    expect(status == 0 and not err, "status %d: %s" % (status, err))
+    req = got.get("request", {})
+    expect(req.get("request") == "info" and req.get("tightvnc.apps") is True and req.get("subsystems") == ["window"],
+           "the request: %r" % req)
+    lines = out.splitlines()
+    expect(lines[:2] == ["#" + "\t".join(COLUMNS), "# attached: 127.0.0.1:5555"], "the head: %r" % lines[:2])
+    want = ["@2\t200\t1\t0\tNORMAL\txterm.XTerm\tfakehost\tyes\ta b c d e \u00e9t\u00e9\txterm -e top",
+            "@3\t0\t0\t1\tNORMAL,DIALOG\txclock.XClock\tfakehost\tno\t" + "T" * 80 + "\t",
+            "@4\t300\t1\t0\t\tmc.Mc\tfar.example\tno\tmc\tmc",
+            "@1\t100\t1\t0\tDESKTOP\tdesktop.Desktop\tfakehost\tno\tthe desk\tdesktop",
+            "@5\t101\t1\t0\tDOCK\tpanel.Panel\tfakehost\tno\tpanel\tpanel"]
+    expect(lines[2:] == want, "the applications:\n%s\nexpected:\n%s" % ("\n".join(lines[2:]), "\n".join(want)))
+
+    # the same for people: columns, long fields shortened, "-" for nothing
+    fake, got = serve_list(hello)
+    status, out, err = run_list(ctx, fake.target(), tty=True)
+    fake.close()
+    lines = out.splitlines()
+    expect(status == 0 and "\t" not in out and len(lines) == 7, "on a terminal: status %d:\n%s%s" % (status, out, err))
+    expect(lines[0].startswith("#SELECTOR  ") and lines[1] == "# attached: 127.0.0.1:5555", out)
+    expect([l.split()[0] for l in lines[2:]] == ["@2", "@3", "@4", "@1", "@5"], out)
+    for col in ("PID", "TYPES", "TITLE", "COMMAND"):
+        at = lines[0].index(col)
+        for line in lines[2:]:
+            expect(line[at - 1] == " " and line[at] != " ", "column %s is not at %d in %r" % (col, at, line))
+    expect("T" * 29 + "..." in out and "T" * 30 not in out, "the long title: " + out)
+    expect("a b c d e \u00e9t\u00e9" in out, out)
+    expect(lines[3].endswith("  -") and lines[4].split()[4] == "-", "empty fields: " + out)
+
+    # a stock server's windows: by process (a dialog of another process
+    # goes with its window, a menu with its process), by class without
+    # one; trays left out; in order of their first window, the panel last
+    def win(title, pid, cls, **more):
+        return dict({"title": title, "pid": pid, "class-instance": list(cls), "client-machine": "stockhost",
+                     "override-redirect": False, "tray": False, "iconic": False, "window-type": ["NORMAL"],
+                     "command": "", "wm-pid": 0}, **more)
+
+    windows = {0x400001: win("main of a", 4001, ("a", "A"), command="prog-a\0--flag\0x y"),
+               0x400005: win("a dialog", 4001, ("a", "A"), **{"window-type": ["DIALOG"], "transient-for": 0x400001}),
+               0x400009: win("a menu", 4001, ("menu", "A"),
+                             **{"override-redirect": True, "window-type": ["POPUP_MENU"]}),
+               0x200001: win("b", 0, ("bee", "Bee")),
+               0x200003: win("b two", 0, ("bee", "Bee"), iconic=True),
+               # popups of no known process: a class of its own goes with the
+               # window named, an application's class with that application
+               0x200005: win("bee menu", 0, ("beemenu", "Bee"),
+                             **{"override-redirect": True, "window-type": ["POPUP_MENU"], "transient-for": 0x200001}),
+               0x900001: win("bee tip", 0, ("bee", "Bee"),
+                             **{"override-redirect": True, "window-type": ["TOOLTIP"], "transient-for": 0x400001}),
+               0x600001: win("helper", 5000, ("portal", "Portal"),
+                             **{"window-type": ["DIALOG"], "transient-for": 0x400001}),
+               0x700001: win("tray icon", 6000, ("tray", "Tray"), tray=True),
+               0x800001: win("panel", 7000, ("panel", "Panel"), **{"window-type": ["DOCK"]}),
+               "count": 10, "total": 11}
+    want = ["class:bee\t0\t1\t1\tNORMAL\tbee.Bee\tstockhost\tno\tb\t",
+            "pid:4001\t4001\t3\t0\tNORMAL,DIALOG\ta.A\tstockhost\tno\tmain of a\tprog-a --flag x y",
+            "pid:7000\t7000\t1\t0\tDOCK\tpanel.Panel\tstockhost\tno\tpanel\t"]
+    fake, got = serve_list({"windows": windows, "clients": {"": 0, "unauthenticated": 0}})
+    status, out, err = run_list(ctx, fake.target())
+    fake.close()
+    lines = out.splitlines()
+    expect(status == 0 and lines[1:] == want, "stock: status %d:\n%s\nexpected:\n%s\n%s" % (
+        status, out, "\n".join(want), err))
+    # attached: who, and every application relayed
+    fake, got = serve_list({"windows": windows, "clients": {"": 1, "unauthenticated": 0},
+                            "client": {0: {"connection": {"remote": ["10.0.0.5", 4242], "type": "tcp"},
+                                           "ui-driver": True}}})
+    status, out, err = run_list(ctx, fake.target())
+    fake.close()
+    lines = out.splitlines()
+    expect(status == 0 and lines[1] == "# attached: 10.0.0.5:4242" and
+           [r["RELAYED"] for r in list_rows(out)] == ["yes"] * 3, "stock, attached: %d:\n%s%s" % (status, out, err))
+
+    # what fails: exit status 1, and why on the standard error
+    cases = [({"tightvnc": "TightVNC-1.3.11 (build bb3213f)"}, (), "older than application support"),
+             ({"error": "info requests are not enabled here"}, (), "info requests are not enabled here"),
+             (None, [("disconnect", "not for you")], "refused: not for you"),
+             ({}, (), "neither applications nor windows")]
+    for hello, packets, said in cases:
+        fake, got = serve_list(hello, packets)
+        status, out, err = run_list(ctx, fake.target())
+        fake.close()
+        expect(status == 1 and said in err and not out, "%r: status %d, %r, %r" % (said, status, out, err))
+    closed = free_port()
+    status, out, err = run_list(ctx, "tcp://127.0.0.1:%d/" % closed)
+    expect(status == 1 and "refused" in err.lower(), "no server: status %d, %r" % (status, err))
+
+    # A server that says nothing: 15 seconds.  Through ssh (a stand-in that
+    # waits for ever, as an ssh at a password prompt does) longer, time for
+    # one to be typed: still waiting after 15.  A signal ends the wait, and
+    # the ssh with it, though it goes to xpra-view alone.
+    ssh = fake_ssh(ctx)
+    pids = os.path.join(ctx.dir, "ssh.pid")
+    fake, got = serve_list(None, keep=25)
+    procs = []
+    try:
+        t0 = time.monotonic()
+        tcp, tcp_result = start_list(ctx, "silent", fake.target())
+        procs.append(tcp)
+        sshp, ssh_result = start_list(ctx, "silent-ssh", "ssh://nobody@localhost/99", "--ssh=" + ssh,
+                                      env={"FAKE_SSH_PIDFILE": pids})
+        procs.append(sshp)
+        child = pid_in(pids)
+        since = started(child)
+        expect(since, "the ssh stand-in did not start")
+        expect(wait_for(lambda: tcp.poll() is not None, 30), "--list on a silent server did not end")
+        took = time.monotonic() - t0
+        status, out, err = tcp_result()
+        expect(status == 1 and "within 15 seconds" in err and "passphrase" not in err and 14 <= took < 22,
+               "a silent server: status %d after %.1fs, %r" % (status, took, err))
+        time.sleep(max(0.0, 17 - (time.monotonic() - t0)))
+        expect(sshp.poll() is None, "through ssh, --list gave up after %.1fs: %r" % (time.monotonic() - t0,
+                                                                                    ssh_result()))
+        os.kill(sshp.pid, signal.SIGTERM)
+        expect(wait_for(lambda: sshp.poll() is not None, 10), "--list through ssh did not end on SIGTERM")
+        status, out, err = ssh_result()
+        expect(status == 1 and "stopped by a signal" in err and not out,
+               "--list through ssh, sent SIGTERM: status %r, %r, %r" % (status, out, err))
+        expect(wait_for(lambda: started(child) != since or proc_state(child) in ("Z", ""), 3),
+               "the ssh --list ran is still there after xpra-view was sent SIGTERM")
+    finally:
+        for p in procs:
+            kill_group(p)
+        fake.close()
+
+    # --list-timeout: the time allowed, through ssh or not, and for a
+    # connection that is never answered (its queue is full); through ssh the
+    # likely reason is named.  The ssh goes, even one that does not end on
+    # SIGTERM.
+    os.unlink(pids)
+    fake, got = serve_list(None, keep=25)
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(0)
+    filler = socket.create_connection(lsock.getsockname(), timeout=5)
+    procs = []
+    try:
+        t0 = time.monotonic()
+        tcp, tcp_result = start_list(ctx, "short", fake.target(), "--list-timeout=3")
+        procs.append(tcp)
+        hang, hang_result = start_list(ctx, "short-connect", "tcp://127.0.0.1:%d/" % lsock.getsockname()[1],
+                                       "--list-timeout=2")
+        procs.append(hang)
+        sshp, ssh_result = start_list(ctx, "short-ssh", "ssh://nobody@localhost/98", "--list-timeout=2",
+                                      "--ssh=" + fake_ssh(ctx, stubborn=True), env={"FAKE_SSH_PIDFILE": pids})
+        procs.append(sshp)
+        child = pid_in(pids)
+        since = started(child)
+        expect(wait_for(lambda: sshp.poll() is not None, 15), "--list-timeout=2 through ssh did not end")
+        took = time.monotonic() - t0
+        status, out, err = ssh_result()
+        expect(status == 1 and "within 2 seconds" in err and "password or passphrase" in err and 1.5 <= took < 6,
+               "--list-timeout=2 through ssh: status %d after %.1fs, %r" % (status, took, err))
+        expect(wait_for(lambda: started(child) != since or proc_state(child) in ("Z", ""), 3),
+               "the ssh --list ran is still there after the time ran out")
+        expect(wait_for(lambda: hang.poll() is not None, 15), "--list-timeout=2 on a connection never answered "
+               "did not end")
+        status, out, err = hang_result()
+        expect(status == 1 and "within 2 seconds" in err, "--list-timeout=2, a connection never answered: status %d, %r"
+               % (status, err))
+        expect(wait_for(lambda: tcp.poll() is not None, 15), "--list-timeout=3 on a silent server did not end")
+        took = time.monotonic() - t0
+        status, out, err = tcp_result()
+        expect(status == 1 and "within 3 seconds" in err and "passphrase" not in err and 2.5 <= took < 7,
+               "--list-timeout=3: status %d after %.1fs, %r" % (status, took, err))
+    finally:
+        for p in procs:
+            kill_group(p)
+        fake.close()
+        filler.close()
+        lsock.close()
+
+    # Tens of thousands of windows (as the decoder takes) are listed in
+    # moments: making their applications is not one pass over the windows
+    # for each.  The answer is made before the clock starts.
+    many = 20000
+    windows = {0x100000 + i: {"title": "window %d" % i, "pid": 10000 + i, "class-instance": ["app%d" % i, "App"]}
+               for i in range(many)}
+    windows.update(count=many, total=many)
+    answer = FakeServer.frame(rencode(["hello", dict(FakeServer.HELLO, windows=windows)]))
+    fake = FakeServer()
+
+    def serve_many():
+        try:
+            conn = fake.accept(20, hello=False)
+        except AssertionError:
+            return
+        if conn:
+            conn.send_raw(answer)
+            time.sleep(1)
+            conn.close()
+    threading.Thread(target=serve_many, daemon=True).start()
+    t0 = time.monotonic()
+    status, out, err = run_list(ctx, fake.target())
+    took = time.monotonic() - t0
+    fake.close()
+    rows = list_rows(out)
+    expect(status == 0 and len(rows) == many and rows[0]["SELECTOR"] == "pid:10000" and
+           rows[-1]["SELECTOR"] == "pid:%d" % (10000 + many - 1),
+           "%d windows: status %d, %d rows, %r" % (many, status, len(rows), err[-300:]))
+    expect(took < 4, "%d windows took %.1fs to list" % (many, took))
+
+    # usage
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    for argv in (["--list"], ["--list", "--app=xterm", ":7"], ["--list", "--list-timeout=0", ":7"],
+                 ["--list", "--list-timeout=x", ":7"], ["--list", "--list-timeout=", ":7"],
+                 ["--list", "--list-timeout=86401", ":7"], ["--list-timeout=5", ":7"]):
+        r = subprocess.run([ctx.client] + argv, env=env, capture_output=True, text=True, timeout=10)
+        expect(r.returncode == 2 and not r.stdout and r.stderr,
+               "%s: status %d, %r" % (" ".join(argv), r.returncode, r.stderr))
+
+
+def test_list_nohup(ctx):
+    """--list: a signal ignored when it starts (nohup, a script's job in the background) stays ignored"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    # xpra-view --list started with SIGHUP, SIGINT or SIGTERM ignored, and
+    # the server it asks says nothing.  That signal comes to the whole job
+    # (as a shell sends SIGHUP to its jobs at logout), and the wait goes on.
+    # Through ssh (the stand-in that never answers) the ssh goes on as well,
+    # started with the signal ignored too.  One that was not ignored still
+    # ends the wait, and the ssh with it.
+    fake = FakeServer()
+    pids = os.path.join(ctx.dir, "ssh.pid")
+    runs = []       # the process, its result, the signal ignored, one to end it with, which run
+    try:
+        for ignored, other in ((signal.SIGHUP, signal.SIGTERM), (signal.SIGINT, signal.SIGHUP),
+                               (signal.SIGTERM, signal.SIGINT)):
+            what = signal.Signals(ignored).name + " ignored"
+            p, result = start_list(ctx, "ignoring-%d" % ignored, fake.target(), ignore=(ignored,))
+            runs.append((p, result, ignored, other, what))
+            expect(fake.accept(10, hello=False), "--list, %s: no request came" % what)
+        p, result = start_list(ctx, "ignoring-ssh", "ssh://nobody@localhost/97", "--ssh=" + fake_ssh(ctx),
+                               env={"FAKE_SSH_PIDFILE": pids}, ignore=(signal.SIGHUP,))
+        runs.append((p, result, signal.SIGHUP, signal.SIGTERM, "SIGHUP ignored, through ssh"))
+        child = pid_in(pids)
+        since = started(child)
+        expect(since, "the ssh stand-in did not start")
+        for p, result, ignored, other, what in runs:
+            os.killpg(p.pid, ignored)
+        time.sleep(1.5)
+        for p, result, ignored, other, what in runs:
+            expect(p.poll() is None, "--list, %s, ended when that signal came: %r" % (what, result()))
+        expect(started(child) == since and proc_state(child) not in ("Z", ""),
+               "through ssh, the ssh ended at SIGHUP, which was ignored when xpra-view started")
+        # one that was not ignored, to xpra-view alone
+        for p, result, ignored, other, what in runs:
+            os.kill(p.pid, other)
+        for p, result, ignored, other, what in runs:
+            name = signal.Signals(other).name
+            expect(wait_for(lambda: p.poll() is not None, 10), "--list, %s, did not end on %s" % (what, name))
+            status, out, err = result()
+            expect(status == 1 and "stopped by a signal" in err and not out,
+                   "--list, %s, sent %s: status %r, %r, %r" % (what, name, status, out, err))
+        expect(wait_for(lambda: started(child) != since or proc_state(child) in ("Z", ""), 3),
+               "the ssh --list ran is still there after xpra-view was sent SIGTERM")
+    finally:
+        for p, *_ in runs:
+            kill_group(p)
+        fake.close()
+
+
+def test_apps_hello(ctx):
+    """--app only: the hello asks for TightVNC's applications; select-applications goes to such a server only"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    # without --app: no applications, every window shown
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        hello = conn.packets[0][1]
+        expect("tightvnc.apps" not in hello, "without --app: tightvnc.apps %r" % hello.get("tightvnc.apps"))
+        # a stock server sends only what is asked for: which windows are
+        # minimised too, or an application's main window is not --list's
+        expect({"pid", "command", "iconic"} <= set(hello.get("metadata.supported", [])), "metadata.supported: %r"
+               % hello.get("metadata.supported"))
+        conn.send("startup-complete")
+        conn.send("new-window", 1, 10, 10, 120, 80, {"title": "every window", "pid": 5}, {})
+        conn.send("applications", [fake_app(1, "xclock", pid=5)])
+        conn.sync()
+        cli.window("every window", 10)
+        expect(not conn.of_type("select-applications"), "select-applications without --app")
+    finally:
+        stop(cli.client)
+        fake.close()
+    # with it: the key, and the selection once the list has come
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=xclock")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        hello = conn.packets[0][1]
+        expect(hello.get("tightvnc.apps") is True, "with --app: tightvnc.apps %r" % hello.get("tightvnc.apps"))
+        conn.send("startup-complete")
+        conn.sync()
+        expect(not conn.of_type("select-applications"), "select-applications before the list")
+        conn.send("applications", [fake_app(1, "xclock", pid=5), fake_app(2, "xterm", pid=6)])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1], "select-applications: %r" % (sel,))
+    finally:
+        stop(cli.client)
+        fake.close()
+    # a server without tightvnc.apps (a stock server would close the
+    # connection on it): none, whatever comes
+    fake = FakeServer()
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=xclock")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock", pid=5)])
+        conn.send("new-window", 1, 10, 10, 120, 80, {"title": "a clock", "class-instance": ["xclock", "XClock"],
+                                                     "pid": 5}, {})
+        conn.sync()
+        cli.window("a clock", 10)
+        expect(not conn.of_type("select-applications"), "select-applications to a server without tightvnc.apps")
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def test_apps_select(ctx):
+    """--app on TightVNC's list: the numbers selected; a pattern is tried on an application once, when it comes"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=xterm", "--app=pid:4242", "--app=title:mail",
+                   "--app=@7", "--app=cmd:firefox", "--app=class:XCLOCK")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        v1 = [fake_app(1, "xclock", pid=100, cls="XClock"),
+              fake_app(2, "xterm", pid=200, command="/usr/bin/xterm -T x", cls="XTerm", title="x"),
+              fake_app(3, "foo", pid=4242),
+              fake_app(4, "Mail", pid=300, command="thunderbird", cls="Thunderbird", title="Inbox - Mail"),
+              fake_app(5, "Navigator", pid=301, command="/opt/firefox/firefox --new-window", cls="Firefox"),
+              fake_app(6, "xmessage", pid=302, title="a message"),
+              fake_app(7, "anything", pid=303),
+              # a name is a program's name, not a part of it
+              fake_app(8, "bar", pid=304, command="/usr/bin/xterminal")]
+        conn.send("applications", v1)
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1, 2, 3, 4, 5, 7], "the first selection: %r" % (sel,))
+        # The one chosen by its title is renamed, the one not chosen gets a
+        # title that pattern matches, one chosen goes, two come: each was
+        # tried when it came, so the first stays chosen and the second not;
+        # of the new ones, the one a pattern matches is chosen.
+        v2 = [dict(a) for a in v1 if a["id"] != 5]
+        by = {a["id"]: a for a in v2}
+        by[4]["title"] = "Compose"
+        by[6]["title"] = "Mail draft"
+        v2 += [fake_app(9, "Mail", pid=400, cls="Thunderbird", title="Mail 2"), fake_app(10, "nothing", pid=401)]
+        n = len(conn.packets)
+        conn.send("applications", v2)
+        sel = conn.wait("select-applications", 10, start=n)
+        expect(sel and sel[1] == [1, 2, 3, 4, 7, 9], "the second selection: %r" % (sel,))
+        # the same list again: nothing to send
+        n = len(conn.packets)
+        conn.send("applications", v2)
+        conn.sync()
+        expect(not [p for p in conn.packets[n:] if p[0] == "select-applications"],
+               "a selection sent again for the same list")
+        log = cli.client_log()
+        expect("applications: @1 xclock shown, @2 xterm shown, @3 foo shown" in log and
+               "@6 xmessage hidden, @7 anything shown, @8 bar hidden" in log, log[-900:])
+        expect("select-applications: @1 @2 @3 @4 @5 @7\n" in log and "select-applications: @1 @2 @3 @4 @7 @9\n" in log,
+               log[-900:])
+    finally:
+        fake.close()
+
+
+def test_apps_instance(ctx):
+    """reconnecting: the choice stays; on a server started again (a new tightvnc.instance) --app=@N is dropped"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        cli.attach(ctx.client, fake.target(), "--app=@2", "--app=xclock")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock"), fake_app(2, "xterm")])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1, 2], "the first connection: %r" % (sel,))
+        conn.close()
+        # the same server again: the choice is kept, and told again
+        conn = fake.accept(15)
+        expect(conn, "the client did not come back: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock", title="renamed"), fake_app(2, "xterm"), fake_app(3, "xclock")])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1, 2, 3], "the second connection: %r" % (sel,))
+        expect("instance changed" not in cli.client_log(), cli.client_log()[-300:])
+        conn.close()
+        # started again: new numbers, and @2 means nothing now
+        fake.hello = dict(fake.hello, **{"tightvnc.instance": "ffeeddccbbaa9988"})
+        conn = fake.accept(15)
+        expect(conn, "the client did not come back: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock"), fake_app(2, "xmessage")])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1], "after the server was started again: %r" % (sel,))
+        log = cli.client_log()
+        expect("tightvnc.instance changed" in log and "--app=@2 with them" in log, log[-600:])
+    finally:
+        fake.close()
+
+
+def test_apps_hidden(ctx):
+    """a server that sends every window: the others hidden here, their pixels taken as drawn, unmapped there if made while attached"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+
+    def meta(title, pid, **more):
+        return dict({"title": title, "pid": pid, "class-instance": [title.split()[0], "Fake"],
+                     "client-machine": "fakehost"}, **more)
+
+    def draw(conn, wid, seq, w=40, h=30):
+        conn.send("draw", wid, 0, 0, w, h, "rgb24", b"\x40\x80\xc0\x00" * (w * h), seq, w * 4, {"rgb_format": "BGRX"})
+
+    # A stock server maps a window made while a client is attached: one not
+    # shown is unmapped again, unless the server shares every window
+    # anyway.  A TightVNC server maps nothing by itself.
+    cases = (("stock", {"sharing": False, "sharing-toggle": True}, [[5, False]]),
+             ("stock sharing every window", {"sharing": True, "sharing-toggle": False}, []),
+             ("an old TightVNC", {"tightvnc": "TightVNC-1.3.11 (build bb3213f)", "sharing": False}, []))
+    for what, hello, unmapped in cases:
+        fake = FakeServer(hello=hello)
+        try:
+            cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=pid:111")
+            conn = fake.accept()
+            expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+            conn.send("new-window", 1, 10, 10, 200, 150, meta("chosen one", 111), {})
+            conn.send("new-window", 2, 300, 10, 200, 150, meta("other one", 222), {})
+            conn.send("new-window", 3, 0, 0, 800, 600, meta("desk background", 111, **{"window-type": ["DESKTOP"]}), {})
+            conn.send("new-window", 4, 0, 0, 0, 0, meta("empty one", 111), {})
+            conn.send("startup-complete")
+            conn.send("new-window", 5, 600, 10, 200, 150, meta("late other", 222), {})
+            conn.send("new-override-redirect", 6, 620, 30, 80, 40,
+                      meta("late popup", 222, **{"override-redirect": True}), {})
+            conn.send("new-window", 7, 10, 300, 200, 150, meta("late chosen", 111), {})
+            cli.window("late chosen", 10)
+            wids = (1, 2, 3, 4, 5, 6, 7, 99)
+            for seq, wid in enumerate(wids, 1):
+                draw(conn, wid, seq)
+            for seq, wid in enumerate(wids, 1):
+                p = conn.wait("damage-sequence", 10, test=lambda p: p[1] == seq)
+                expect(p, "draw %d (window %d) was not answered" % (seq, wid))
+                t, msg = p[5], p[6]
+                if wid in (2, 3, 4, 5, 6):
+                    expect((t, msg) == (0, ""), "window %d, not shown: a draw answered %r" % (wid, (t, msg)))
+                elif wid == 99:
+                    expect(t == -1, "a draw for no window answered %r" % ((t, msg),))
+                else:
+                    expect(t >= 0 and msg == "", "window %d: a draw answered %r" % (wid, (t, msg)))
+            # announced again: the same window twice, whether shown or not
+            for wid in (2, 3, 4):
+                conn.send("new-window", wid, 0, 0, 50, 50, meta("again", 111), {})
+            conn.sync()
+            unmaps = [p[1:] for p in conn.of_type("unmap-window")]
+            expect(unmaps == unmapped, "%s: unmap-window %r" % (what, unmaps))
+            shown = cli.windows()
+            for title in ("chosen one", "late chosen"):
+                expect(title in shown, "%r is not shown: %r" % (title, sorted(shown)))
+            for title in ("other one", "desk background", "empty one", "late other", "late popup", "again"):
+                expect(title not in shown, "%r is shown" % title)
+            log = cli.client_log()
+            for wid in (2, 3, 4):
+                expect("announced window %d twice" % wid in log, "window %d announced again: %s" % (wid, log[-600:]))
+            # the application is named after its first window, "other one"
+            expect('"late other": hidden, pid:222 other is not chosen' in log, log[-600:])
+        finally:
+            stop(cli.client)
+            fake.close()
+
+
+def test_apps_usage(ctx):
+    """--app: mistakes in patterns; @N on a server without numbers; a pattern that matches nothing, said without -v"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    for bad in ("--app=", "--app=@", "--app=@x", "--app=@0", "--app=pid:", "--app=pid:x", "--app=0", "--app=class:",
+                "--app=title:", "--app=cmd:", "--app"):
+        r = subprocess.run([ctx.client, bad, ":1"], env=env, capture_output=True, text=True, timeout=10)
+        expect(r.returncode == 2 and r.stderr, "%s: status %d (%s)" % (bad, r.returncode, r.stderr.strip()))
+    cli = ctx.display()
+    # @N on a server that does not number its applications: exit 2, once
+    # its hello shows it
+    fake = FakeServer()
+    try:
+        client = cli.attach(ctx.client, fake.target(), "--app=@3")
+        fake.accept()
+        expect(wait_for(lambda: client.poll() is not None, 10), "the client did not exit")
+        expect(client.returncode == 2 and "does not number its applications" in cli.client_log(),
+               "status %r: %s" % (client.returncode, cli.client_log()[-300:]))
+    finally:
+        fake.close()
+    # a pattern that matches nothing, said without -v, and the client waits
+    fake = FakeServer(hello=TIGHT_HELLO)
+    quiet = os.path.join(ctx.dir, "quiet.log")
+    client = None
+    try:
+        with open(quiet, "wb") as f, steady():
+            client = subprocess.Popen([ctx.client, "--no-reconnect", "--app=3", fake.target()], env=cli.env(),
+                                      stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                      start_new_session=True)
+        conn = fake.accept()
+        expect(conn, "the client did not connect")
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock", pid=100), fake_app(3, "xterm", pid=101)])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [], "select-applications: %r" % (sel,))
+        said = open(quiet, errors="replace").read()
+        expect("xpra-view: --app=3 matches nothing (pid 3); the session has @1 xclock, @3 xterm: did you mean @3?\n"
+               in said, said[-500:])
+        n = len(conn.packets)
+        conn.send("applications", [fake_app(1, "xclock", pid=100), fake_app(3, "xterm", pid=101),
+                                   fake_app(4, "late", pid=3)])
+        sel = conn.wait("select-applications", 10, start=n)
+        expect(sel and sel[1] == [4], "an application of pid 3 came: select-applications %r" % (sel,))
+        said = open(quiet, errors="replace").read()
+        expect("applications:" not in said and said.count("matches nothing") == 1, said[-500:])
+    finally:
+        stop(client)
+        fake.close()
+
+
+def test_apps_startup(ctx):
+    """a server that sends every window: the patterns wait for all of them, so a dialog that comes first does not hide its application; thousands cost one grouping"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+
+    # The dialog has the lower wid and comes first: alone, it would be its
+    # application's main window, and the title tried would be its own.  A
+    # popup of the application, drawn before startup-complete, is drawn
+    # again once it is shown.
+    dialog, main, popup = 0x400003, 0x400005, 0x400007
+    mail = {"pid": 100, "class-instance": ["mail", "Mail"], "client-machine": "fakehost"}
+    fake = FakeServer()
+    try:
+        n0 = len(cli.client_log())
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=title:inbox")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("new-window", dialog, 100, 100, 300, 120,
+                  dict(mail, title="Restore the last session?", **{"transient-for": main, "window-type": ["DIALOG"]}),
+                  {})
+        conn.send("new-window", main, 50, 50, 600, 400, dict(mail, title="Inbox - Mail", **{"window-type": ["NORMAL"]}),
+                  {})
+        conn.send("new-override-redirect", popup, 70, 70, 80, 40, dict(mail, title="a tip", **{"override-redirect": True}),
+                  {})
+        conn.send("draw", popup, 0, 0, 80, 40, "rgb24", b"\x40\x80\xc0\x00" * 3200, 1, 320, {"rgb_format": "BGRX"})
+        n = conn.sync()
+        conn.send("startup-complete")
+        cli.window("Inbox - Mail", 10)
+        cli.window("Restore the last session?", 10)
+        expect(conn.wait("buffer-refresh", 10, start=n, test=lambda p: p[1] == popup),
+               "the popup drawn before startup-complete was not drawn again: %r" % conn.packets[n:])
+        log = cli.client_log()[n0:]
+        expect("applications: pid:100 mail shown" in log and "matches nothing" not in log, log[-600:])
+    finally:
+        stop(cli.client)
+        fake.close()
+
+    # Thousands of windows before startup-complete, each of a process of its
+    # own: what they are is worked out once, not once for each that comes.
+    many = 5000
+    burst = b"".join(FakeServer.frame(rencode(["new-window", 0x500000 + i, 10, 10, 50, 40,
+                                               {"title": "w%d" % i, "pid": 5000 + i, "class-instance": ["a%d" % i, "A"]},
+                                               {}])) for i in range(many))
+    fake = FakeServer()
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=nothing-is-called-this")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        t0 = time.monotonic()
+        conn.send_raw(burst + FakeServer.frame(rencode(["startup-complete"])) +
+                      FakeServer.frame(rencode(["ping", 4321])))
+        echo = conn.wait("ping_echo", 8, test=lambda p: len(p) > 1 and p[1] == 4321)
+        took = time.monotonic() - t0
+        expect(echo and took < 5, "%d windows, then startup-complete and a ping: %s" % (
+            many, "answered after %.1fs" % took if echo else "no answer in 8s"))
+        expect(wait_for(lambda: "--app=nothing-is-called-this matches nothing" in cli.client_log(), 5),
+               cli.client_log()[-300:])
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def test_apps_selectors(ctx):
+    """the selector --list prints chooses its application and no other, where another shares its pid, instance or class"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+
+    def win(title, pid, cls, machine="stockhost"):
+        return {"title": title, "pid": pid, "class-instance": list(cls), "client-machine": machine,
+                "window-type": ["NORMAL"]}
+
+    # windows, each an application, and the selectors --list is to print
+    cases = [
+        # one instance, two classes (xterm and uxterm), no pid: the instance
+        # would choose both
+        ([win("plain xterm", 0, ("xterm", "XTerm")), win("uxterm", 0, ("xterm", "UXTerm"))],
+         ["title:plain xterm", "class:UXTerm"]),
+        # one class, two instances (xterm -name foo): the class would
+        ([win("plain xterm", 0, ("xterm", "XTerm")), win("xterm -name foo", 0, ("foo", "XTerm"))],
+         ["title:plain xterm", "class:foo"]),
+        # one process showing the programs of two machines (an ssh -X)
+        ([win("editor on a", 500, ("gedit", "Gedit"), "hosta"), win("terminal on b", 500, ("xterm", "XTerm"), "hostb")],
+         ["class:gedit", "class:xterm"]),
+        # nothing chooses the first alone: others have its instance, class
+        # and title (in theirs), so it has no selector
+        ([win("t", 0, ("a", "B")), win("t", 0, ("a", "C")), win("t2", 0, ("d", "B"))],
+         ["", "class:C", "class:d"]),
+    ]
+    cli = ctx.display()
+    for wins, want in cases:
+        info = {wid: dict(w, **{"override-redirect": False, "tray": False, "iconic": False, "command": "",
+                                "wm-pid": 0}) for wid, w in enumerate(wins, 0x100001)}
+        info.update(count=len(wins), total=len(wins))
+        fake, got = serve_list({"windows": info, "clients": {"": 0}})
+        status, out, err = run_list(ctx, fake.target())
+        fake.close()
+        sels = [r["SELECTOR"] for r in list_rows(out)]
+        expect(status == 0 and sels == want, "--list: %r, not %r (status %d, %s)" % (sels, want, status, err))
+        # what --app= then chooses, of the same windows announced to a client
+        for i, sel in enumerate(want):
+            if not sel:
+                continue
+            fake = FakeServer()
+            try:
+                n0 = len(cli.client_log())
+                cli.attach(ctx.client, fake.target(), "--no-reconnect", "--app=" + sel)
+                conn = fake.accept()
+                expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+                for wid, w in enumerate(wins, 0x100001):
+                    conn.send("new-window", wid, 20 * (wid & 15), 20 * (wid & 15), 200, 100, w, {})
+                conn.send("startup-complete")
+                line = wait_for(lambda: next((l for l in cli.client_log()[n0:].splitlines() if "applications:" in l),
+                                             None), 10)
+                expect(line, "no list: " + cli.client_log()[n0:][-500:])
+                name = wins[i]["class-instance"][0]
+                expect(line.count(" shown") == 1 and "%s %s shown" % (sel, name) in line,
+                       "--app=%s: %s" % (sel, line))
+            finally:
+                stop(cli.client)
+                fake.close()
+
+    # on a terminal a selector is printed whole, however long: cut, it
+    # would choose nothing
+    long_title = "a title long enough to be cut in any other column"
+    info = {0x100001: dict(win(long_title, 0, ("x", "X")), **{"iconic": False}),
+            0x100002: dict(win("short", 0, ("x", "Y")), **{"iconic": False}), "count": 2, "total": 2}
+    fake, got = serve_list({"windows": info, "clients": {"": 0}})
+    status, out, err = run_list(ctx, fake.target(), tty=True)
+    fake.close()
+    expect(status == 0 and ("\ntitle:" + long_title + "  ") in out, "on a terminal:\n" + out + err)
+
+
+def start_appwin(ctx, srv, name, *options):
+    return srv.run(build_helper(ctx, "appwin"), name, *options)
+
+
+def test_list(ctx):
+    """--list shows the session's applications, and a client attached stays attached"""
+    need("xclock")
+    srv = ctx.server()
+    srv.run("xclock", "-title", "the clock")
+    start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    time.sleep(1.5)
+    status, out, err = run_list(ctx, srv.target())
+    if ctx.kind == "tightvnc" and status == 1 and "older than application support" in err:
+        raise AssertionError("build the TightVNC tree first: this Xvnc does not list its applications (%s)"
+                             % err.strip())
+    if ctx.kind == "oldtightvnc":
+        expect(status == 1 and "older than application support" in err and not out,
+               "--list: status %d, %r, %r" % (status, out, err))
+    else:
+        expect(status == 0 and not err, "--list: status %d: %s" % (status, err))
+        rows = list_rows(out)
+        clock = next((r for r in rows if r.get("CLASS") == "xclock.XClock"), None)
+        alpha = next((r for r in rows if r.get("CLASS") == "alpha.Appwin"), None)
+        expect(clock and alpha, "--list:\n" + out)
+        expect(clock["TITLE"] == "the clock" and alpha["TITLE"] == "alpha" and alpha["WINDOWS"] == "1", out)
+        expect(int(alpha["PID"]) > 0 and "appwin alpha" in alpha["COMMAND"] and alpha["RELAYED"] == "no", out)
+        if ctx.kind == "tightvnc":
+            expect(alpha["SELECTOR"][:1] == "@" and alpha["SELECTOR"][1:].isdigit(), out)
+        else:
+            expect(alpha["SELECTOR"] == "pid:" + alpha["PID"], out)
+        expect("# attached" not in out, out)
+
+    # a client attached stays, and still gets what changes
+    cli = ctx.display()
+    cli.attach(ctx.client, srv.target())
+    cli.window("the clock", 15)
+    status, out, err = run_list(ctx, srv.target())
+    if ctx.kind == "oldtightvnc":
+        expect(status == 1, "--list: status %d" % status)
+    else:
+        rows = list_rows(out)
+        expect(status == 0 and "\n# attached: " in out and rows and all(r["RELAYED"] == "yes" for r in rows),
+               "--list with a client attached: status %d\n%s%s" % (status, out, err))
+    srv.run("xclock", "-title", "after the list")
+    cli.window("after the list", 15)
+    expect(cli.client.poll() is None and "disconnect" not in cli.client_log(), cli.client_log()[-300:])
+
+
+def test_apps(ctx):
+    """--app: only the chosen applications, their dialogs and popups, one started later too; not another's popup"""
+    need("xclock")
+    srv = ctx.server()
+    alpha = start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    beta = start_appwin(ctx, srv, "beta", "--at", "600,40")
+    srv.run("xclock", "-title", "the clock", "-geometry", "150x150+900+400")
+    time.sleep(1.5)
+    cli = ctx.display()
+    cli.attach(ctx.client, srv.target(), "--app=alpha", "--app=gamma")
+    expect(wait_for(lambda: "applications:" in cli.client_log(), 15), "no list: " + cli.client_log()[-500:])
+    log = cli.client_log()
+    if ctx.kind == "tightvnc":
+        if "no tightvnc.apps" in log:
+            raise AssertionError("build the TightVNC tree first: this Xvnc does not list its applications")
+        expect("(tightvnc.apps" in log, log[-500:])
+        expect(wait_for(lambda: "select-applications: @" in cli.client_log(), 10), cli.client_log()[-500:])
+    else:
+        expect("no tightvnc.apps" in log, "the server lists its applications?\n" + log[-500:])
+    cli.window("alpha", 15)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "alpha")
+    # its dialog and popup; another's popup, asked for first, is not shown
+    beta.send_signal(signal.SIGUSR2)
+    time.sleep(0.5)
+    alpha.send_signal(signal.SIGUSR1)
+    cli.window("alpha dialog", 10)
+    alpha.send_signal(signal.SIGUSR2)
+    cli.window("alpha popup", 10)
+    # started later: shown if a pattern chooses it
+    start_appwin(ctx, srv, "delta", "--at", "600,400")
+    time.sleep(0.5)
+    start_appwin(ctx, srv, "gamma", "--at", "40,400")
+    cli.window("gamma", 15)
+    time.sleep(1.0)
+    shown = cli.windows()
+    for title in ("beta", "beta popup", "the clock", "delta"):
+        expect(title not in shown, "%r is shown here: %r" % (title, sorted(shown)))
+    if ctx.kind != "tightvnc":
+        log = cli.client_log()
+        for title in ("beta", "beta popup", "the clock", "delta"):
+            expect('"%s": hidden' % title in log, "nothing said of %r: %s" % (title, log[-900:]))
+
+
+def test_apps_minimised(ctx):
+    """a stock session whose first window is minimised: the title --list shows chooses the application, and the client counts the window as minimised"""
+    need("xdotool")
+    srv = ctx.server()
+    start_appwin(ctx, srv, "alpha", "--connections", "2")
+    expect(wait_for(lambda: {"alpha", "alpha second"} <= set(srv.windows()), 10),
+           "appwin's windows are not there: %r" % sorted(srv.windows()))
+    # the first window (the lower wid) minimised, as a client can leave it
+    for wid in srv.output("xdotool", "search", "--name", "^alpha$").split():
+        srv.output("xdotool", "windowminimize", wid)
+
+    def listed():
+        status, out, err = run_list(ctx, srv.target())
+        rows = [r for r in list_rows(out) if r.get("CLASS") == "alpha.Appwin"]
+        return rows[0] if status == 0 and len(rows) == 1 and rows[0]["HIDDEN"] == "1" else None
+    row = wait_for(listed, 10, 0.5)
+    expect(row and row["WINDOWS"] == "1" and row["TITLE"] == "alpha second", "--list: %r" % (row,))
+
+    # the application is titled by its window that is not minimised here
+    # too, and counts the other as minimised (as the chooser shows it)
+    cli = ctx.display()
+    cli.attach(ctx.client, srv.target(), "--app=title:" + row["TITLE"])
+    expect(wait_for(lambda: "applications:" in cli.client_log(), 15), "no list: " + cli.client_log()[-500:])
+    log = cli.client_log()
+    first = next(l for l in log.splitlines() if "applications:" in l)
+    expect("%s alpha shown (1 minimised)" % row["SELECTOR"] in first and "matches nothing" not in log,
+           "--app=title:%s: %s" % (row["TITLE"], log[-600:]))
+    cli.window("alpha second", 15)
+
+
+# ---------------------------------------------------------------------------
+# the chooser: --choose
+
+def chooser_name(target):
+    return "xpra-view: applications of " + target
+
+
+def open_chooser(cli, target, x=1500, y=900):
+    """The chooser's window, once it is there, moved where no window of the
+    session goes and raised: the client's display has no window manager, so
+    a click goes to whatever is on top under the pointer."""
+    top = cli.window(chooser_name(target), 15)[0]
+    cli.xdo("windowmove", top, x, y)
+    cli.xdo("windowraise", top)
+    expect(wait_for(lambda: cli.inside(top)[:2] == (x, y), 5), "the chooser did not move: %r" % (cli.inside(top),))
+    return top
+
+
+def chooser_rows(cli, top):
+    """The chooser's rows: {selector: window}, each row a window named by
+    the selector of its application."""
+    rows = {}
+    for line in cli.output("xwininfo", "-id", str(top), "-tree").splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("0x") and '"' in line:
+            rows[line.split('"')[1]] = int(parts[0], 16)
+    return rows
+
+
+def wait_rows(cli, top, selectors, seconds=10):
+    rows = wait_for(lambda: all(s in chooser_rows(cli, top) for s in selectors) and chooser_rows(cli, top), seconds)
+    expect(rows, "the chooser has no rows %r: it has %r" % (sorted(selectors), sorted(chooser_rows(cli, top))))
+    return rows
+
+
+def click_row(cli, top, row):
+    cli.xdo("windowraise", top)
+    cli.xdo("mousemove", "--window", row, 5, 5)
+    cli.xdo("click", 1)
+
+
+def is_ticked(cli, row):
+    """Whether a row's check box (11 pixels, 8 from the left, in the middle)
+    has a mark in it: anything inside the box other than the background."""
+    w, h, px = xwd(cli.env(), row)
+    by = (h - 11) // 2
+    return any(px[((by + y) * w + x) * 4:((by + y) * w + x) * 4 + 3] != px[0:3]
+               for y in range(1, 10) for x in range(9, 18))
+
+
+def is_black(cli, row):
+    """Whether something in a row is drawn in black: not when it is greyed."""
+    _, _, px = xwd(cli.env(), row)
+    return any(px[i:i + 3] == b"\0\0\0" for i in range(0, len(px), 4))
+
+
+def is_visible(cli, top, row):
+    """Whether a row is wholly in the part of the chooser that shows rows
+    (its first child)."""
+    view = next(int(l.split()[0], 16) for l in cli.output("xwininfo", "-id", str(top), "-children").splitlines()
+                if l.strip().startswith("0x"))
+    _, vy, _, vh = cli.inside(view)
+    _, ry, _, rh = cli.inside(row)
+    return vy <= ry and ry + rh <= vy + vh
+
+
+def close_window(ctx, cli, window):
+    """What a window manager's close button does."""
+    subprocess.run([build_helper(ctx, "wmdelete"), str(window)], env=cli.env(), timeout=20)
+
+
+def test_choose_fake(ctx):
+    """--choose: rows ticked by clicks and keys, scrolling, any title, closing; grey and alive while there is no connection"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    need("xprop")
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    r = subprocess.run([ctx.client, "--help"], env=env, capture_output=True, text=True, timeout=10)
+    expect("--choose" in r.stdout + r.stderr, "--help does not name --choose (find-xpra looks for it there)")
+    r = subprocess.run([ctx.client, "--list", "--choose", ":1"], env=env, capture_output=True, text=True, timeout=10)
+    expect(r.returncode == 2 and r.stderr, "--list --choose: status %d" % r.returncode)
+    cli = ctx.display()
+
+    # More applications than fit two thirds of the screen, and titles of
+    # every sort: Latin-1, other scripts, beyond the first plane, control
+    # characters, not UTF-8 at all.
+    odd = {3: "héllo wörld ✓", 4: "日本語 жзи", 5: "smile \U0001F600 here",
+           6: "tab\there \x1b[31mred\x7f \u0085", 7: b"bad \xff\xfe utf-8 \xc3"}
+    apps = [fake_app(i, "app%02d" % i, pid=1000 + i, title=odd.get(i, "window of app %d" % i)) for i in range(1, 81)]
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        client = cli.attach(ctx.client, fake.target(), "--choose", "--no-reconnect")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        expect(conn.packets[0][1].get("tightvnc.apps") is True, "--choose alone: the hello does not ask for the list")
+        top = open_chooser(cli, fake.target(), 1500, 10)
+        got = cli.output("xprop", "-id", str(top), "WM_CLASS")
+        expect('"xpra-view", "XpraView"' in got, "the chooser's WM_CLASS: " + got.strip())
+        conn.send("startup-complete")
+        conn.send("applications", apps)
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [], "without --app nothing is ticked at first: %r" % (sel,))
+        rows = wait_rows(cli, top, ["@%d" % i for i in range(1, 81)])
+        h = cli.inside(top)[3]
+        expect(h <= 1400 * 2 // 3, "the chooser is %d high, on a screen 1400 high" % h)
+        expect(is_visible(cli, top, rows["@1"]) and not is_visible(cli, top, rows["@80"]),
+               "80 rows, and all of them can be seen?")
+
+        def selected(ids, what):
+            sel = conn.wait("select-applications", 10, start=n)
+            expect(sel and sel[1] == ids, "%s: select-applications %r, not %r" % (what, sel, ids))
+
+        # a click ticks, the next unticks
+        n = len(conn.packets)
+        click_row(cli, top, rows["@2"])
+        selected([2], "a click on @2")
+        expect(wait_for(lambda: is_ticked(cli, rows["@2"]), 5), "@2 does not show its tick")
+        expect("chooser: @2 app02 ticked" in cli.client_log(), cli.client_log()[-300:])
+        n = len(conn.packets)
+        click_row(cli, top, rows["@2"])
+        selected([], "a second click on @2")
+        expect(wait_for(lambda: not is_ticked(cli, rows["@2"]), 5), "@2 shows a tick it has not")
+
+        # keys (to the window under the pointer, there being no window
+        # manager): End and Space tick the last row, which comes into view;
+        # Home, Down and Space the second
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        n = len(conn.packets)
+        cli.xdo("key", "End")
+        cli.xdo("key", "space")
+        selected([80], "End, Space")
+        expect(wait_for(lambda: is_visible(cli, top, rows["@80"]) and not is_visible(cli, top, rows["@1"]), 3),
+               "End did not bring the last row into view")
+        n = len(conn.packets)
+        for key in ("Home", "Down", "space"):
+            cli.xdo("key", key)
+        selected([2, 80], "Home, Down, Space")
+        expect(wait_for(lambda: is_visible(cli, top, rows["@1"]), 3), "Home did not bring the first row into view")
+        # Page Down and Page Up, the wheel
+        cli.xdo("key", "Next")
+        expect(wait_for(lambda: not is_visible(cli, top, rows["@1"]), 3), "Page Down did not scroll")
+        cli.xdo("key", "Prior")
+        expect(wait_for(lambda: is_visible(cli, top, rows["@1"]), 3), "Page Up did not scroll back")
+        cli.xdo("mousemove", "--window", rows["@3"], 5, 5)
+        cli.xdo("click", 5)
+        expect(wait_for(lambda: not is_visible(cli, top, rows["@1"]), 3), "the wheel did not scroll")
+        cli.xdo("click", 4)
+        expect(wait_for(lambda: is_visible(cli, top, rows["@1"]), 3), "the wheel did not scroll back")
+
+        # every row with an odd title was drawn, and nothing went wrong on the way
+        for i in odd:
+            expect(is_black(cli, rows["@%d" % i]), "the row of @%d is not drawn" % i)
+        expect(client.poll() is None, "the client died: " + cli.client_log()[-600:])
+        expect("X error" not in cli.client_log(), cli.client_log()[-600:])
+
+        # A row's title is drawn: the black in the row changes when nothing
+        # but the title does (the class is black too, but stays; the selector
+        # and the note are grey).  In ASCII, then from one title in another
+        # script to another of the same length, so that one drawn as nothing,
+        # or as question marks, changes nothing.
+        def ink(row):
+            """The black pixels of a row, read until two reads agree: not
+            those of a row caught half drawn."""
+            last = None
+            for _ in range(20):
+                _, _, px = xwd(cli.env(), row)
+                now = frozenset(i for i in range(0, len(px), 4) if px[i:i + 3] == b"\0\0\0")
+                if now == last:
+                    break
+                last = now
+                time.sleep(0.05)
+            return now
+
+        row10 = rows["@10"]
+        for title, what in (("plain new words", "an ASCII title"), ("жзи ёлк", "a Cyrillic title"),
+                            ("дбв пру", "another Cyrillic title")):
+            was = ink(row10)
+            apps[9] = dict(apps[9], title=title)
+            conn.send("applications", apps)
+            expect(wait_for(lambda: ink(row10) != was, 5), "%s changed nothing drawn in the row of @10" % what)
+
+        # closing it ends xpra-view, with 0, and the server is told
+        close_window(ctx, cli, top)
+        expect(wait_for(lambda: client.poll() is not None, 6), "closing the chooser did not end the client")
+        expect(client.returncode == 0, "exit status %r: %s" % (client.returncode, cli.client_log()[-300:]))
+        expect(conn.wait("disconnect", 5), "the server was not told")
+    finally:
+        stop(cli.client)
+        fake.close()
+
+    # --app ticks at first.  The connection lost and the server gone, the
+    # rows are grey and cannot be ticked, and between two tries the chooser
+    # is drawn and can be closed.
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        client = cli.attach(ctx.client, fake.target(), "--choose", "--app=xclock")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        top = open_chooser(cli, fake.target())
+        conn.send("startup-complete")
+        conn.send("applications", [fake_app(1, "xclock"), fake_app(2, "xterm")])
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1], "--app=xclock: select-applications %r" % (sel,))
+        rows = wait_rows(cli, top, ["@1", "@2"])
+        expect(wait_for(lambda: is_ticked(cli, rows["@1"]) and not is_ticked(cli, rows["@2"]), 5),
+               "the rows do not show what --app chose")
+        expect(is_black(cli, rows["@2"]), "a row is grey while connected")
+        conn.close()
+        fake.sock.close()
+        expect(wait_for(lambda: cli.client_log().count("trying again in 2 seconds") >= 2, 12),
+               "the client does not try again: " + cli.client_log()[-300:])
+        expect(wait_for(lambda: not is_black(cli, rows["@2"]) and is_ticked(cli, rows["@1"]), 5),
+               "the rows are not grey while there is no connection")
+        click_row(cli, top, rows["@2"])
+        time.sleep(0.5)
+        expect(not is_ticked(cli, rows["@2"]), "a grey row was ticked")
+        t0 = time.monotonic()
+        close_window(ctx, cli, top)
+        expect(wait_for(lambda: client.poll() is not None, 6), "closing the chooser between two tries did not end the client")
+        took = time.monotonic() - t0
+        expect(client.returncode == 0 and took < 1.5, "status %r after %.1fs" % (client.returncode, took))
+    finally:
+        stop(cli.client)
+        fake.close()
+
+    # A far end that does not answer (its queue of connections is full: a
+    # new one waits for ever): the chooser is there meanwhile, and closing
+    # it ends the wait.
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(0)
+    filler = socket.create_connection(lsock.getsockname(), timeout=5)
+    try:
+        target = "tcp://127.0.0.1:%d/" % lsock.getsockname()[1]
+        client = cli.attach(ctx.client, target, "--choose")
+        top = open_chooser(cli, target)
+        time.sleep(1.0)
+        expect(client.poll() is None, "the client did not wait for the connection: " + cli.client_log()[-300:])
+        t0 = time.monotonic()
+        close_window(ctx, cli, top)
+        expect(wait_for(lambda: client.poll() is not None, 6), "closing the chooser did not end a connection's wait")
+        took = time.monotonic() - t0
+        expect(client.returncode == 0 and took < 1.5, "status %r after %.1fs" % (client.returncode, took))
+    finally:
+        stop(cli.client)
+        filler.close()
+        lsock.close()
+
+
+def app_selectors(log, names):
+    """The selectors of the applications named, from the last list -v printed
+    that has them all ("applications: @1 alpha shown, @2 beta hidden")."""
+    pattern = re.compile(r"(\S+) (%s) (?:shown|hidden)" % "|".join(re.escape(n) for n in names))
+    for line in reversed(log.splitlines()):
+        if "applications:" in line:
+            found = {m.group(2): m.group(1) for m in pattern.finditer(line)}
+            if len(found) == len(names):
+                return found
+    return None
+
+
+def test_choose(ctx):
+    """--choose: ticking and unticking rows shows and hides applications, the shown again as they were; closing it ends the client with 0"""
+    need("xprop")
+    srv = ctx.server()
+    alpha = start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    beta = start_appwin(ctx, srv, "beta", "--at", "600,40")
+    time.sleep(1.5)
+    cli = ctx.display()
+    client = cli.attach(ctx.client, srv.target(), "--choose", "--app=alpha")
+    top = open_chooser(cli, srv.target())
+    expect(wait_for(lambda: app_selectors(cli.client_log(), ("alpha", "beta")), 15),
+           "no list: " + cli.client_log()[-500:])
+    log = cli.client_log()
+    if ctx.kind == "tightvnc":
+        if "no tightvnc.apps" in log:
+            raise AssertionError("build the TightVNC tree first: this Xvnc does not list its applications")
+        expect("(tightvnc.apps" in log, log[-500:])
+    sel = app_selectors(log, ("alpha", "beta"))
+    rows = wait_rows(cli, top, sel.values())
+    cli.window("alpha", 15)
+    expect(wait_for(lambda: is_ticked(cli, rows[sel["alpha"]]) and not is_ticked(cli, rows[sel["beta"]]), 5),
+           "the rows do not show what --app chose")
+    expect("beta" not in cli.windows(), "beta is shown, not ticked")
+
+    def click(name, what):
+        """click the application's row, and wait for the client to say so"""
+        n = len(cli.client_log())
+        click_row(cli, top, rows[sel[name]])
+        said = "chooser: %s %s %s\n" % (sel[name], name, what)
+        expect(wait_for(lambda: said in cli.client_log()[n:], 10),
+               "no %r: %s" % (said.strip(), cli.client_log()[-600:]))
+
+    # ticked: shown, and its dialog with it
+    click("beta", "ticked")
+    cli.window("beta", 15)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "beta")
+    expect(is_ticked(cli, rows[sel["beta"]]), "beta's row shows no tick")
+    beta.send_signal(signal.SIGUSR1)
+    cli.window("beta dialog", 10)
+
+    # unticked: hidden; ticked again: shown as it was
+    click("alpha", "unticked")
+    expect(wait_for(lambda: "alpha" not in cli.windows(), 10), "alpha stayed when it was unticked")
+    if ctx.kind == "stock":
+        # A stock server sends an icon when a window gets one, whether the
+        # window is shown or not: one that comes while it is hidden here is
+        # its icon when it is shown.  (Four by four, opaque red: xprop sets
+        # no more than 64 numbers.)
+        swin = srv.windows()["alpha"]
+        subprocess.run(["xprop", "-id", str(swin[0]), "-f", "_NET_WM_ICON", "32c", "-set", "_NET_WM_ICON",
+                        "4,4," + ",".join(["4294901760"] * 16)], env=srv.env(), timeout=20)
+        time.sleep(1.5)
+    click("alpha", "ticked")
+    cwin = cli.window("alpha", 15)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "alpha")
+    if ctx.kind == "stock":
+        got = cli.output("xprop", "-id", str(cwin[0]), "-notype", "-f", "_NET_WM_ICON", "32c", "=$0+\n", "_NET_WM_ICON")
+        expect(got.startswith("_NET_WM_ICON=4, 4, 4294901760, 4294901760"),
+               "the icon that came while alpha was hidden: %r" % got[:120])
+
+    # closing the chooser ends the client, with 0; the programs run on
+    close_window(ctx, cli, top)
+    expect(wait_for(lambda: client.poll() is not None, 8), "closing the chooser did not end the client")
+    expect(client.returncode == 0, "exit status %r: %s" % (client.returncode, cli.client_log()[-300:]))
+    expect(alpha.poll() is None and beta.poll() is None, "the programs went with the client")
+    expect(wait_for(lambda: not ({"alpha", "beta"} & set(cli.windows())), 5), "windows stayed: %r" % sorted(cli.windows()))
+
+
 def test_version(ctx):
     """--version names the version and the commit built from; the connect line names a TightVNC server's release"""
     r = subprocess.run([ctx.client, "--version"], capture_output=True, text=True, timeout=10)
-    head = "xpra-view 0.3 (build "
+    head = "xpra-view 0.4 (build "
     expect(r.returncode == 0 and r.stdout.startswith(head), "--version: %r" % r.stdout)
     build = r.stdout[len(head):].split(";")[0]
     sha, _, rest = build.partition("-")
@@ -1536,8 +3049,8 @@ def test_install(ctx):
     # not touched (it may be shared, or in use by another run).
     tree = os.path.join(ctx.dir, "tree")
     os.mkdir(tree)
-    for name in ("Makefile", "xpra-view", "xpra-view.1", "xpra-view.cc", "conn.cc", "pixels.cc", "xpra_wire.c",
-                 "xv.h", "xpra_wire.h"):
+    for name in ("Makefile", "xpra-view", "xpra-view.1", "xpra-view.cc", "conn.cc", "pixels.cc", "apps.cc", "list.cc",
+                 "chooser.cc", "xpra_wire.c", "xv.h", "xpra_wire.h"):
         shutil.copy2(os.path.join(top, name), tree)
     built = os.path.join(tree, "xpra-view")
     built_ns = max(os.stat(os.path.join(tree, n)).st_mtime_ns for n in os.listdir(tree)) + 10 ** 9
@@ -1583,12 +3096,27 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_clipboard_attach, test_no_clipboard,
                 test_exit, test_jpeg, test_reconnect,
                 test_relay,
-                test_ssh, test_bad_server, test_backlog, test_version, test_install]
+                test_ssh, test_bad_server, test_backlog,
+                test_list_fake, test_list_nohup,
+                test_apps_hello, test_apps_select, test_apps_instance, test_apps_hidden,
+                test_apps_usage, test_apps_startup, test_apps_selectors, test_list, test_apps, test_apps_minimised,
+                test_choose_fake, test_choose,
+                test_version, test_install]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
-        test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc"}
+        test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
+        test_list_fake: "tightvnc", test_list_nohup: "tightvnc",
+        test_apps_hello: "tightvnc", test_apps_select: "tightvnc",
+        test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",
+        test_apps_startup: "tightvnc", test_apps_selectors: "tightvnc", test_apps_minimised: "stock",
+        test_choose_fake: "tightvnc"}
+# Tests run on other kinds of server than SERVERS: an old TightVNC as well,
+# whose applications xpra-view makes itself (the tightvnc kind is then the
+# one that lists them, and those tests say to build it when it does not).
+KINDS = {test_list: ("stock", "tightvnc", "oldtightvnc"), test_apps: ("stock", "tightvnc", "oldtightvnc"),
+         test_choose: ("stock", "tightvnc", "oldtightvnc")}
 TESTS = []
 for fn in SERVER_TESTS:
-    for kind in SERVERS:
+    for kind in KINDS.get(fn, SERVERS):
         if fn in ONCE and kind != ONCE[fn]:
             continue
         name = fn.__name__[5:] + ("" if fn in ONCE else "-" + kind)
@@ -1603,7 +3131,7 @@ class Context:
     # each is known before it starts, so that what it starts goes with the
     # test even if starting fails part way
     def server(self):
-        srv = SERVERS[self.kind](self.dir)
+        srv = ALL_SERVERS[self.kind](self.dir)
         self.things.append(srv)
         srv.start()
         return srv

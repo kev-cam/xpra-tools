@@ -26,22 +26,22 @@ MANDIR ?= $(PREFIX)/share/man/man1
 DESTDIR ?=
 INSTALL ?= install
 
-OBJS = xpra-view.o conn.o pixels.o xpra_wire.o
+OBJS = xpra-view.o conn.o pixels.o apps.o list.o chooser.o xpra_wire.o
 # what the objects are made from (install looks at these)
-SRCS = xpra-view.cc conn.cc pixels.cc xpra_wire.c
+SRCS = xpra-view.cc conn.cc pixels.cc apps.cc list.cc chooser.cc xpra_wire.c
 HDRS = xv.h xpra_wire.h
 
 # The version, and the commit it is built from (build-id), for --version.
 # build-id.h is written again only when one of them changes, so that a
 # build with nothing new compiles nothing.
-VERSION = 0.3
+VERSION = 0.4
 
 all: xpra-view
 
 xpra-view: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS) $(BROTLI_LIBS)
 
-xpra-view.o conn.o pixels.o: $(HDRS) Makefile
+xpra-view.o conn.o pixels.o apps.o list.o chooser.o: $(HDRS) Makefile
 xpra-view.o: build-id.h
 
 build-id.h: FORCE

@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -93,11 +94,20 @@ void Conn::close()
         ::close(out_fd);
     in_fd = out_fd = -1;
     if (child > 0) {
-        // ssh ends when its input does; do not leave it a zombie
+        // ssh ends when its input does, or is told to (it may be waiting
+        // at a password prompt); do not leave it a zombie.  What is given
+        // in its place (--ssh=) may not end on SIGTERM: it gets a second,
+        // then SIGKILL.
         int status;
         if (waitpid(child, &status, WNOHANG) == 0) {
             kill(child, SIGTERM);
-            waitpid(child, &status, 0);
+            pid_t got = 0;
+            for (int i = 0; i < 20 && (got = waitpid(child, &status, WNOHANG)) == 0; i++)
+                usleep(50 * 1000);
+            if (got == 0) {
+                kill(child, SIGKILL);
+                waitpid(child, &status, 0);
+            }
         }
         child = -1;
     }
@@ -137,7 +147,38 @@ static int connectUnix(const std::string &path, std::string &err)
     return fd;
 }
 
-static int connectTcp(const std::string &host, const std::string &port, std::string &err)
+// The end of a connection begun on a socket that does not block: 0 once it
+// is made, else why not (an errno value; EINTR when it was given up).
+static int awaitConnection(int fd, int waitFd, const std::function<bool()> &whileWaiting)
+{
+    for (;;) {
+        struct pollfd fds[2];
+        fds[0].fd = fd;
+        fds[0].events = POLLOUT;
+        fds[0].revents = 0;
+        fds[1].fd = waitFd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        int rc = poll(fds, waitFd >= 0 && whileWaiting ? 2 : 1, whileWaiting ? 100 : -1);
+        if (rc < 0 && errno != EINTR)
+            return errno;
+        // a signal: --list's alarm, or one that is to end xpra-view
+        if (rc < 0 && !whileWaiting)
+            return EINTR;
+        if (rc > 0 && fds[0].revents) {
+            int soerr = 0;
+            socklen_t len = sizeof(soerr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) < 0)
+                return errno;
+            return soerr;
+        }
+        if (whileWaiting && !whileWaiting())
+            return EINTR;
+    }
+}
+
+static int connectTcp(const std::string &host, const std::string &port, int waitFd,
+                      const std::function<bool()> &whileWaiting, std::string &err)
 {
     struct addrinfo hints, *res = nullptr;
     memset(&hints, 0, sizeof(hints));
@@ -149,14 +190,21 @@ static int connectTcp(const std::string &host, const std::string &port, std::str
     }
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        // without blocking, so that the wait can be looked after (and cut
+        // short) in the meantime
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
         if (fd < 0)
             continue;
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+        rc = connect(fd, ai->ai_addr, ai->ai_addrlen) == 0 ? 0 : errno;
+        if (rc == EINPROGRESS)
+            rc = awaitConnection(fd, waitFd, whileWaiting);
+        if (rc == 0)
             break;
-        err = host + ":" + port + ": " + strerror(errno);
+        err = host + ":" + port + ": " + strerror(rc);
         ::close(fd);
         fd = -1;
+        if (rc == EINTR)
+            break;              // given up: not the next address either
     }
     freeaddrinfo(res);
     if (fd >= 0) {
@@ -246,7 +294,7 @@ bool Conn::open(const std::string &target, const std::string &ssh_command,
         std::string host = rest.substr(0, colon), port = rest.substr(colon + 1);
         if (host.size() > 2 && host.front() == '[' && host.back() == ']')
             host = host.substr(1, host.size() - 2);     // an IPv6 address
-        fd = connectTcp(host, port, err);
+        fd = connectTcp(host, port, waitFd, whileWaiting, err);
     } else if (target.compare(0, 6, "ssh://") == 0 || target.compare(0, 4, "ssh:") == 0) {
         std::string rest = target.substr(target.compare(0, 6, "ssh://") == 0 ? 6 : 4);
         std::string display;

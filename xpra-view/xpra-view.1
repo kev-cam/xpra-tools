@@ -6,6 +6,13 @@ xpra-view \- show the windows of an Xpra session on this X display
 .SH SYNOPSIS
 .B xpra-view
 .RI [ options ]
+.RB [ \-\-app=\c
+.IR pattern ]...
+.RB [ \-\-choose ]
+.I server
+.br
+.B xpra-view \-\-list
+.RI [ options ]
 .I server
 .SH DESCRIPTION
 .B xpra-view
@@ -14,6 +21,15 @@ It connects to an Xpra session and gives every window of that session a
 window on the local X display: the windows are moved, resized, raised and
 closed by the local window manager like any other, and what is typed or
 clicked in them goes to the program at the far end.
+With
+.B \-\-app
+it shows the windows of chosen applications only, for example one program
+of a VNC desktop (see
+.BR APPLICATIONS );
+.B \-\-choose
+opens a window in which to tick the applications to show, and
+.B \-\-list
+prints what applications a session has.
 .PP
 The session can be one of a stock
 .BR xpra (1)
@@ -71,6 +87,55 @@ interface or through a tunnel.
 .BI socket:// path
 A unix socket, by its path.
 .SH OPTIONS
+.TP
+.B \-\-list
+Print the session's applications, one a line, and exit (see
+.BR APPLICATIONS ).
+Like
+.BR \-\-version ,
+it opens no X display, and it never takes the session over: a client
+attached to it stays attached.
+It takes no
+.B \-\-app
+or
+.BR \-\-choose .
+A signal (SIGINT, SIGTERM, SIGHUP) stops it, and the
+.B ssh
+it runs with it, unless it was ignored when xpra-view started: that one
+stays ignored, by the
+.B ssh
+too (SIGHUP under
+.BR nohup (1),
+SIGINT in a job a script starts in the background).
+.TP
+.BI \-\-list\-timeout= seconds
+How long
+.B \-\-list
+waits for the session's answer, connecting included: by default 120
+seconds through
+.BR ssh:// ,
+time for ssh to ask for a password or a passphrase and for it to be typed,
+and 15 seconds otherwise.
+.TP
+.BI \-\-app= pattern
+Show only the windows of the applications that
+.I pattern
+chooses; given more than once, of those that any of the patterns chooses.
+See
+.B APPLICATIONS
+for the patterns.
+.TP
+.B \-\-choose
+Open a window, the chooser, that lists the session's applications, each
+with a check box: the windows of those ticked are shown, and ticking or
+unticking one shows or hides them at once.
+At first those that the
+.B \-\-app
+patterns choose are ticked, and none without any.
+Closing the chooser ends
+.B xpra-view
+(see
+.BR APPLICATIONS ).
 .TP
 .BI \-\-ssh= command
 What to run in place of
@@ -139,10 +204,233 @@ So the background window is not shown at all, unless
 .B \-\-show\-desktop
 is given, and panels (and the background, when shown) are ordinary windows
 that the local window manager frames and that can be moved out of the way.
+The background stays hidden even when its application is chosen with
+.BR \-\-app .
+.SH APPLICATIONS
+What an application is depends on the server.
+TightVNC's
+.B Xvnc \-xpra
+(from the release that has application support on) numbers its
+applications: an application is an X connection there, so everything a
+program shows through one connection, and a program that runs on another
+machine and shows its windows through
+.B ssh \-X
+counts as one application with the pid of the local
+.BR ssh .
+It sends the list, and the windows of the applications chosen only, with
+the dialogs other programs show for them (a file chooser of a portal, a
+plug-in's dialog: windows that name a chosen application's window as the
+one they are for).
+A prompt that names no window (pinentry, polkit, the candidate window of an
+input method, a notification) is an application of its own and has to be
+chosen itself.
+.PP
+A stock xpra server, or a TightVNC without application support, sends every
+window, and
+.B xpra-view
+makes the applications itself and hides the windows of those not chosen:
+the windows of one process (its pid, as the server knows it, and its
+machine) are one application; without a pid, those of one class
+(WM_CLASS).
+A dialog goes with the window it is for, a popup (a menu, a tooltip) with
+its process, or else with the application of its class, or else with the
+window the server placed it against.
+A stock server knows every window's process; a TightVNC without application
+support knows only what _NET_WM_PID says, which X Toolkit programs often
+leave out, so those go by class there.
+On a stock server a window not chosen is unmapped in the session, unless
+the server shares every window with every client, until a client shows it.
+.PP
+A pattern is one of
+.TP
+.BI @ n
+the application TightVNC numbers
+.I n
+(a mistake, exit status 2, on a server that numbers none, once its hello
+shows it);
+.TP
+.BI pid: n " or " n
+the application of process
+.I n
+(on TightVNC several can share one: everything one
+.B ssh \-X
+forwards);
+.TP
+.BI class: name
+the application whose WM_CLASS instance or class is
+.IR name ;
+.TP
+.BI title: text " and " cmd: text
+the application whose title, or command line, has
+.I text
+in it;
+.TP
+.I name
+the application whose instance, class, or program (the base name of its
+command's first word) is
+.IR name .
+.PP
+Letter case does not matter.
+A pattern is tried on an application once, when the application first
+appears in the session's list (on TightVNC, by its number; elsewhere, by
+its pid or class): later applications it matches are shown when they come,
+but an application already there that only matches later, after its title
+changed, is not.
+So an application that comes later is tried with the title it has when it
+first appears, which may be a splash screen's;
+.BR cmd: ,
+.B class:
+or a name do not depend on that.
+Where
+.B xpra-view
+makes the applications itself, the first list is made once the server
+has announced every window it has, so that an application is not tried
+with the title of a dialog that came before its main window.
+When the first list comes and a pattern matches nothing,
+.B xpra-view
+says so, with the session's applications, even without
+.BR \-v ,
+and goes on waiting for one that matches.
+With
+.BR \-v ,
+it prints each list as it comes ("applications: @1 xclock shown, @2 xterm
+hidden (1 minimised)", the last part for an application with windows
+minimised), what it tells the server ("select-applications: @1"), each tick
+in the chooser ("chooser: @2 xterm ticked"), each window it hides or shows
+because of the choice, and each window that goes ("window 5: gone").
+When it connects again it keeps its choice; when a TightVNC server has
+been started again meanwhile (its applications have new numbers),
+.BI @ n
+patterns and the choices made by number are forgotten, which it says, and
+the other patterns are tried again on every application.
+.PP
+A minimised application, or one on another workspace of the VNC desktop,
+stays in the list (its windows count as hidden there), and stays chosen:
+its windows are shown again when they come back.
+So does an application whose windows are all gone while it still runs.
+.PP
+.B \-\-choose
+opens the chooser, a window called
+.RI \(dqxpra-view:\ applications\ of\  server \(dq
+(class XpraView, instance xpra-view), with a row for each application: a
+check box, its class (or else the name of its program), the title of its
+main window, and how many windows it has.
+An application whose windows are all minimised is "minimised in the VNC
+desktop" (in the session, on a stock server); one whose only window is a
+desktop background "needs \-\-show\-desktop", for that window stays hidden
+without it.
+Desktop backgrounds and panels come last.
+The rows show what was chosen here, by a click or by a pattern, whatever
+the server says: an application that comes later is ticked when a pattern
+chooses it, and one unticked stays unticked.
+.PP
+A click on a row ticks or unticks it, and its windows are shown or hidden
+at once: a TightVNC server with application support is told, and starts
+or stops sending them; otherwise
+.B xpra-view
+hides them itself, and a window it hid comes back as it was, its icon
+included.
+Up and Down move from row to row, Home and End to the first and the last,
+and Space ticks or unticks; no key closes the window.
+A list longer than two thirds of the screen scrolls, with the wheel and
+with Page Up and Page Down.
+While the connection is down the rows are grey and cannot be ticked, and
+the window says it is reconnecting; it is still drawn, and can be closed,
+whatever the connection is doing.
+Closing it ends the relay and
+.B xpra-view
+(with status 0); the programs in the session keep running.
+.PP
+The clipboard: TightVNC sends the client what an application copies only
+when that application is chosen, or has no window at all (xclip, clipboard
+managers); what the client copies can be pasted by any program there.
+A stock server, or a TightVNC without application support, shares the
+clipboard as a whole: what any program in the session copies, shown here
+or not, can be pasted here.
+.B \-\-no\-clipboard
+keeps what the hidden programs copy off this display.
+.PP
+A VNC display has one Xpra client at a time: a second takes the session
+over from the first.
+To relay several programs of one desktop, give one
+.B xpra-view
+several
+.B \-\-app
+options, or tick them in its chooser.
+.PP
+.B \-\-list
+prints a line naming the columns, beginning with "#"; when a client is
+attached, a line "# attached:" and what it is; then one line for each
+application:
+.TP
+.B SELECTOR
+what
+.B \-\-app=
+takes for exactly this application:
+.BI @ n
+on TightVNC; elsewhere
+.BI pid: n\c
+, or else
+.BI class: name
+(its instance or its class), or else
+.BI title: text
+(its title), the first that chooses no other application in the list,
+and nothing when none does.
+It is exact for the list it is printed in: an application that comes
+later can match it too, and a
+.B title:
+selector goes by the title, which the application can change;
+.TP
+.B PID
+its process, 0 if not known;
+.TP
+.BR WINDOWS ", " HIDDEN
+how many windows it shows (popups aside), and how many are minimised or on
+another workspace;
+.TP
+.B TYPES
+the types of its windows (NORMAL, DIALOG, DOCK, DESKTOP...), separated by
+commas;
+.TP
+.B CLASS
+its WM_CLASS, as instance.class;
+.TP
+.B MACHINE
+the machine it runs on (WM_CLIENT_MACHINE);
+.TP
+.B RELAYED
+yes if its windows are being sent to the client attached;
+.TP
+.BR TITLE ", " COMMAND
+the title of its main window, and its command line.
+.PP
+TightVNC lists its applications in the order of their numbers, a stock
+server in the order of their first windows; desktop backgrounds and panels
+come last.
+Fields are separated by one tab when the standard output is not a
+terminal, and aligned in columns, long fields (but for the selector)
+shortened and empty ones
+shown as "\-", when it is.
+Control characters in a field become spaces.
+TightVNC's list may lack a window that is off its screen: the first client
+to attach has such windows moved onto it.
 .SH EXIT STATUS
-0 when ended by a signal or by the X display going away, 1 when the server
+0 when ended by a signal, by closing the chooser
+.RB ( \-\-choose ),
+or by the X display going away; 1 when the server
 ended the session or could not be reached, 2 for a mistake on the command
-line.
+line (with
+.BI \-\-app=@ n\c
+, also when the server turns out not to number its applications).
+.PP
+With
+.BR \-\-list :
+0 when the applications were printed; 1 when the server could not be
+reached, gave no answer in time (15 seconds, 120 through ssh, or what
+.B \-\-list\-timeout
+says), refused, or is a TightVNC without application support, and when a
+signal stopped it (SIGINT, SIGTERM, SIGHUP: the ssh it runs is ended
+first); 2 for a mistake on the command line.
 .SH LIMITATIONS
 No sound, notifications, system tray, printing or file transfer.
 Pictures come as raw pixels, PNG or JPEG only (no video encodings), which

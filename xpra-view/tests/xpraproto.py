@@ -411,8 +411,8 @@ class XpraClient:
             if len(self.packets) == n or self.closed:
                 return
 
-    def attach(self, timeout=10.0):
-        self.hello()
+    def attach(self, timeout=10.0, **extra):
+        self.hello(**extra)
         if not self.pump(timeout, lambda c: any(p[0] == "startup-complete" for p in c.packets)):
             raise AssertionError("no startup-complete from the server")
         self.settle()

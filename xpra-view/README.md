@@ -3,7 +3,7 @@
 A small Xpra client for X11: every window of an Xpra session becomes a
 window on the local display.
 
-It is one process with one thread, about 3,000 lines of C++ and C on plain
+It is one process with one thread, about 6,500 lines of C++ and C on plain
 Xlib. No Python, no GTK, no GStreamer: there is little in it that can go
 wrong, and when the connection drops it closes its windows and reconnects
 on its own.
@@ -46,8 +46,55 @@ machine that only runs TightVNC's `Xvnc -xpra` needs no xpra at all.
 
 Options: `--jpeg` (allow lossy pictures, for slow links), `--show-desktop`,
 `--no-clipboard`, `--no-reconnect`, `--ssh=COMMAND`, `--remote-command=COMMAND`, `-v`,
-`--packets`. The manual
+`--packets`, `--list`, `--list-timeout=SECONDS`, `--app=PATTERN`, `--choose`. The manual
 page (`xpra-view.1`) has the details.
+
+### One application of a desktop
+
+`--list` prints the applications of a session, and `--app` relays only the
+chosen ones, much as `xpra attach` would relay a whole seamless session:
+
+    $ xpra-view --list ssh://nas3/1
+    #SELECTOR  PID   WINDOWS  HIDDEN  TYPES          CLASS             MACHINE  RELAYED  TITLE       COMMAND
+    @3         1301  1        0       NORMAL         xterm.XTerm       nas3     no       kc@nas3: ~  xterm
+    @4         1340  2        0       NORMAL,DIALOG  Mail.thunderbird  nas3     no       Inbox       thunderbird
+    @1         1234  1        0       DESKTOP        desktop.Caja      nas3     no       Desktop     caja -n
+    $ xpra-view --app=thunderbird --app=@3 ssh://nas3/1
+
+A pattern is `@N` (TightVNC's number for it), `pid:N`, `class:NAME`,
+`title:TEXT`, `cmd:TEXT`, or a name (instance, class or program). It is
+tried on an application once, when the application first appears, so a
+Thunderbird started later is relayed too. TightVNC's `Xvnc -xpra` (from the
+release with application support) numbers its applications (X connections)
+and sends only the chosen ones' windows, with the dialogs other programs
+show for them. A stock server, or an older TightVNC, sends every window:
+xpra-view then makes the applications itself, from the windows' processes
+(or classes), and hides the windows of the others; a stock server unmaps
+those in the session until a client shows them. `--list` opens no display
+and leaves an attached client attached; for a program reading it, the
+fields are separated by tabs. Its first column is what `--app=` takes for
+exactly that application in that list: `@N`, or else `pid:N`, `class:NAME`
+or `title:TEXT`, whichever chooses no other. Through ssh it waits two
+minutes for the answer, time to type a password, and 15 seconds elsewhere
+(`--list-timeout=SECONDS` changes that); a signal stops it, and its ssh
+with it.
+The manual page has the rest (minimised applications, the clipboard, exit
+status).
+
+`--choose` opens a window with a check box for each application (its
+class, its title, how many windows it has), ticked at first where an
+`--app` pattern chooses it:
+
+    $ xpra-view --choose --app=thunderbird ssh://nas3/1
+
+A click, or Space, ticks or unticks a row, and the application's windows
+come or go at once; the keys move from row to row, and a long list scrolls.
+Against TightVNC the server is told; elsewhere xpra-view hides the windows
+itself, and one shown again comes back as it was, icon and all. The rows
+are greyed while the connection is down, and the window is still drawn and
+can still be closed then. Closing it ends the relay (with exit status 0);
+the programs keep running. find-xpra's "Relay apps..." starts its relays
+with `--choose` unless its "and a chooser" is unticked.
 
 ## What it does
 
@@ -71,7 +118,7 @@ page (`xpra-view.1`) has the details.
   JPEG with `--jpeg`.
 - Reconnects every two seconds after a lost connection. A server that ends
   the session, or a signal, ends the client.
-- `--version` says which commit it was built from (`xpra-view 0.3 (build
+- `--version` says which commit it was built from (`xpra-view 0.4 (build
   89c4a59; ...)`; `-dirty` after it: files in `xpra-view/` had changes not
   committed; `-unchecked`: git could not be asked about changes, because
   the checkout belongs to another user than the one who built it or git
@@ -98,6 +145,42 @@ stock xpra server; a test whose server is not installed is skipped.
 `bad_server` feeds the client malformed and hostile packets from a fake
 server.
 
+`list` and `apps` (`--list`, `--app`) run three times: against a stock
+server, against a TightVNC that lists its applications (they fail with
+"build the TightVNC tree first" when the TightVNC server found does not),
+and against one that does not, where xpra-view makes the applications
+itself: `$TIGHTVNC_OLD_XVNC`, or else the TightVNC server found if it is
+one (otherwise these are skipped). `list_fake` and the `apps_` tests drive
+a fake server that records what the client sends: TightVNC's list and the
+selection, patterns, reconnecting to a server started again, hidden
+windows, mistakes, and `--list`'s output and failures (one waits out the
+15 seconds of a server that never answers; through an ssh that never
+answers it is still waiting then, and a signal ends it and the ssh).
+`list_nohup` starts `--list` with SIGHUP, SIGINT or SIGTERM ignored, as
+nohup does: that signal, sent to the whole job, ends neither it nor its
+ssh, and another still does.
+`apps_startup` has a dialog announced before its main window, which must
+not keep a title pattern from choosing the application, and five thousand
+windows that must cost one grouping; `list_fake` lists twenty thousand
+in moments; `apps_selectors` checks that each selector `--list` prints
+chooses its application alone, where pids and classes are shared.
+`apps_minimised` minimises a stock session's first window: `--list`'s
+title still chooses the application, and the client counts the window as
+minimised.
+
+`choose` (`--choose`) runs on the same three kinds of server: rows are
+found by their windows' names (the selectors) and clicked with xdotool,
+and the windows looked for, with the client's `-v` lines as the moment
+from which one must be there or must be gone; a window shown again is
+compared with the server's pixel for pixel, and on a stock server it gets
+the icon that came while it was hidden. `choose_fake` drives the chooser
+against a fake server: eighty rows (it scrolls, with the keys and the
+wheel), titles in every script and none (a title that changes changes the
+row's pixels, in ASCII and in Cyrillic), ticks by click and by key,
+closing it (exit status 0), greyed rows while the connection is down, and
+closing it while the client waits between two tries, or for a TCP
+connection that is never answered.
+
 What a test starts goes when it ends, whether it passes, fails or is
 stopped: its servers, displays and the programs on them, and the files that
 name a display's own D-Bus and IBus daemons, which those daemons leave
@@ -119,20 +202,25 @@ To run them with a build that has AddressSanitizer in it:
 
 A test fails if its client reports a sanitizer finding.
 
-They need Xvfb, xdotool, xwd, xwininfo, xprop, xterm, xclock, xmessage and
-a window manager (marco, metacity, openbox, xfwm4 or twm) for the `wm_`
-tests. The TightVNC server is `$TIGHTVNC_XVNC`, or the one built in
-`/usr/local/src/TightVNC`, or an `Xtightvnc` on the PATH.
+They need Xvfb, xdotool, xwd, xwininfo, xprop, xterm, xclock, xmessage, a C
+compiler (for the helpers `typedwin.c`, `appwin.c`...) and a window manager
+(marco, metacity, openbox, xfwm4 or twm) for the `wm_` tests. The TightVNC
+server is `$TIGHTVNC_XVNC`, or the one built in `/usr/local/src/TightVNC`,
+or an `Xtightvnc` on the PATH.
 
 ## Sources
 
 | File | |
 |------|---|
-| `xpra-view.cc` | the client: windows, input, the loop |
+| `xpra-view.cc` | the client: windows, input, the loop; which windows are shown |
+| `apps.cc` | applications: TightVNC's list, or made from windows; `--app` patterns; the choice |
+| `list.cc` | `--list` |
+| `chooser.cc` | `--choose`: the window with a check box for each application |
 | `conn.cc` | transports and packet framing |
 | `pixels.cc` | picture decoding |
 | `xpra_wire.c`, `xpra_wire.h` | the wire format: rencodeplus, lz4. The same two files as in TightVNC's `hw/vnc`; keep them identical |
 | `tests/xpraproto.py` | the protocol in Python, for the tests; also TightVNC's |
+| `tests/appwin.c` | an application with a dialog and a popup, for the tests; also TightVNC's |
 
 Some things about stock servers that cost time to find are written down
 where they matter in `xpra-view.cc` (`sendHello`, `tellGeometry`): the

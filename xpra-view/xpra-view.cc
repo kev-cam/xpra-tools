@@ -4,10 +4,11 @@
 // xpra-view: a small Xpra client for X11.
 //
 // Every window of an Xpra session (a stock xpra server, or TightVNC's
-// Xvnc -xpra) becomes a window on this display.  One process, one thread,
-// one loop over two file descriptors: the X connection and the server's.
-// A window here is an X window with a pixmap behind it that holds what the
-// server has sent; exposures are answered from the pixmap.
+// Xvnc -xpra) becomes a window on this display, or, with --app, those of
+// the applications chosen.  One process, one thread, one loop over two
+// file descriptors: the X connection and the server's.  A window here is an
+// X window with a pixmap behind it that holds what the server has sent;
+// exposures are answered from the pixmap.
 
 #include "xv.h"
 #include "build-id.h"   // XV_VERSION, XV_BUILD: written by the Makefile
@@ -21,6 +22,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -60,7 +62,39 @@ Atom aNetWmPid, aNetWmIcon, aWmClientMachine;
 Conn conn;
 std::map<int, Win> wins;
 std::map<Window, int> byXid;
-std::set<int> notShown;         // windows of the session that get no window here
+
+// Every window the server has announced, shown here or not: what it takes
+// to show it later, as if it had never been hidden, and to tell which
+// application it is of.
+struct Rec {
+    int x = 0, y = 0, w = 0, h = 0;     // as announced, and moved and resized since
+    bool popup = false;
+    bool late = false;                  // announced after startup-complete: made while attached
+    bool decided = false;               // shown or hidden once already
+    bool missed = false;                // pixels came for it while it was not shown here
+    std::string refused;                // why it is never shown here, if it is not
+    Meta meta;
+    WinInfo info;
+    std::string icon;                   // its last icon (PNG), which the server does not send again
+    long long resizeCounter = 0;        // of the server's last resize
+};
+std::map<int, Rec> recs;
+
+// the applications, with --app
+AppModel appModel;
+std::map<int, std::string> appOf;       // each window's application, when they are made here
+bool serverApps = false;                // the server lists its applications and sends the chosen ones only
+bool tightServer = false;               // it is a TightVNC Xvnc -xpra, of whatever release
+bool listThisSession = false;           // its first list of this connection has come
+bool startupDone = false;               // startup-complete has come: the windows there were are announced
+bool sharingForced = false;             // a stock server that shares every window whatever we ask
+bool usageExit = false;                 // the server's hello showed a mistake on the command line
+
+// --choose: a window to tick the applications in
+bool chooseWanted = false;
+Chooser chooser;
+bool everConnected = false;             // a session has got as far as the server's hello
+bool vncSession = false;                // the server (the last one) shares a VNC desktop
 
 bool verbose = false;
 bool showPackets = false;
@@ -406,9 +440,9 @@ void makeBacking(Win &w, int width, int height)
     w.h = height;
 }
 
+// The window here goes; the session's window, and its record, stay.
 void destroyWin(int wid)
 {
-    notShown.erase(wid);
     Win *w = findWin(wid);
     if (!w)
         return;
@@ -429,37 +463,39 @@ void destroyAll()
 {
     while (!wins.empty())
         destroyWin(wins.begin()->first);
-    notShown.clear();
+    recs.clear();
+    appOf.clear();
 }
 
-// new-window and new-override-redirect: wid, x, y, w, h, metadata
-void handleNewWindow(const XwValue *p, bool popup)
+// A window's icon from a PNG: false if it cannot be read, or is too large
+// for one.
+bool setIcon(Win &w, const std::string &png)
 {
-    int wid = (int)xwInt(xwItem(p, 1), 0);
-    int x = (int)xwInt(xwItem(p, 2), 0), y = (int)xwInt(xwItem(p, 3), 0);
-    int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
-    const XwValue *meta = xwItem(p, 6);
+    Pixels pic;
+    std::string err;
+    if (!decodePng((const uint8_t *)png.data(), png.size(), pic, err) || pic.w > 256 || pic.h > 256)
+        return false;
+    // _NET_WM_ICON: width, height, then a pixel to a long, alpha on top
+    std::vector<unsigned long> icon;
+    icon.push_back((unsigned long)pic.w);
+    icon.push_back((unsigned long)pic.h);
+    for (size_t i = 0; i + 3 < pic.bgra.size(); i += 4)
+        icon.push_back((unsigned long)pic.bgra[i] | ((unsigned long)pic.bgra[i + 1] << 8) |
+                       ((unsigned long)pic.bgra[i + 2] << 16) | ((unsigned long)pic.bgra[i + 3] << 24));
+    XChangeProperty(dpy, w.xw, aNetWmIcon, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)icon.data(),
+                    (int)icon.size());
+    return true;
+}
 
-    if (wid <= 0 || findWin(wid) || notShown.count(wid)) {
-        say("the server announced window %d twice", wid);
-        return;
-    }
-    if (!showDesktop && !popup && xwListHas(xwGet(meta, "window-type"), "DESKTOP")) {
-        // The session's desktop background: as large as its screen and of
-        // no use here.  It is never mapped, so no server sends its pixels.
-        notShown.insert(wid);
-        if (verbose)
-            say("window %d: %dx%d, the session's desktop background: not shown (--show-desktop shows it)",
-                wid, width, height);
-        return;
-    }
-    if (width < 1 || height < 1 || width > 32767 || height > 32767) {
-        say("window %d of %d by %d: not shown", wid, width, height);
-        return;
-    }
+// A window of the session gets one here, as its record describes it; meta
+// is all its metadata.
+void showWin(int wid, const XwValue *meta)
+{
+    Rec &r = recs[wid];
+    bool popup = r.popup;
+    int x = r.x, y = r.y, width = r.w, height = r.h;
     if (x < -32768 || x > 32767 || y < -32768 || y > 32767)
         x = y = 0;
-    popup = popup || xwBool(xwGet(meta, "override-redirect"), 0);
 
     XSetWindowAttributes attrs;
     attrs.background_pixmap = None;
@@ -475,6 +511,7 @@ void handleNewWindow(const XwValue *p, bool popup)
     w.popup = popup;
     w.x = x;
     w.y = y;
+    w.resizeCounter = r.resizeCounter;
     w.xw = XCreateWindow(dpy, root, x, y, (unsigned)width, (unsigned)height, 0, depth, InputOutput, visual,
                          CWBackPixmap | CWBorderPixel | CWBitGravity | CWOverrideRedirect | CWColormap |
                              CWEventMask,
@@ -499,6 +536,9 @@ void handleNewWindow(const XwValue *p, bool popup)
     wins[wid] = w;
     byXid[w.xw] = wid;
     applyMetadata(wins[wid], meta, true, x, y);
+    // the icon it had when it was hidden, or got since
+    if (!r.icon.empty())
+        setIcon(wins[wid], r.icon);
     if (popup)
         XMapRaised(dpy, w.xw);
     else
@@ -508,11 +548,189 @@ void handleNewWindow(const XwValue *p, bool popup)
             str(xwGet(meta, "title")).c_str());
 }
 
+// The windows of the applications not chosen are hidden here when the
+// server sends every window (a stock server, a TightVNC without application
+// support): this side makes the applications, from the windows.
+bool choosingHere()
+{
+    return appModel.active && !serverApps && helloDone;
+}
+
+std::string appLabel(const std::string &key)
+{
+    const App *a = appModel.find(key);
+    return a ? a->label() : "its application";
+}
+
+// A window that is not shown here need not be shown in the session either:
+// one that was shown here and is hidden now, and one a stock server mapped
+// by itself because it was made while a client was attached, are unmapped
+// ("iconified" false: true would mark the window so for every later
+// client).  Never a popup (a stock server takes that for a mistake) and
+// never on a server that shares every window with every client.
+void unmapInSession(int wid, bool popup)
+{
+    if (popup || sharingForced || !helloDone)
+        return;
+    XwBuf *b = conn.begin("unmap-window");
+    xwPutInt(b, wid);
+    xwPutBool(b, 0);
+    conn.send();
+}
+
+// What a popup shows, asked for again: one shown here after its pixels came
+// and were not drawn, as a popup gets no map-window that asks for them.
+void askPixels(int wid)
+{
+    if (!helloDone)
+        return;
+    XwBuf *b = conn.begin("buffer-refresh");
+    xwPutInt(b, wid);
+    xwPutInt(b, 0);
+    xwPutInt(b, 100);
+    xwDictOpen(b);
+    xwClose(b);
+    xwDictOpen(b);
+    xwClose(b);
+    conn.send();
+}
+
+// Shows the windows of the chosen applications and hides the others.  The
+// applications are made again from the records each time: a window can
+// change which one it is of (a popup whose window comes after it, a
+// dialog given its window later).
+//
+// Not before startup-complete: until then the windows are not all there,
+// and an application's first window can be a dialog, a popup or a
+// minimised one, whose title is not the application's.  The windows wait,
+// undecided (what is drawn in them is taken as drawn), and the patterns
+// get the whole list, once: one grouping, too, not one for every window.
+void applyChoice()
+{
+    if (!startupDone)
+        return;
+    std::vector<WinInfo> infos;
+    for (auto &it : recs)
+        infos.push_back(it.second.info);
+    std::vector<App> list = groupWindows(infos, &appOf);
+    std::string before = appModel.describe();
+    bool first = appModel.setList(list, true);
+    if (verbose && (first || appModel.describe() != before))
+        say("applications: %s", appModel.describe().c_str());
+    if (first)
+        for (const std::string &line : appModel.unmatched())
+            say("%s", line.c_str());
+
+    for (auto &it : recs) {
+        int wid = it.first;
+        Rec &r = it.second;
+        auto k = appOf.find(wid);
+        std::string key = k == appOf.end() ? "" : k->second;
+        bool want = r.refused.empty() && !key.empty() && appModel.isChosen(key);
+        bool shown = findWin(wid) != nullptr;
+        if (!r.decided) {
+            r.decided = true;
+            if (want) {
+                MetaDict meta(r.meta);
+                showWin(wid, meta.get());
+                // a popup drawn while it waited for startup-complete
+                if (r.popup && r.missed)
+                    askPixels(wid);
+            } else if (r.refused.empty()) {
+                if (verbose)
+                    say("window %d: %dx%d%s \"%s\": hidden, %s is not chosen", wid, r.w, r.h,
+                        r.popup ? " (popup)" : "", printable(shorten(r.info.title, 80)).c_str(),
+                        appLabel(key).c_str());
+                // a TightVNC server sends a window's pixels only once it
+                // has been mapped: nothing to undo there
+                if (r.late && !tightServer)
+                    unmapInSession(wid, r.popup);
+            }
+        } else if (want && !shown) {
+            MetaDict meta(r.meta);
+            showWin(wid, meta.get());
+            if (verbose)
+                say("window %d: shown, %s is chosen", wid, appLabel(key).c_str());
+            if (r.popup)
+                askPixels(wid);
+        } else if (!want && shown && r.refused.empty()) {
+            Win *w = findWin(wid);
+            r.x = w->x > -100000 ? w->x : r.x;
+            r.y = w->y > -100000 ? w->y : r.y;
+            r.w = w->w;
+            r.h = w->h;
+            r.resizeCounter = w->resizeCounter;
+            if (w->told)
+                unmapInSession(wid, w->popup);
+            destroyWin(wid);
+            if (verbose)
+                say("window %d: hidden, %s is not chosen", wid, appLabel(key).c_str());
+        }
+    }
+}
+
+// new-window and new-override-redirect: wid, x, y, w, h, metadata
+void handleNewWindow(const XwValue *p, bool popup)
+{
+    int wid = (int)xwInt(xwItem(p, 1), 0);
+    int x = (int)xwInt(xwItem(p, 2), 0), y = (int)xwInt(xwItem(p, 3), 0);
+    int width = (int)xwInt(xwItem(p, 4), 0), height = (int)xwInt(xwItem(p, 5), 0);
+    const XwValue *meta = xwItem(p, 6);
+
+    if (wid <= 0 || recs.count(wid)) {
+        say("the server announced window %d twice", wid);
+        return;
+    }
+    Rec &r = recs[wid];
+    r.x = x;
+    r.y = y;
+    r.w = width;
+    r.h = height;
+    r.popup = popup || xwBool(xwGet(meta, "override-redirect"), 0);
+    r.late = startupDone;
+    r.meta.merge(meta);
+    r.info.wid = wid;
+    r.info.read(meta);
+    r.info.popup = r.popup;
+    if (!showDesktop && !popup && xwListHas(xwGet(meta, "window-type"), "DESKTOP")) {
+        // The session's desktop background: as large as its screen and of
+        // no use here.  It is never mapped, so no server sends its pixels
+        // but the first.
+        r.refused = "desktop";
+        if (verbose)
+            say("window %d: %dx%d, the session's desktop background: not shown (--show-desktop shows it)",
+                wid, width, height);
+    } else if (width < 1 || height < 1 || width > 32767 || height > 32767) {
+        r.refused = "size";
+        say("window %d of %d by %d: not shown", wid, width, height);
+    }
+    if (choosingHere()) {
+        applyChoice();
+        return;
+    }
+    r.decided = true;
+    if (r.refused.empty())
+        showWin(wid, meta);
+}
+
+// lost-window: the session's window is gone, or is no longer sent to us (a
+// TightVNC server stops sending those of an application not chosen)
+void forgetWin(int wid)
+{
+    if (verbose && recs.count(wid))
+        say("window %d: gone", wid);
+    destroyWin(wid);
+    if (recs.erase(wid) && choosingHere())
+        applyChoice();
+}
+
 // the server wants a window at another size, or a popup somewhere else
 void handleMoveResize(const XwValue *p, bool move)
 {
-    Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
-    if (!w)
+    int wid = (int)xwInt(xwItem(p, 1), 0);
+    Win *w = findWin(wid);
+    auto r = recs.find(wid);
+    if (!w && r == recs.end())
         return;
     int i = 2;
     int x = 0, y = 0;
@@ -525,6 +743,18 @@ void handleMoveResize(const XwValue *p, bool move)
     if (width < 1 || height < 1 || width > 32767 || height > 32767)
         return;
     long long counter = xwInt(xwItem(p, i + 2), 0);
+    if (!w) {
+        // not shown here: kept for when it is
+        r->second.w = width;
+        r->second.h = height;
+        if (move && r->second.popup) {
+            r->second.x = x;
+            r->second.y = y;
+        }
+        if (counter > r->second.resizeCounter)
+            r->second.resizeCounter = counter;
+        return;
+    }
     if (counter > w->resizeCounter)
         w->resizeCounter = counter;
     // told even if the size is what we have: the server waits for it
@@ -559,7 +789,16 @@ void handleDraw(const XwValue *p)
     std::string err;
     Win *w = findWin(wid);
     bool ok = false;
-    if (!w) {
+    // A window not shown here (the session's desktop, one refused for its
+    // size, one of an application not chosen, one not yet decided): taken
+    // as drawn.  A failure would ask the server for the whole window again,
+    // and again.
+    auto rec = recs.find(wid);
+    bool unseen = !w && rec != recs.end();
+    if (unseen) {
+        ok = true;
+        rec->second.missed = true;
+    } else if (!w) {
         err = "no such window";          // closed here while this was on its way
     } else if (!data || (data->type != XW_BYTES && data->type != XW_STR)) {
         err = "no pixels";
@@ -591,7 +830,7 @@ void handleDraw(const XwValue *p)
     xwPutInt(b, wid);
     xwPutInt(b, width);
     xwPutInt(b, height);
-    xwPutInt(b, ok ? (nowMs() - t0) * 1000 : -1);
+    xwPutInt(b, unseen ? 0 : ok ? (nowMs() - t0) * 1000 : -1);
     xwPutStr(b, ok ? "" : err.c_str());
     conn.send();
 }
@@ -676,28 +915,30 @@ void handleCursor(const XwValue *p)
     setCursor(pic, xhot, yhot);
 }
 
-// window-icon: wid, w, h, coding, data
+// window-icon: wid, w, h, coding, data.  Kept with the window's record,
+// whether the window is shown here or not: a server sends an icon once, and
+// a window hidden here now may be shown later (from the chooser).
 void handleIcon(const XwValue *p)
 {
-    Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+    int wid = (int)xwInt(xwItem(p, 1), 0);
+    auto r = recs.find(wid);
     const XwValue *data = xwItem(p, 5);
-    if (!w || !data || (data->type != XW_BYTES && data->type != XW_STR))
+    if (r == recs.end() || !data || (data->type != XW_BYTES && data->type != XW_STR) ||
+        str(xwItem(p, 4)) != "png" || data->n > 4 * 1024 * 1024)
         return;
+    std::string png((const char *)data->s, data->n);
+    Win *w = findWin(wid);
+    if (w) {
+        if (setIcon(*w, png))
+            r->second.icon = png;
+        return;
+    }
+    // not shown: read now all the same, so that one that cannot be read
+    // does not take the place of the last good one
     Pixels pic;
     std::string err;
-    if (str(xwItem(p, 4)) != "png" || !decodePng(data->s, data->n, pic, err))
-        return;
-    if (pic.w > 256 || pic.h > 256)
-        return;
-    // _NET_WM_ICON: width, height, then a pixel to a long, alpha on top
-    std::vector<unsigned long> icon;
-    icon.push_back((unsigned long)pic.w);
-    icon.push_back((unsigned long)pic.h);
-    for (size_t i = 0; i + 3 < pic.bgra.size(); i += 4)
-        icon.push_back((unsigned long)pic.bgra[i] | ((unsigned long)pic.bgra[i + 1] << 8) |
-                       ((unsigned long)pic.bgra[i + 2] << 16) | ((unsigned long)pic.bgra[i + 3] << 24));
-    XChangeProperty(dpy, w->xw, aNetWmIcon, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)icon.data(),
-                    (int)icon.size());
+    if (decodePng(data->s, data->n, pic, err) && pic.w <= 256 && pic.h <= 256)
+        r->second.icon = png;
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,6 +1549,12 @@ void sendHello()
     }
     xwKeyBool(b, "notifications", 0);
     xwKeyBool(b, "share", 0);
+    // Only the applications chosen: a TightVNC server that knows its
+    // applications then sends their list, and the windows of those chosen
+    // (none until select-applications says which).  Not otherwise: the
+    // same server then sends every window, as to any client.
+    if (appModel.active)
+        xwKeyBool(b, "tightvnc.apps", 1);
     // A stock server builds its side of the connection from what the hello
     // asks for: without these it takes no pings, and drops every pointer
     // packet without a word.
@@ -1362,15 +1609,86 @@ void sendHello()
     for (const char *f : {"BGRX", "BGRA", "RGBX", "RGBA", "RGB", "BGR"})
         xwPutStr(b, f);
     xwClose(b);
+    // A stock server sends only these; "pid" (the process, from X-Resource)
+    // and "command" are what applications are made of and chosen by, and
+    // "iconic" which of their windows are minimised (an application's main
+    // window is one that is not, as --list has it).
     xwPutStr(b, "metadata.supported");
     xwListOpen(b);
     for (const char *m : {"title", "icon-title", "size-constraints", "class-instance", "transient-for",
                           "window-type", "override-redirect", "set-initial-position", "client-machine",
-                          "pid", "parent", "relative-position"})
+                          "pid", "command", "parent", "relative-position", "iconic"})
         xwPutStr(b, m);
     xwClose(b);
     xwClose(b);
     conn.send();
+}
+
+// select-applications: which of a TightVNC server's applications to send,
+// whenever that is not what it was last told on this connection.  Never
+// before its first list (it starts with none), and never to another
+// server: a stock server closes the connection on a packet it does not know.
+void sendSelection()
+{
+    if (!appModel.active || !serverApps || !listThisSession || !helloDone || !appModel.mustSend())
+        return;
+    std::vector<int> ids = appModel.selection();
+    XwBuf *b = conn.begin("select-applications");
+    xwListOpen(b);
+    for (int id : ids)
+        xwPutInt(b, id);
+    xwClose(b);
+    conn.send();
+    appModel.sent(ids);
+    if (verbose) {
+        std::string s;
+        for (int id : ids)
+            s += (s.empty() ? "@" : " @") + std::to_string(id);
+        say("select-applications: %s", s.empty() ? "none" : s.c_str());
+    }
+}
+
+// applications: the list a TightVNC server sends, first after
+// startup-complete and again whenever it changes
+void handleApplications(const XwValue *list)
+{
+    if (!appModel.active || !serverApps)
+        return;
+    listThisSession = true;
+    bool first = appModel.setList(appsFromServer(list));
+    if (verbose)
+        say("applications: %s", appModel.describe().c_str());
+    if (first)
+        for (const std::string &line : appModel.unmatched())
+            say("%s", line.c_str());
+    sendSelection();
+}
+
+// The server's hello: what it does about applications.  False for an
+// --app pattern this server cannot use.
+bool appsHello(const XwValue *caps, std::string &why)
+{
+    serverApps = xwInt(xwGet(caps, "tightvnc.apps"), 0) >= 1;
+    tightServer = xwGet(caps, "tightvnc") != nullptr;
+    vncSession = tightServer;
+    sharingForced = xwBool(xwGet(caps, "sharing"), 0) && !xwBool(xwGet(caps, "sharing-toggle"), 0);
+    if (!appModel.active)
+        return true;
+    std::string message;
+    bool ok = appModel.startSession(serverApps, str(xwGet(caps, "tightvnc.instance")), message);
+    if (!ok) {
+        why = message;
+        return false;
+    }
+    if (!message.empty())
+        say("%s", message.c_str());
+    if (verbose && serverApps)
+        say("the server lists its applications (tightvnc.apps %lld): it sends the windows of those chosen only",
+            xwInt(xwGet(caps, "tightvnc.apps"), 0));
+    else if (verbose)
+        say("the server does not list its applications (no tightvnc.apps): the windows of those not chosen "
+            "are hidden here");
+    return true;
 }
 
 // returns false when the session is over; why says so
@@ -1395,16 +1713,38 @@ bool handlePacket(const XwValue *p, std::string &why)
         say("connected to %s%s%s (%s%sprotocol %s)", mode.empty() ? "a server" : mode.c_str(),
             name.empty() ? "" : " ", name.c_str(), tight.c_str(), tight.empty() ? "" : ", ",
             serverVersion.c_str());
+        if (!appsHello(caps, why)) {
+            usageExit = true;
+            return false;
+        }
     } else if (xwIsStr(type, "new-window") || xwIsStr(type, "window-create")) {
         handleNewWindow(p, false);
     } else if (xwIsStr(type, "new-override-redirect")) {
         handleNewWindow(p, true);
     } else if (xwIsStr(type, "lost-window") || xwIsStr(type, "window-destroy")) {
-        destroyWin((int)xwInt(xwItem(p, 1), 0));
+        forgetWin((int)xwInt(xwItem(p, 1), 0));
     } else if (xwIsStr(type, "window-metadata")) {
-        Win *w = findWin((int)xwInt(xwItem(p, 1), 0));
+        int wid = (int)xwInt(xwItem(p, 1), 0);
+        const XwValue *meta = xwItem(p, 2);
+        auto r = recs.find(wid);
+        if (r != recs.end()) {
+            r->second.meta.merge(meta);
+            r->second.info.read(meta);
+            r->second.info.popup = r->second.info.popup || r->second.popup;
+        }
+        Win *w = findWin(wid);
         if (w)
-            applyMetadata(*w, xwItem(p, 2), false, 0, 0);
+            applyMetadata(*w, meta, false, 0, 0);
+        if (r != recs.end() && choosingHere())
+            applyChoice();
+    } else if (xwIsStr(type, "startup-complete")) {
+        // the windows there were when we came are all announced: the
+        // applications made of them are the first list
+        startupDone = true;
+        if (choosingHere())
+            applyChoice();
+    } else if (xwIsStr(type, "applications")) {
+        handleApplications(xwItem(p, 1));
     } else if (xwIsStr(type, "window-resized")) {
         handleMoveResize(p, false);
     } else if (xwIsStr(type, "window-move-resize") || xwIsStr(type, "configure-override-redirect")) {
@@ -1437,7 +1777,7 @@ bool handlePacket(const XwValue *p, std::string &why)
             why += " " + str(v);
         return false;
     }
-    // the rest (startup-complete, encodings, setting-change, events) needs no answer
+    // the rest (encodings, setting-change, events) needs no answer
     return true;
 }
 
@@ -1490,10 +1830,38 @@ void handleConfigure(Win &w, XConfigureEvent &ev)
     tellGeometry(w);
 }
 
+// How the connection stands, for the chooser: its rows can be ticked once
+// the session's first list of applications has come (from a TightVNC
+// server, or made here of the windows a server announced at the start).
+Chooser::State chooserState()
+{
+    if (helloDone && (serverApps ? listThisSession : startupDone))
+        return Chooser::LIVE;
+    return everConnected ? Chooser::RECONNECTING : Chooser::CONNECTING;
+}
+
+// What was ticked or unticked in the chooser is shown or hidden: here, or
+// by the server once sendSelection() has told it.
+void chooserChanged()
+{
+    std::vector<std::string> keys = chooser.changes();
+    if (keys.empty())
+        return;
+    if (verbose)
+        for (const std::string &key : keys)
+            say("chooser: %s %s", appLabel(key).c_str(), appModel.isChosen(key) ? "ticked" : "unticked");
+    if (choosingHere())
+        applyChoice();
+}
+
 void handleXEvent(XEvent &ev)
 {
     if (ev.xany.window == selWin && selWin != None) {
         clipEvent(ev);
+        return;
+    }
+    if (chooser.handle(ev, appModel)) {
+        chooserChanged();
         return;
     }
     Win *w = findXid(ev.xany.window);
@@ -1599,14 +1967,72 @@ void onSignal(int)
     quitRequested = 1;
 }
 
+bool displayGone = false;       // the X connection was found closed
+
+// Whether xpra-view is to end: a signal, the chooser closed, or the
+// display gone.
+bool ending()
+{
+    return quitRequested || chooser.closed() || displayGone;
+}
+
+// The X events that have come, while there is no session to look after:
+// while a connection is being made, and between two.  So the chooser is
+// drawn, and closing it ends xpra-view, whatever the connection is doing.
+// False when it is time to end.
+bool idleX()
+{
+    if (ending())
+        return false;
+    struct pollfd fd;
+    fd.fd = ConnectionNumber(dpy);
+    fd.events = POLLIN;
+    fd.revents = 0;
+    if (poll(&fd, 1, 0) > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        displayGone = true;
+        return false;
+    }
+    while (XPending(dpy)) {
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        handleXEvent(ev);
+    }
+    chooser.update(appModel, chooserState(), vncSession);
+    XFlush(dpy);
+    return !ending();
+}
+
+// A wait of ms milliseconds between two connections, the X events looked
+// after meanwhile; false when it is cut short because it is time to end.
+bool idleWait(int ms)
+{
+    long long end = nowMs() + ms;
+    for (;;) {
+        if (!idleX())
+            return false;
+        long long left = end - nowMs();
+        if (left <= 0)
+            return true;
+        if (!XPending(dpy)) {
+            struct pollfd fd;
+            fd.fd = ConnectionNumber(dpy);
+            fd.events = POLLIN;
+            fd.revents = 0;
+            poll(&fd, 1, (int)std::min(left, 100LL));
+        }
+    }
+}
+
 // One connection, from hello to the end of it.  Returns 0 when the user
-// ended it, 1 when the server did, 2 when the connection was lost.
+// ended it, 1 when the server did, 2 when the connection was lost, 3 when
+// the server's hello showed a mistake on the command line.
 int session(std::string &why)
 {
     helloDone = false;
     focusWid = 0;
     focusDirty = false;
     motionPending = false;
+    serverApps = tightServer = listThisSession = startupDone = sharingForced = usageExit = false;
     lastPingSent = lastEcho = nowMs();
     clipEnd();
     sendHello();
@@ -1624,12 +2050,12 @@ int session(std::string &why)
         }
         XFlush(dpy);
 
-        if (quitRequested) {
+        if (quitRequested || chooser.closed()) {
             XwBuf *b = conn.begin("disconnect");
             xwPutStr(b, "client exit");
             conn.send();
             conn.flush(err);
-            why = "interrupted";
+            why = quitRequested ? "interrupted" : "the chooser was closed";
             return 0;
         }
 
@@ -1693,11 +2119,21 @@ int session(std::string &why)
                 break;
             }
             lastEcho = nowMs();          // anything from the server shows it is alive
-            if (!handlePacket(p, why))
-                return 1;
+            if (!handlePacket(p, why)) {
+                if (!usageExit)
+                    return 1;
+                XwBuf *b = conn.begin("disconnect");
+                xwPutStr(b, "client exit");
+                conn.send();
+                conn.flush(err);
+                return 3;
+            }
             if (nowMs() > until)
                 break;
         }
+        // a choice made in the chooser since the server was last told
+        sendSelection();
+        chooser.update(appModel, chooserState(), vncSession);
 
         // The owners here are looked at, but not while a clipboard-token
         // from the server waits among the packets read: it is news the look
@@ -1724,6 +2160,16 @@ void usage()
           "  tcp://host:port/               a TCP port\n"
           "  socket:///path                 a unix socket\n"
           "\n"
+          "  --list                   print the session's applications and exit\n"
+          "  --list-timeout=SECONDS   how long --list waits for the answer (default: 120\n"
+          "                           through ssh, time to type a password, else 15)\n"
+          "  --app=PATTERN            show only the windows of the applications PATTERN\n"
+          "                           chooses (repeatable): @N (its number on TightVNC),\n"
+          "                           pid:N or N, class:NAME, title:TEXT, cmd:TEXT, or a\n"
+          "                           name (instance, class or program)\n"
+          "  --choose                 a window with a check box for each application: the\n"
+          "                           windows of those ticked are shown (at first those\n"
+          "                           --app chooses); closing it ends xpra-view\n"
           "  --ssh=COMMAND            the ssh to run (default: ssh)\n"
           "  --remote-command=COMMAND what ssh runs at the far end to reach the session's\n"
           "                           socket; %d is the display (default: socat or nc on\n"
@@ -1743,11 +2189,24 @@ void usage()
 int main(int argc, char **argv)
 {
     std::string target, sshCommand, remoteCommand;
-    bool reconnect = true;
+    bool reconnect = true, listOnly = false;
+    int listWait = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-v" || a == "--verbose")
             verbose = true;
+        else if (a == "--list")
+            listOnly = true;
+        else if (a.compare(0, 15, "--list-timeout=") == 0) {
+            std::string n = a.substr(15);
+            if (n.empty() || n.size() > 5 || n.find_first_not_of("0123456789") != std::string::npos ||
+                (listWait = atoi(n.c_str())) < 1 || listWait > 86400) {
+                fprintf(stderr, "xpra-view: --list-timeout takes a number of seconds, 1 to 86400\n");
+                return 2;
+            }
+        }
+        else if (a == "--choose")
+            chooseWanted = true;
         else if (a == "--packets")
             showPackets = true;
         else if (a == "--no-reconnect")
@@ -1762,7 +2221,18 @@ int main(int argc, char **argv)
             sshCommand = a.substr(6);
         else if (a.compare(0, 17, "--remote-command=") == 0)
             remoteCommand = a.substr(17);
-        else if (a == "--version") {
+        else if (a.compare(0, 6, "--app=") == 0) {
+            Pattern p;
+            std::string err;
+            if (!p.parse(a.substr(6), err)) {
+                fprintf(stderr, "xpra-view: %s\n", err.c_str());
+                return 2;
+            }
+            appModel.patterns.push_back(p);
+        } else if (a == "--app") {
+            fprintf(stderr, "xpra-view: --app takes its pattern after an equals sign: --app=PATTERN\n");
+            return 2;
+        } else if (a == "--version") {
 #ifdef XV_BROTLI
             puts("xpra-view " XV_VERSION " (build " XV_BUILD "; xpra protocol " XV_PROTOCOL_VERSION "; brotli)");
 #else
@@ -1788,6 +2258,21 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+    if (listWait && !listOnly) {
+        fprintf(stderr, "xpra-view: --list-timeout is for --list\n");
+        return 2;
+    }
+    if (listOnly) {
+        // like --version: no display is opened
+        if (!appModel.patterns.empty() || chooseWanted) {
+            fprintf(stderr, "xpra-view: --list lists every application: it takes no --app or --choose\n");
+            return 2;
+        }
+        return listApplications(target, sshCommand, remoteCommand, listWait);
+    }
+    // Before the first connection: the hello asks for a TightVNC server's
+    // applications only when they are to be chosen among.
+    appModel.active = !appModel.patterns.empty() || chooseWanted;
 
     dpy = XOpenDisplay(nullptr);
     if (!dpy) {
@@ -1831,6 +2316,20 @@ int main(int argc, char **argv)
     aNetWmIcon = XInternAtom(dpy, "_NET_WM_ICON", False);
     aWmClientMachine = XInternAtom(dpy, "WM_CLIENT_MACHINE", False);
     clipSetup();
+    if (chooseWanted) {
+        // there from the start: closing it while the first connection is
+        // being made ends xpra-view as well
+        std::string err;
+        if (!chooser.open(dpy, target, showDesktop, err)) {
+            say("%s", err.c_str());
+            return 1;
+        }
+        chooser.update(appModel, Chooser::CONNECTING, false);
+        XFlush(dpy);
+    }
+    // a TCP connection that takes its time does not stop the X events
+    conn.waitFd = ConnectionNumber(dpy);
+    conn.whileWaiting = idleX;
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1841,10 +2340,12 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     srandom((unsigned)(time(nullptr) ^ getpid()));
 
-    bool everConnected = false;
     for (;;) {
         std::string err;
         if (!conn.open(target, sshCommand, remoteCommand, err)) {
+            // given up because it is time to end: a signal, the chooser closed
+            if (ending())
+                return 0;
             say("%s", err.c_str());
             if (!everConnected || !reconnect)
                 return 1;
@@ -1853,12 +2354,17 @@ int main(int argc, char **argv)
             int rc = session(why);
             bool was = helloDone;
             everConnected = everConnected || was;
+            helloDone = false;          // nothing is sent until the next hello
             destroyAll();
             clipEnd();
             XFlush(dpy);
             conn.close();
             if (rc == 0)
                 return 0;
+            if (rc == 3) {
+                say("%s", why.c_str());
+                return 2;
+            }
             if (was)
                 say("%s", why.c_str());
             else
@@ -1867,10 +2373,9 @@ int main(int argc, char **argv)
                 return 1;
         }
         // lost, not ended: try again until it works or we are told to stop
+        // (the chooser, greyed, is drawn meanwhile and can be closed)
         say("trying again in 2 seconds");
-        for (int i = 0; i < 20 && !quitRequested; i++)
-            usleep(100000);
-        if (quitRequested)
+        if (!idleWait(2000))
             return 0;
     }
 }

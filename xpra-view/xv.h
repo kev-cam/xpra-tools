@@ -8,6 +8,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,6 +37,14 @@ public:
     bool open(const std::string &target, const std::string &ssh_command,
               const std::string &remote_command, std::string &err);
     void close();
+
+    // What open() does while a TCP connection is being made, which can take
+    // minutes when the far end does not answer: whileWaiting is called when
+    // waitFd (if not -1) has something to read, and every tenth of a second
+    // besides; when it returns false, open() gives up.  Without it, open()
+    // waits, until a signal cuts the wait short.
+    std::function<bool()> whileWaiting;
+    int waitFd = -1;
     bool isOpen() const { return in_fd >= 0; }
 
     int readFd() const { return in_fd; }
@@ -97,5 +108,229 @@ bool decodePng(const uint8_t *data, size_t len, Pixels &out, std::string &err);
 
 // The codings decodePicture knows, for the hello.
 extern const char *const pictureCodings[];
+
+// ---------------------------------------------------------------------------
+// apps.cc: the applications of a session, and which of them are shown
+//
+// TightVNC's Xvnc -xpra numbers its applications (an application is an X
+// connection there) and sends the list.  For other servers they are made
+// here from the windows (groupWindows).  --app patterns choose among them.
+// A pattern is tried on an application once, when it first appears: what
+// is chosen or unchosen afterwards (by a chooser) the patterns never undo.
+
+// What a window's metadata says about the window, as far as applications
+// are concerned.
+struct WinInfo {
+    int wid = 0;
+    bool popup = false;             // override-redirect: a menu, a tooltip
+    bool tray = false;
+    // Minimised in the session.  (A stock server's "shown" says only
+    // whether a client has mapped the window: none has before the first
+    // attaches, and a window not chosen here is unmapped.)
+    bool iconic = false;
+    long long pid = 0;              // 0 if not known
+    int transientFor = 0;           // the window this one is a dialog of
+    int parent = 0;                 // a popup's window (TightVNC), or the X parent (stock)
+    int app = 0;                    // TightVNC's number of its application
+    std::string title, instance, cls, machine, command;
+    std::vector<std::string> types; // _NET_WM_WINDOW_TYPE, without the prefix
+
+    // Takes what meta says, entry by entry: a new-window packet has all of
+    // them, a window-metadata packet those that changed.
+    void read(const XwValue *meta);
+    bool hidden() const { return iconic; }
+};
+
+struct App {
+    std::string key;                // what tells it from the others: "@5", "pid:123@host", ...
+    // What --app= takes for this one and no other in its list ("" if
+    // nothing does): "@5", or "pid:123", "class:xterm", "title:Inbox".  A
+    // later application can match it as well, and a title changes.
+    std::string selector;
+    int id = 0;                     // TightVNC's number, 0 elsewhere
+    long long pid = 0;
+    std::string command, instance, cls, title, machine;
+    int windows = 0;                // windows that are not popups, shown in the session
+    int hidden = 0;                 // minimised, or on another workspace
+    std::vector<std::string> types;
+    bool relayed = false;           // being sent to the attached client (--list)
+    long long first = 0;            // its first window (stock) or its number: the order
+
+    std::string name() const;       // a short name
+    std::string label() const;      // its selector and name, fit to print: "@3 xterm"
+    bool desktop() const;           // all its windows are a desktop background or panels
+};
+
+// An --app pattern.
+struct Pattern {
+    enum Kind { ID, PID, CLASS, TITLE, CMD, WORD };
+    Kind kind = WORD;
+    std::string text;               // as given
+    std::string arg;                // what is looked for, in lower case
+    long long n = 0;                // ID, PID
+
+    bool parse(const std::string &s, std::string &err);
+    bool matches(const App &a) const;
+    std::string explain() const;    // what it looks for, in words
+};
+
+class AppModel {
+public:
+    std::vector<Pattern> patterns;
+    std::vector<App> apps;          // the latest list, in the order to show
+    long generation = 0;            // changes whenever apps or the choice does
+
+    // Only the applications chosen are shown (--app given): set before the
+    // first connection, and for the whole run, though the patterns that
+    // number applications may be dropped on the way.
+    bool active = false;
+
+    // A connection's hello came: numbered says whether the server numbers
+    // its applications, instance tells one run of such a server from the
+    // next.  When the numbers chosen so far mean nothing on this server,
+    // they are forgotten, and --app=@N with them (message says so).  False
+    // when a pattern needs numbers and this server has none.
+    bool startSession(bool numbered, const std::string &instance, std::string &message);
+
+    // The session's applications now.  complete says the list has all of
+    // them (when they are made here, from windows announced one by one, it
+    // has once the server says startup-complete): only then are the
+    // patterns tried, on those not seen before.  True for the first
+    // complete list since startSession found the numbers new: the time to
+    // say which patterns match nothing.
+    bool setList(const std::vector<App> &list, bool complete = true);
+
+    bool isChosen(const std::string &key) const { return chosen.count(key) != 0; }
+    void setChosen(const std::string &key, bool on);
+    const App *find(const std::string &key) const;
+
+    // For a server that numbers its applications: what select-applications
+    // says now, whether it has to be sent, and that it was.
+    std::vector<int> selection() const;
+    bool mustSend() const;
+    void sent(const std::vector<int> &ids);
+
+    // A line for each pattern that matches nothing in the list, with the
+    // session's applications as a hint.
+    std::vector<std::string> unmatched() const;
+    // "@1 xclock shown, @2 xmessage hidden (1 minimised)"
+    std::string describe() const;
+
+private:
+    std::set<std::string> seen;     // the applications the patterns have been tried on
+    std::set<std::string> chosen;
+    std::map<std::string, size_t> index;    // where each key is in apps
+    std::string identity;           // whose numbers the keys are
+    bool listed = false;
+    bool sentThisSession = false;
+    std::vector<int> lastSent;
+};
+
+// Windows into applications, for a server that does not number them: by
+// process (pid and machine), else by class; dialogs go with the window they
+// are for, popups with theirs.  keyOf, if given, gets each window's
+// application.  Tray windows are left out.  Each application's selector
+// chooses it alone in the list, when one can.
+std::vector<App> groupWindows(const std::vector<WinInfo> &wins, std::map<int, std::string> *keyOf = nullptr);
+
+// The applications in a TightVNC server's list ("applications").
+std::vector<App> appsFromServer(const XwValue *list);
+
+// Desktop backgrounds and panels after the others, the rest as they are.
+void desktopsLast(std::vector<App> &apps);
+
+std::string lowerAscii(const std::string &s);
+
+// Text from the server, fit to print: control characters (C0, C1, DEL)
+// become spaces, so that none can split a line or steer a terminal, and
+// what is not UTF-8 question marks.
+std::string printable(const std::string &s);
+// characters, not bytes (what a terminal shows, wide characters aside)
+size_t textWidth(const std::string &s);
+// at most this many characters, the last three "..." when it is cut
+std::string shorten(const std::string &s, size_t most);
+
+// A value, encoded again: what a packet carried, kept beyond the packet.
+void putValue(XwBuf *b, const XwValue *v);
+
+// A window's metadata as the server has sent it so far, each entry as it
+// came and the later replacing the earlier.
+struct Meta {
+    std::map<std::string, std::string> entries;
+    void merge(const XwValue *dict);
+};
+
+// A Meta decoded as one dictionary, valid while this lives.
+class MetaDict {
+public:
+    explicit MetaDict(const Meta &m);
+    ~MetaDict();
+    MetaDict(const MetaDict &) = delete;
+    MetaDict &operator=(const MetaDict &) = delete;
+    const XwValue *get() const { return value; }
+
+private:
+    XwArena *arena;
+    XwBuf buf;
+    const XwValue *value;
+};
+
+// ---------------------------------------------------------------------------
+// list.cc: --list, the applications of a session printed, and no display
+
+// How long --list waits for the answer, connecting included, unless
+// --list-timeout says: through ssh long enough for a password or a
+// passphrase to be typed, otherwise not long.
+const int LIST_WAIT_SSH = 120, LIST_WAIT = 15;
+
+// The exit status.  seconds: how long to wait, 0 for the above.
+int listApplications(const std::string &target, const std::string &sshCommand,
+                     const std::string &remoteCommand, int seconds);
+
+// ---------------------------------------------------------------------------
+// chooser.cc: --choose, a window with a check box for each application
+//
+// It draws on the display the windows are shown on, with Xlib alone.  A
+// tick or an untick changes the model's choice; what is shown follows from
+// that as it does for --app: xpra-view.cc tells a TightVNC server, or hides
+// and shows the windows itself.
+
+typedef struct _XDisplay Display;       // as Xlib has them
+typedef union _XEvent XEvent;
+
+class Chooser {
+public:
+    // How the connection stands: rows can be ticked while it is LIVE (the
+    // session's first list has come), and are grey otherwise.
+    enum State { CONNECTING, LIVE, RECONNECTING };
+
+    Chooser();
+    ~Chooser();
+    Chooser(const Chooser &) = delete;
+    Chooser &operator=(const Chooser &) = delete;
+
+    // Its window, "xpra-view: applications of TARGET", on dpy.  False, with
+    // err, when there is no font to draw with.  showDesktop: --show-desktop.
+    bool open(Display *dpy, const std::string &target, bool showDesktop, std::string &err);
+    bool isOpen() const;
+
+    // An X event: false if it is not for one of the chooser's windows.
+    // Ticks and unticks are made in model, and kept for changes().
+    bool handle(XEvent &ev, AppModel &model);
+    // the applications ticked or unticked since the last call, by key
+    std::vector<std::string> changes();
+    // closed by the user: xpra-view is to end
+    bool closed() const;
+
+    // What it shows: model's applications and their ticks, and how the
+    // connection stands; vnc says the session is a VNC desktop (what a
+    // minimised window is said to be).  Called at every turn of the loop,
+    // it does nothing when none of that has changed.
+    void update(const AppModel &model, State state, bool vnc);
+
+private:
+    struct Impl;
+    Impl *impl;
+};
 
 #endif
