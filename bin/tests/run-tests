@@ -440,17 +440,24 @@ def find_xpra_argv(net_mgr, *extra):
     return [FIND_XPRA, "--listen", net_mgr, "--no-prompt"] + list(extra)
 
 
-# A ps for find-xpra's probe that shows the owner of this user's Xvnc
-# processes with a name too long for ps's user column, as procps does:
+# A ps for find-xpra's probe that shows the owner of the Xvnc processes this
+# suite starts with a name too long for ps's user column, as procps does:
 # cut to 7 characters and "+" in its default column of 8 ("kevinca+"),
 # whole ("kevincameron") in a column given a width (user:32).  With
 # $FX_PS=narrow it is a ps that knows no width (busybox): it refuses
 # "user:32" and fails, and its plain column cuts the name to 8 characters
 # with no "+" ("kevincam").  Anything else passes through to the real ps.
+# The suite's servers are known by the path they run as, whatever the
+# program is called: the tree's Xvnc, or an installed Xtightvnc from
+# $TIGHTVNC_XVNC.  (Known by the name "Xvnc", an Xtightvnc was left as it
+# was: the checks of the whole name failed, and the steps that rely on the
+# name being cut short passed without its being cut.)  A desktop of this
+# user's that the suite did not start stays as it is.
 PS_STAND_IN = r'''#!/usr/bin/perl
 use strict;
 use warnings;
 my $real = '%(ps)s';
+my $xvnc = '%(xvnc)s';
 my $me = getpwuid($<);
 my $args = "@ARGV";
 my $wide = $args =~ /\buser:\d+/;
@@ -463,7 +470,7 @@ open my $ps, '-|', $real, @ARGV or exit 1;
 while (my $line = <$ps>) {
     if ($args =~ /\buser\b/) {
         my $name = $wide ? 'kevincameron' : $narrow ? 'kevincam' : 'kevinca+';
-        $line =~ s/^\Q$me\E(\s+\d+\s+\S*Xvnc\S*\s)/sprintf('%%-8s', $name) . $1/e;
+        $line =~ s/^\Q$me\E(\s+\d+\s+\Q$xvnc\E\s)/sprintf('%%-8s', $name) . $1/e;
     }
     print $line;
 }
@@ -472,10 +479,16 @@ exit($? >> 8);
 '''
 
 
+def perl_quoted(s):
+    """S as the inside of a single-quoted Perl string."""
+    return s.replace("\\", "\\\\").replace("'", "\\'")
+
+
 def write_ps_stand_in(stub):
     path = os.path.join(stub, "ps")
     with open(path, "w") as f:
-        f.write(PS_STAND_IN % {"ps": shutil.which("ps") or "/bin/ps"})
+        f.write(PS_STAND_IN % {"ps": perl_quoted(shutil.which("ps") or "/bin/ps"),
+                               "xvnc": perl_quoted(tightvnc_xvnc())})
     os.chmod(path, 0o755)
     return path
 
