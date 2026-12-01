@@ -114,6 +114,7 @@ void Conn::close()
     in.clear();
     out.clear();
     in_pos = out_pos = 0;
+    peerClosed = false;
     for (int i = 0; i < XW_MAX_CHUNKS; i++) {
         haveChunk[i] = false;
         chunk[i].clear();
@@ -415,6 +416,9 @@ bool Conn::open(const std::string &target, const std::string &ssh_command,
 
 bool Conn::readSome(std::string &err)
 {
+    // nothing comes after end of file; what came before it is still there
+    if (peerClosed)
+        return true;
     size_t got = 0;
     // what has been taken is dropped before more is added
     if (in_pos > 0 && in_pos == in.size()) {
@@ -438,8 +442,12 @@ bool Conn::readSome(std::string &err)
         }
         in.resize(old);
         if (n == 0) {
-            err = "the server closed the connection";
-            return false;
+            // Not the end yet: what was read with it is to be handled
+            // first.  A server being upgraded sends its last draws, then
+            // the disconnect packet that says so, then closes, and all of
+            // it can come in one read.
+            peerClosed = true;
+            break;
         }
         if (errno == EINTR)
             continue;

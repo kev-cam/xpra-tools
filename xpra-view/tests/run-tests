@@ -43,8 +43,9 @@ import termios
 import threading
 import time
 import traceback
+import zlib
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE =os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from xpraproto import rfb_grab, rencode, rdecode, lz4_store, lz4_decompress  # noqa: E402
@@ -506,10 +507,10 @@ class TightServer(XDisplay):
         self.proc = None
         self.stopped = False
 
-    def start(self, unix_socket=False):
+    def start(self, unix_socket=False, args=()):
         """Start the server, or start it again on the same display and ports.
         With unix_socket, Xpra clients reach it through ~/.xpra/HOST-DISPLAY
-        instead of a TCP port."""
+        instead of a TCP port.  args go at the end of its command line."""
         forget_daemons(self.n)
         fonts = ",".join(d + "/" for d in FONT_DIRS if os.path.isdir(d))
         self.logfile = open(os.path.join(self.dir, "xvnc.log"), "ab")
@@ -519,7 +520,7 @@ class TightServer(XDisplay):
                  "-geometry", "1200x900" if unix_socket else "2000x1300", "-depth", "24",
                  "-rfbport", str(self.rfb_port)] +
                 (["-xpra"] if unix_socket else ["-xpraport", str(self.xpra_port)]) +
-                (["-fp", fonts] if fonts else []),
+                (["-fp", fonts] if fonts else []) + list(args),
                 stdout=self.logfile, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=self.dir,
                 start_new_session=True)
 
@@ -570,6 +571,14 @@ def knows_apps(path):
             return b"tightvnc.apps" in f.read()
     except OSError:
         return False
+
+
+def can_reload(binary):
+    """Whether a TightVNC Xvnc can load its Xpra relay again on SIGUSR2
+    (tightvncserver -reload): its -help names -xpramodule.  SIGUSR2 ends one
+    that cannot."""
+    r = subprocess.run([binary, "-help"], capture_output=True, text=True)
+    return "-xpramodule" in r.stdout + r.stderr
 
 
 class OldTightServer(TightServer):
@@ -1467,6 +1476,16 @@ class FakeConnection:
     def of_type(self, ptype):
         with self.cond:
             return [p for p in self.packets if p and p[0] == ptype]
+
+    def finish(self):
+        """End the connection as TightVNC's Xvnc does when it reloads its
+        relay: end of file after what was sent, and what the client still
+        sends read until it closes too.  A close with some of that unread
+        would be a reset instead, which can take the last packets with it."""
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
     def close(self):
         self.closing = True
@@ -3012,10 +3031,415 @@ def test_choose(ctx):
     expect(wait_for(lambda: not ({"alpha", "beta"} & set(cli.windows())), 5), "windows stayed: %r" % sorted(cli.windows()))
 
 
+# ---------------------------------------------------------------------------
+# "server upgrade": the server replaces its Xpra relay (TightVNC's Xvnc
+# loading it again, on SIGUSR2) or itself, and is back at once
+
+def upgrade(conn):
+    """What a server that is being upgraded sends, and then the end."""
+    conn.send("disconnect", "server upgrade")
+    conn.finish()
+
+
+def test_upgrade_fake(ctx):
+    """"server upgrade": connected again at once, with the same hello and choice; another reason ends the client"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    apps = [fake_app(1, "xclock"), fake_app(2, "xterm")]
+    try:
+        client = cli.attach(ctx.client, fake.target(), "--app=@2", "--app=xclock")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        hello = conn.packets[0][1]
+        conn.send("startup-complete")
+        conn.send("applications", apps)
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1, 2], "the first connection: %r" % (sel,))
+        t0 = time.monotonic()
+        upgrade(conn)
+        conn = fake.accept(5)
+        took = time.monotonic() - t0
+        expect(conn, "the client did not connect again after the upgrade: " + cli.client_log()[-400:])
+        expect(took < 1.0, "the client connected again %.1fs after the upgrade, not at once" % took)
+        again = conn.packets[0][1]
+        differ = sorted(k for k in set(hello) | set(again) if k != "uuid" and hello.get(k) != again.get(k))
+        expect(not differ, "the hello after the upgrade differs in %s" % ", ".join(differ))
+        conn.send("startup-complete")
+        conn.send("applications", apps)
+        sel = conn.wait("select-applications", 10)
+        expect(sel and sel[1] == [1, 2], "after the upgrade: %r" % (sel,))
+        expect("instance changed" not in cli.client_log(), cli.client_log()[-300:])
+        # Any other reason ends the client: one that came back after "a new
+        # client has connected" would take the session back, and the two
+        # would go on taking it from each other.
+        conn.send("disconnect", "a new client has connected")
+        expect(wait_for(lambda: client.poll() is not None, 5) and client.returncode == 1,
+               "after another reason: status %r: %s" % (client.poll(), cli.client_log()[-300:]))
+        expect(fake.accept(3) is None, 'the client connected again after "a new client has connected"')
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def test_upgrade_fake_nohello(ctx):
+    """after "server upgrade" a connection that ends before its hello is tried again, until one is served, and not after"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        client = cli.attach(ctx.client, fake.target())
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.sync()
+        upgrade(conn)
+        # Two connections end before their hello, as one through ssh does
+        # while the far end finds no socket: each is tried again, and the
+        # third is served.
+        for i in (1, 2):
+            conn = fake.accept(5, hello=False)
+            expect(conn, "no connection %d after the upgrade: %s" % (i, cli.client_log()[-400:]))
+            conn.close()
+        conn = fake.accept(5)
+        expect(conn, "no connection 3 after the upgrade: " + cli.client_log()[-400:])
+        conn.send("startup-complete")
+        conn.sync()
+        expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+        # Served, the upgrade is over.  This connection ends without a word
+        # (lost, so tried again), and the next before its hello, which ends
+        # the client as it would have without an upgrade.
+        conn.close()
+        conn = fake.accept(5, hello=False)
+        expect(conn, "the client did not try again after the connection was lost: " + cli.client_log()[-400:])
+        conn.close()
+        expect(wait_for(lambda: client.poll() is not None, 5) and client.returncode == 1,
+               "a connection that ended before its hello, after one was served since the upgrade: status %r: %s"
+               % (client.poll(), cli.client_log()[-400:]))
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def test_upgrade_fake_burst(ctx):
+    """"server upgrade" read in one go with draws before it and the end of file: handled, not taken for a lost connection"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    side, rows = 1000, 100
+    chunk = 256 * 1024          # what the client asks for in one read() (Conn::readSome)
+
+    def draw(seq, y, h, size):
+        return FakeServer.frame(rencode(["draw", 1, 0, y, side, h, "rgb24", bytes([seq * 37 & 255]) * size, seq,
+                                         side * 3, {}]))
+
+    # the whole window's picture compressed: 3 KB to send, 3 MB to unpack
+    packed = zlib.compress(bytes([99]) * (side * side * 3), 9)
+
+    def slow_draws(seq, n):
+        return [FakeServer.frame(rencode(["draw", 1, 0, 0, side, side, "rgb24", packed, seq + i, side * 3,
+                                          {"zlib": 9}])) for i in range(1, n + 1)]
+
+    try:
+        client = cli.attach(ctx.client, fake.target())
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("new-window", 1, 10, 10, side, side, {"title": "burst"}, {})
+        conn.send("startup-complete")
+        cli.window("burst", 10)
+        conn.sync()
+        # 8 MB of draws, sent as they are (rgb24, three bytes a pixel).  The
+        # first 7 MB go while the client reads them, and the connection's
+        # buffers grow to take the rest at once.
+        strip = side * rows * 3
+        seq = 0
+        warm = []
+        while seq * strip < 7 << 20:
+            seq += 1
+            warm.append(draw(seq, seq * rows % side, rows, strip))
+        conn.send_raw(b"".join(warm))
+        conn.sync()
+        # What fifty compressed pictures cost the client, sent while it runs:
+        # the time it is allowed to connect again includes it.
+        t0 = time.monotonic()
+        conn.send_raw(b"".join(slow_draws(seq, 50)))
+        seq += 50
+        conn.sync()
+        cost = time.monotonic() - t0
+        # The last megabyte of draws, the packet and the end of file reach the
+        # client's socket together while it is stopped, as what a server had
+        # queued when it is upgraded reaches it over a link whose buffers hold
+        # megabytes; woken, it reads them in one go.  Exactly four reads of
+        # 256 KB: the client reads on after a read that is not short, so it
+        # reads the end of file in the same call as the packets.  The
+        # megabyte starts with the fifty compressed pictures, which take the
+        # client several turns of its loop (30 ms of packets a turn) to draw,
+        # so that the end of file is known while packets are still to be
+        # handled.  (Uncompressed, 8 MB of draws take less than one turn.)
+        # The last draw's pixels have bytes to spare, which a client ignores,
+        # to make the length.
+        last = FakeServer.frame(rencode(["disconnect", "server upgrade"]))
+        tail = slow_draws(seq, 50)
+        seq += 50
+        while 4 * chunk - len(last) - sum(map(len, tail)) > 2 * strip:
+            seq += 1
+            tail.append(draw(seq, seq * rows % side, rows, strip))
+        room = 4 * chunk - len(last) - sum(map(len, tail))
+        seq += 1
+        h = (room - 100) // (side * 3)
+        size = room - len(draw(seq, 0, h, 0))
+        for _ in range(4):
+            size += room - len(draw(seq, 0, h, size))
+        tail.append(draw(seq, 0, h, size))
+        burst = b"".join(tail) + last
+        expect(len(burst) == 4 * chunk, "the burst is %d bytes, not %d" % (len(burst), 4 * chunk))
+
+        def unsent():
+            """what the client's end has not acknowledged, the end of file included"""
+            return struct.unpack("i", fcntl.ioctl(conn.sock.fileno(), termios.TIOCOUTQ, b"\0" * 4))[0]
+        os.kill(client.pid, signal.SIGSTOP)
+        try:
+            try:
+                conn.send_raw(burst)
+            except socket.timeout:
+                raise AssertionError("1 MB did not fit in the connection's buffers while the client was stopped")
+            conn.finish()
+            arrived = wait_for(lambda: unsent() == 0, 5, 0.02)
+        finally:
+            os.kill(client.pid, signal.SIGCONT)
+        t0 = time.monotonic()
+        expect(arrived, "the burst did not all reach the stopped client's socket: %d bytes left" % unsent())
+        again = fake.accept(5)
+        took = time.monotonic() - t0
+        log = cli.client_log()
+        expect("server upgrade" in log and "the server closed the connection" not in log,
+               "the end of file was taken first: " + log[-400:])
+        expect(again, "the client did not connect again: " + log[-400:])
+        expect(took < 1.0 + cost, "the client connected again %.1fs after it woke, not at once (%.1fs of it to draw)"
+               % (took, cost))
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def test_upgrade_no_reconnect(ctx):
+    """--no-reconnect: "server upgrade" ends the client, with 1"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        client = cli.attach(ctx.client, fake.target(), "--no-reconnect")
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.sync()
+        upgrade(conn)
+        expect(wait_for(lambda: client.poll() is not None, 5) and client.returncode == 1,
+               "status %r: %s" % (client.poll(), cli.client_log()[-300:]))
+        expect("is being replaced (server upgrade)" in cli.client_log(),
+               "the client did not say why: " + cli.client_log()[-300:])
+        expect(fake.accept(3) is None, "the client connected again, with --no-reconnect")
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
+def reload_server(ctx):
+    """A TightVNC server that can load its Xpra relay again, started; the
+    test is skipped when the server under test cannot."""
+    path = TightServer.binary()
+    if not can_reload(path):
+        raise Skip("%s cannot load its Xpra relay again (its -help names no -xpramodule)" % path)
+    return ctx.server()
+
+
+def reload_relay(srv, cli):
+    """SIGUSR2: the server loads its Xpra relay again, and tells the client
+    "server upgrade".  Waits until the client has said so and has connected
+    again, and returns where its log then says "connected to"."""
+    n = len(cli.client_log())
+    os.kill(srv.proc.pid, signal.SIGUSR2)
+
+    def back():
+        log = cli.client_log()
+        up = log.find("(server upgrade)", n)
+        at = log.find("connected to", up) if up >= 0 else -1
+        return at if at > 0 else None
+    at = wait_for(back, 20)
+    expect(at, "the client was not told of the upgrade, or did not connect again: " + cli.client_log()[n:][-600:])
+    return at
+
+
+def window_again(cli, title, before, seconds=15):
+    """The window called title, once it is another than before (its id on
+    the client's display)."""
+    def again():
+        w = cli.windows().get(title)
+        return w if w and w[0] != before else None
+    w = wait_for(again, seconds)
+    expect(w, "%r did not come back in a new window: %r; the client said: %s"
+           % (title, sorted(cli.windows()), cli.client_log()[-500:]))
+    return w
+
+
+def test_reload(ctx):
+    """TightVNC's Xvnc loads its Xpra relay again: the client is back at once, the applications chosen in new windows, the programs the same"""
+    need("xterm")
+    srv = reload_server(ctx)
+    alpha = start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    beta = start_appwin(ctx, srv, "beta", "--at", "600,40")
+    out = os.path.join(ctx.dir, "typed.txt")
+    typed = start_xterm(srv, "typed", "-e", "sh", "-c", "cat > '%s'" % out)
+    time.sleep(1.0)
+    cli = ctx.display()
+    client = cli.attach(ctx.client, srv.target(), "--app=alpha", "--app=title:typed")
+    first = cli.window("alpha", 15)[0]
+    cli.window("typed", 15)
+    expect("beta" not in cli.windows(), "beta is shown, not chosen")
+    at = reload_relay(srv, cli)
+    line = cli.client_log()[at:].split("\n", 1)[0]
+    expect("load 2" in line, "the client's second connection: %r" % line)
+    expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+    window_again(cli, "alpha", first)
+    time.sleep(0.5)
+    same_pictures(srv, cli, "alpha")
+    term = cli.window("typed", 15)
+    expect("beta" not in cli.windows(), "beta is shown after the reload, not chosen")
+    text = "typed after the reload"
+    cli.type(term[0], text)
+    cli.xdo("key", "Return")
+    cli.xdo("key", "ctrl+d")
+    wait_for(lambda: typed.poll() is not None, 8)
+    got = open(out).read() if os.path.exists(out) else None
+    expect(got == text + "\n", "typed %r, the program got %r" % (text, got))
+    expect(alpha.poll() is None and beta.poll() is None, "appwin did not live through the reload")
+    expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+    expect("instance changed" not in cli.client_log(), cli.client_log()[-400:])
+
+
+def test_reload_choose(ctx):
+    """--choose across a reload: the rows come back live, with the same selectors and ticks"""
+    srv = reload_server(ctx)
+    start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    start_appwin(ctx, srv, "beta", "--at", "600,40")
+    time.sleep(1.5)
+    cli = ctx.display()
+    client = cli.attach(ctx.client, srv.target(), "--choose")
+    top = open_chooser(cli, srv.target())
+    expect(wait_for(lambda: app_selectors(cli.client_log(), ("alpha", "beta")), 15),
+           "no list: " + cli.client_log()[-500:])
+    sel = app_selectors(cli.client_log(), ("alpha", "beta"))
+    rows = wait_rows(cli, top, sel.values())
+    n = len(cli.client_log())
+    click_row(cli, top, rows[sel["alpha"]])
+    said = "chooser: %s alpha ticked\n" % sel["alpha"]
+    expect(wait_for(lambda: said in cli.client_log()[n:], 10), "no %r: %s" % (said.strip(), cli.client_log()[-600:]))
+    first = cli.window("alpha", 15)[0]
+    expect(wait_for(lambda: is_ticked(cli, rows[sel["alpha"]]) and not is_ticked(cli, rows[sel["beta"]]), 5),
+           "the rows do not show the tick")
+    names = sorted(chooser_rows(cli, top))
+    at = reload_relay(srv, cli)
+    # the new connection's list has come: from then on the rows can be live
+    expect(wait_for(lambda: "applications:" in cli.client_log()[at:], 10),
+           "no list after the reload: " + cli.client_log()[at:][-500:])
+
+    def live():
+        now = chooser_rows(cli, top)
+        return (sorted(now) == names and all(is_black(cli, now[s]) for s in sel.values()) and
+                is_ticked(cli, now[sel["alpha"]]) and not is_ticked(cli, now[sel["beta"]]) and now)
+    if not wait_for(live, 10):
+        now = chooser_rows(cli, top)
+        raise AssertionError("after the reload: rows %r (were %r), live %r, ticked %r" % (
+            sorted(now), names, {s: is_black(cli, r) for s, r in now.items()},
+            {s: is_ticked(cli, r) for s, r in now.items()}))
+    window_again(cli, "alpha", first)
+    expect("beta" not in cli.windows(), "beta is shown after the reload, not ticked")
+    expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+
+
+def test_reload_ssh(ctx):
+    """ssh://: after a reload a reconnection that ends before its hello is tried again, and the chosen application comes back"""
+    need("socat")
+    srv = reload_server(ctx)
+    with_socket(srv)
+    start_appwin(ctx, srv, "alpha", "--at", "40,40")
+    start_appwin(ctx, srv, "beta", "--at", "600,40")
+    time.sleep(1.5)
+    # test_relay's stand-in for ssh, with socat at the far end; while the
+    # flag is there it ends at once instead, as an ssh whose far end finds
+    # no socket for a moment, and takes the flag away
+    fake = os.path.join(ctx.dir, "fake-ssh")
+    flag = os.path.join(ctx.dir, "no-socket")
+    with open(fake, "w") as f:
+        f.write('#!/bin/sh\nif [ -e "$FAKE_FLAG" ]; then rm -f "$FAKE_FLAG"; exit 1; fi\n'
+                'for a; do last=$a; done\n'
+                'exec env -i HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PATH="$FAKE_BIN" /bin/sh -c "$last"\n')
+    os.chmod(fake, 0o755)
+    bindir = os.path.join(ctx.dir, "bin")
+    os.mkdir(bindir)
+    for tool in ("sh", "hostname", "id", "grep", "socat"):
+        os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+    cli = ctx.display()
+    client = cli.attach(ctx.client, "ssh://far.example/%d" % srv.n, "--ssh=" + fake, "--app=alpha",
+                        env={"FAKE_BIN": bindir, "FAKE_FLAG": flag})
+    first = cli.window("alpha", 25)[0]
+    expect("beta" not in cli.windows(), "beta is shown, not chosen")
+    open(flag, "w").close()
+    n = len(cli.client_log())
+    at = reload_relay(srv, cli)
+    log = cli.client_log()
+    up = log.find("(server upgrade)", n)
+    lost = log.find("no answer from an Xpra server", up)
+    expect(0 <= up < lost < at, "not the upgrade, a connection that ended before its hello, and one that worked: "
+           + log[n:][-800:])
+    expect(not os.path.exists(flag), "the ssh stand-in was not run with the flag there")
+    expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+    window_again(cli, "alpha", first, 25)
+    expect("beta" not in cli.windows(), "beta is shown after the reload, not chosen")
+    expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+
+
+def test_reload_clipboard(ctx):
+    """after a reload, what was copied on either side before it pastes on the other"""
+    need("xclock")
+    srv = reload_server(ctx)
+    helper = build_helper(ctx, "clip")
+    srv.run("xclock", "-title", "anchor")
+    time.sleep(1.5)
+    owners = []
+    try:
+        cli = ctx.display()
+        client = cli.attach(ctx.client, srv.target())
+        cli.window("anchor", 15)
+        time.sleep(0.5)
+        there = "copied there before the reload: héllo".encode()
+        owners.append(clip_own(srv, helper, "CLIPBOARD", there))
+        expect(wait_for(lambda: clip_get(cli, helper, "CLIPBOARD") == there, 10),
+               "before the reload, pasted here: %r" % clip_get(cli, helper, "CLIPBOARD"))
+        here = "copied here before the reload: ✓".encode()
+        owners.append(clip_own(cli, helper, "PRIMARY", here))
+        expect(wait_for(lambda: clip_get(srv, helper, "PRIMARY") == here, 10),
+               "before the reload, pasted there: %r" % clip_get(srv, helper, "PRIMARY"))
+        reload_relay(srv, cli)
+        expect(wait_for(lambda: clip_get(cli, helper, "CLIPBOARD") == there, 10),
+               "after the reload, pasted here: %r" % clip_get(cli, helper, "CLIPBOARD"))
+        expect(wait_for(lambda: clip_get(srv, helper, "PRIMARY") == here, 10),
+               "after the reload, pasted there: %r" % clip_get(srv, helper, "PRIMARY"))
+        expect(all(p.poll() is None for p in owners), "an owner lost its selection")
+        expect(client.poll() is None, "the client exited: " + cli.client_log()[-400:])
+    finally:
+        for p in owners:
+            stop(p)
+
+
 def test_version(ctx):
     """--version names the version and the commit built from; the connect line names a TightVNC server's release"""
     r = subprocess.run([ctx.client, "--version"], capture_output=True, text=True, timeout=10)
-    head = "xpra-view 0.4 (build "
+    head = "xpra-view 0.5 (build "
     expect(r.returncode == 0 and r.stdout.startswith(head), "--version: %r" % r.stdout)
     build = r.stdout[len(head):].split(";")[0]
     sha, _, rest = build.partition("-")
@@ -3101,6 +3525,8 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_apps_hello, test_apps_select, test_apps_instance, test_apps_hidden,
                 test_apps_usage, test_apps_startup, test_apps_selectors, test_list, test_apps, test_apps_minimised,
                 test_choose_fake, test_choose,
+                test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_burst, test_upgrade_no_reconnect,
+                test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
                 test_version, test_install]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
@@ -3108,7 +3534,10 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_apps_hello: "tightvnc", test_apps_select: "tightvnc",
         test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",
         test_apps_startup: "tightvnc", test_apps_selectors: "tightvnc", test_apps_minimised: "stock",
-        test_choose_fake: "tightvnc"}
+        test_choose_fake: "tightvnc",
+        test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc", test_upgrade_fake_burst: "tightvnc",
+        test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
+        test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc"}
 # Tests run on other kinds of server than SERVERS: an old TightVNC as well,
 # whose applications xpra-view makes itself (the tightvnc kind is then the
 # one that lists them, and those tests say to build it when it does not).

@@ -43,8 +43,15 @@ Python and no toolkit.
 When it connects it says to what on the standard error, naming a
 TightVNC server's release and build.
 When the connection is lost it closes its windows and tries again every
-two seconds until the server is back; when the server ends the session, or
-on a signal, it exits.
+two seconds until the server is back.
+When the server says it is being upgraded ("server upgrade": TightVNC's
+.B Xvnc
+reloading its Xpra relay, or a stock server's
+.BR "xpra upgrade" ),
+it closes its windows and connects again at once, keeping the chosen
+applications.
+When the server ends the session in any other way, or on a signal, it
+exits.
 .SH SERVER
 .TP
 .BI : N " or " N
@@ -167,7 +174,7 @@ Do not share the clipboard (see
 .BR CLIPBOARD ).
 .TP
 .B \-\-no\-reconnect
-Exit when the connection is lost, with status 1.
+Exit when the connection is lost or the server is upgraded, with status 1.
 .TP
 .BR \-v ", " \-\-verbose
 Say which windows come and go, and report X errors.
@@ -422,6 +429,9 @@ ended the session or could not be reached, 2 for a mistake on the command
 line (with
 .BI \-\-app=@ n\c
 , also when the server turns out not to number its applications).
+An upgrade of the server is not an end of the session, except with
+.B \-\-no\-reconnect
+(status 1).
 .PP
 With
 .BR \-\-list :

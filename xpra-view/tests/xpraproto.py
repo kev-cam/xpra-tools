@@ -194,6 +194,23 @@ class Closed(Exception):
     pass
 
 
+def frame(*packet, compress=False, chunk=0):
+    """The bytes XpraClient.send writes for a packet: chunk=i (1 or more)
+    sends item i of it as a raw chunk ahead of it."""
+    packet = list(packet)
+    out = b""
+    if chunk:
+        data = bytes(packet[chunk])
+        packet[chunk] = b""
+        out += struct.pack("!BBBBL", 80, 0x10, 0, chunk, len(data)) + data
+    data = rencode(packet)
+    level = 0
+    if compress:
+        data = lz4_store(data)
+        level = 0x11
+    return out + struct.pack("!BBBBL", 80, 0x18, level, 0, len(data)) + data
+
+
 class Window:
     def __init__(self, wid, x, y, w, h, metadata, override_redirect):
         self.wid = wid
@@ -258,19 +275,7 @@ class XpraClient:
 
     def send(self, *packet, compress=False, chunk=None):
         """chunk=i sends item i of the packet as a raw chunk ahead of it."""
-        packet = list(packet)
-        out = b""
-        if chunk is not None:
-            data = bytes(packet[chunk])
-            packet[chunk] = b""
-            out += struct.pack("!BBBBL", 80, 0x10, 0, chunk, len(data)) + data
-        data = rencode(packet)
-        level = 0
-        if compress:
-            data = lz4_store(data)
-            level = 0x11
-        out += struct.pack("!BBBBL", 80, 0x18, level, 0, len(data)) + data
-        self.send_bytes(out)
+        self.send_bytes(frame(*packet, compress=compress, chunk=chunk or 0))
 
     def hello(self, request=None, **extra):
         caps = {
@@ -551,8 +556,13 @@ def rfb_grab(port, timeout=10.0):
 class RfbViewer:
     """A viewer that stays connected and keeps asking for what has changed."""
 
-    def __init__(self, port, timeout=10.0):
-        s = self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    def __init__(self, port, timeout=10.0, rcvbuf=None):
+        s = self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if rcvbuf:
+            # before connecting: the window the server is given is then this small
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        s.settimeout(timeout)
+        s.connect(("127.0.0.1", port))
         _recvn(s, 12)
         s.sendall(b"RFB 003.008\n")
         types = _recvn(s, _recvn(s, 1)[0])

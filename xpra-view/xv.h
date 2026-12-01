@@ -51,9 +51,12 @@ public:
     int writeFd() const { return out_fd; }
     bool wantWrite() const { return out_pos < out.size(); }
 
-    // Both return false when the connection is gone (err says why).
+    // Both return false when the connection is gone (err says why).  End
+    // of file is not that yet: readSome sets peerClosed, keeps what came
+    // before it to be taken with nextPacket, and reads no more.
     bool readSome(std::string &err);
     bool flush(std::string &err);
+    bool peerClosed = false;        // the far end has closed the connection: false at open
 
     // The next whole packet as a list, or NULL when there is none yet.
     // The value lives until the next call.  bad is set, with err, when

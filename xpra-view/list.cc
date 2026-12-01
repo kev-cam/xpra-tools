@@ -416,6 +416,10 @@ int listApplications(const std::string &target, const std::string &sshCommand, c
             continue;
         // what came before the connection closed is looked at first
         bool open = conn.readSome(err);
+        if (open && conn.peerClosed) {
+            open = false;
+            err = "the server closed the connection";
+        }
         for (;;) {
             bool bad = false;
             std::string why;

@@ -116,9 +116,13 @@ with `--choose` unless its "and a chooser" is unticked.
   only those large pastes from a stock server fail.
 - Pictures: raw pixels (with lz4 or zlib) and PNG, which are exact, and
   JPEG with `--jpeg`.
-- Reconnects every two seconds after a lost connection. A server that ends
-  the session, or a signal, ends the client.
-- `--version` says which commit it was built from (`xpra-view 0.4 (build
+- Reconnects every two seconds after a lost connection. When the server
+  says it is being upgraded ("server upgrade": TightVNC's `Xvnc` reloading
+  its Xpra relay, or a stock server's `xpra upgrade`), it reconnects at
+  once, keeping the chosen applications: an upgrade is not the end of the
+  session, except with `--no-reconnect` (exit status 1). A server that ends
+  the session in any other way, or a signal, ends the client.
+- `--version` says which commit it was built from (`xpra-view 0.5 (build
   89c4a59; ...)`; `-dirty` after it: files in `xpra-view/` had changes not
   committed; `-unchecked`: git could not be asked about changes, because
   the checkout belongs to another user than the one who built it or git
@@ -180,6 +184,20 @@ row's pixels, in ASCII and in Cyrillic), ticks by click and by key,
 closing it (exit status 0), greyed rows while the connection is down, and
 closing it while the client waits between two tries, or for a TCP
 connection that is never answered.
+
+`upgrade_fake`, `upgrade_fake_nohello`, `upgrade_fake_burst` and
+`upgrade_no_reconnect` drive a fake server that says "server upgrade": the
+client must be back within a second with the same hello and the same choice
+(and exit on any other reason), try again for a minute when a connection
+then ends before its hello (as one through ssh can), handle the packet when
+it is read in one go with draws and the end of the connection (the client
+is stopped while they arrive, and the draws take it several turns of its
+loop), and exit with `--no-reconnect`. `reload`,
+`reload_choose`, `reload_ssh` and `reload_clipboard` have a TightVNC server
+load its Xpra relay again (SIGUSR2) under a client with `--app`, with
+`--choose`, through `ssh://` (with socat), and with something copied on
+each side. They need a server that can (its `-help` names `-xpramodule`),
+and are skipped otherwise.
 
 What a test starts goes when it ends, whether it passes, fails or is
 stopped: its servers, displays and the programs on them, and the files that

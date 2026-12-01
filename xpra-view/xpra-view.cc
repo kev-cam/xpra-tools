@@ -94,6 +94,10 @@ bool usageExit = false;                 // the server's hello showed a mistake o
 bool chooseWanted = false;
 Chooser chooser;
 bool everConnected = false;             // a session has got as far as the server's hello
+// "server upgrade": the server is replacing its Xpra relay (TightVNC's Xvnc
+// loading it again) or itself (xpra upgrade), and is back at once
+bool upgradeSeen = false;               // this session ended with it
+long long upgradeUntil = 0;             // nowMs() until which a connection that ends before its hello is tried again
 bool vncSession = false;                // the server (the last one) shares a VNC desktop
 
 bool verbose = false;
@@ -1703,6 +1707,7 @@ bool handlePacket(const XwValue *p, std::string &why)
     } else if (xwIsStr(type, "hello")) {
         const XwValue *caps = xwItem(p, 1);
         helloDone = true;
+        upgradeUntil = 0;       // back after an upgrade: what ends from now on ends as usual
         serverVersion = str(xwGet(caps, "version"));
         relativePointer = xwBool(xwGet(caps, "pointer.relative"), 0);
         newPointerPackets = xwListHas(xwGet(caps, "packet-types"), "pointer-button");
@@ -1710,6 +1715,12 @@ bool handlePacket(const XwValue *p, std::string &why)
         std::string mode = str(xwGet(caps, "server.mode"));
         std::string name = str(xwGet(caps, "session_name"));
         std::string tight = str(xwGet(caps, "tightvnc"));     // its release and build
+        // a TightVNC that can load its Xpra relay again: the relay's own
+        // release and build, and how many times it has been loaded
+        const XwValue *load = xwGet(caps, "tightvnc.relay.load");
+        if (load)
+            tight += (tight.empty() ? "relay " : ", relay ") + str(xwGet(caps, "tightvnc.relay")) + " load " +
+                     std::to_string(xwInt(load, 0));
         say("connected to %s%s%s (%s%sprotocol %s)", mode.empty() ? "a server" : mode.c_str(),
             name.empty() ? "" : " ", name.c_str(), tight.c_str(), tight.empty() ? "" : ", ",
             serverVersion.c_str());
@@ -1772,6 +1783,15 @@ bool handlePacket(const XwValue *p, std::string &why)
     } else if (clipPacket(p)) {
         // done
     } else if (xwIsStr(type, "disconnect")) {
+        // The reason compared whole, as stock xpra compares it: only this
+        // one is followed at once by a connection again.  Every other ends
+        // the run, or after "a new client has connected" two viewers would
+        // take the session from each other for ever.
+        if (type->next && xwIsStr(type->next, "server upgrade")) {
+            upgradeSeen = true;
+            why = "the server's Xpra relay is being replaced (server upgrade)";
+            return false;
+        }
         why = "the server disconnected:";
         for (const XwValue *v = type->next; v; v = v->next)
             why += " " + str(v);
@@ -2025,7 +2045,8 @@ bool idleWait(int ms)
 
 // One connection, from hello to the end of it.  Returns 0 when the user
 // ended it, 1 when the server did, 2 when the connection was lost, 3 when
-// the server's hello showed a mistake on the command line.
+// the server's hello showed a mistake on the command line, 4 when the
+// server is being upgraded.
 int session(std::string &why)
 {
     helloDone = false;
@@ -2033,6 +2054,7 @@ int session(std::string &why)
     focusDirty = false;
     motionPending = false;
     serverApps = tightServer = listThisSession = startupDone = sharingForced = usageExit = false;
+    upgradeSeen = false;
     lastPingSent = lastEcho = nowMs();
     clipEnd();
     sendHello();
@@ -2120,6 +2142,8 @@ int session(std::string &why)
             }
             lastEcho = nowMs();          // anything from the server shows it is alive
             if (!handlePacket(p, why)) {
+                if (upgradeSeen)
+                    return 4;
                 if (!usageExit)
                     return 1;
                 XwBuf *b = conn.begin("disconnect");
@@ -2130,6 +2154,13 @@ int session(std::string &why)
             }
             if (nowMs() > until)
                 break;
+        }
+        // End of file counts once every whole packet read before it has
+        // been handled: a server that is being upgraded sends its last
+        // draws and then the disconnect packet that says so, and closes.
+        if (drained && conn.peerClosed) {
+            why = "the server closed the connection";
+            return 2;
         }
         // a choice made in the chooser since the server was last told
         sendSelection();
@@ -2177,7 +2208,8 @@ void usage()
           "  --jpeg                   let the server send lossy pictures (for slow links)\n"
           "  --show-desktop           show the session's desktop background window too\n"
           "  --no-clipboard           do not share the clipboard (CLIPBOARD, PRIMARY)\n"
-          "  --no-reconnect           exit when the connection is lost\n"
+          "  --no-reconnect           exit when the connection is lost or the server is\n"
+          "                           upgraded\n"
           "  -v, --verbose            say what is going on\n"
           "  --packets                name every packet received\n"
           "  --version\n",
@@ -2365,11 +2397,27 @@ int main(int argc, char **argv)
                 say("%s", why.c_str());
                 return 2;
             }
+            if (rc == 4) {
+                // The server is back at once, its applications with their
+                // numbers: the same hello again has the choice sent again
+                // (see AppModel::startSession), and the windows are made
+                // anew.  For a minute a connection that ends before its
+                // hello is tried again: through ssh one is made whether or
+                // not the far end finds the session's socket.
+                say("%s", why.c_str());
+                if (!reconnect)
+                    return 1;
+                upgradeUntil = nowMs() + 60000;
+                say("reconnecting");
+                if (!idleWait(100))
+                    return 0;
+                continue;
+            }
             if (was)
                 say("%s", why.c_str());
             else
                 say("no answer from an Xpra server at %s (%s)", target.c_str(), why.c_str());
-            if (rc == 1 || !reconnect || !was)
+            if (rc == 1 || !reconnect || (!was && nowMs() >= upgradeUntil))
                 return 1;
         }
         // lost, not ended: try again until it works or we are told to stop
