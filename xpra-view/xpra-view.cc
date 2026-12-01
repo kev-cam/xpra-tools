@@ -98,6 +98,7 @@ bool everConnected = false;             // a session has got as far as the serve
 // loading it again) or itself (xpra upgrade), and is back at once
 bool upgradeSeen = false;               // this session ended with it
 long long upgradeUntil = 0;             // nowMs() until which a connection that ends before its hello is tried again
+long long upgradeWindow = 60000;        // how long that is after the upgrade, in ms (XPRA_VIEW_TEST_UPGRADE_MS)
 bool vncSession = false;                // the server (the last one) shares a VNC desktop
 
 bool verbose = false;
@@ -2384,6 +2385,18 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     srandom((unsigned)(time(nullptr) ^ getpid()));
 
+    // For the test suite only (tests/run-tests, "upgrade_fake_expiry"): a
+    // shorter minute after "server upgrade", so that a test can see it end
+    // without waiting for it.  It can only be shortened.
+    if (const char *test = getenv("XPRA_VIEW_TEST_UPGRADE_MS")) {
+        long ms = atol(test);
+        if (ms > 0 && ms < upgradeWindow) {
+            upgradeWindow = ms;
+            say("XPRA_VIEW_TEST_UPGRADE_MS: connections that end before their hello are tried again for %ld ms "
+                "after an upgrade", ms);
+        }
+    }
+
     for (;;) {
         std::string err;
         if (!conn.open(target, sshCommand, remoteCommand, err)) {
@@ -2419,7 +2432,7 @@ int main(int argc, char **argv)
                 say("%s", why.c_str());
                 if (!reconnect)
                     return 1;
-                upgradeUntil = nowMs() + 60000;
+                upgradeUntil = nowMs() + upgradeWindow;
                 say("reconnecting");
                 if (!idleWait(100))
                     return 0;

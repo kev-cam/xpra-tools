@@ -3149,6 +3149,40 @@ def test_upgrade_fake_nohello(ctx):
         fake.close()
 
 
+def test_upgrade_fake_expiry(ctx):
+    """after "server upgrade" connections that end before their hello are tried again for a while, not for ever"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        # the minute made 3 s (a knob for the tests: it can only shorten it)
+        client = cli.attach(ctx.client, fake.target(), env={"XPRA_VIEW_TEST_UPGRADE_MS": "3000"})
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        conn.send("startup-complete")
+        conn.sync()
+        t0 = time.monotonic()
+        upgrade(conn)
+        # Every connection ends before its hello, as one through ssh does
+        # when the server never comes back: tried again every 2 s while the
+        # 3 s last, and then the client gives up, with 1.
+        tries = 0
+        while client.poll() is None and time.monotonic() - t0 < 10:
+            conn = fake.accept(0.5, hello=False)
+            if conn:
+                tries += 1
+                conn.close()
+        took = time.monotonic() - t0
+        expect(client.poll() is not None and client.returncode == 1,
+               "status %r %.1fs after the upgrade: %s" % (client.poll(), took, cli.client_log()[-400:]))
+        expect(tries >= 2 and took < 7, "%d connections after the upgrade, and the client gave up %.1fs after it: %s"
+               % (tries, took, cli.client_log()[-400:]))
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
 def test_upgrade_fake_burst(ctx):
     """"server upgrade" read in one go with draws before it and the end of file: handled, not taken for a lost connection"""
     upgrade_burst(ctx, "finish")
@@ -3655,7 +3689,7 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_apps_hello, test_apps_select, test_apps_instance, test_apps_hidden,
                 test_apps_usage, test_apps_startup, test_apps_selectors, test_list, test_apps, test_apps_minimised,
                 test_choose_fake, test_choose,
-                test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_burst,
+                test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_expiry, test_upgrade_fake_burst,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
@@ -3667,7 +3701,7 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",
         test_apps_startup: "tightvnc", test_apps_selectors: "tightvnc", test_apps_minimised: "stock",
         test_choose_fake: "tightvnc",
-        test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc",
+        test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc", test_upgrade_fake_expiry: "tightvnc",
         test_upgrade_fake_burst: "tightvnc", test_upgrade_fake_burst_close: "tightvnc",
         test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",
         test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
