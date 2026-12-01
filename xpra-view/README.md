@@ -154,7 +154,8 @@ server, against a TightVNC that lists its applications (they fail with
 "build the TightVNC tree first" when the TightVNC server found does not),
 and against one that does not, where xpra-view makes the applications
 itself: `$TIGHTVNC_OLD_XVNC`, or else the TightVNC server found if it is
-one (otherwise these are skipped). `list_fake` and the `apps_` tests drive
+one (otherwise these are skipped; one that can load its Xpra relay again
+always lists them). `list_fake` and the `apps_` tests drive
 a fake server that records what the client sends: TightVNC's list and the
 selection, patterns, reconnecting to a server started again, hidden
 windows, mistakes, and `--list`'s output and failures (one waits out the

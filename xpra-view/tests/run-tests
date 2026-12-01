@@ -22,7 +22,8 @@ every test if Xvfb, xdotool, xwd or xwininfo is missing.
 The TightVNC server is $TIGHTVNC_XVNC, or the one built in
 /usr/local/src/TightVNC, or an Xtightvnc on the PATH that knows -xpra.  The
 tests of --list and --app also run against a TightVNC without application
-support: $TIGHTVNC_OLD_XVNC, or else that server if it is one.
+support: $TIGHTVNC_OLD_XVNC, or else that server if it is one (a server
+that lists its applications, or that can reload its relay, is not one).
 """
 
 import fcntl
@@ -565,7 +566,9 @@ class TightServer(XDisplay):
 
 def knows_apps(path):
     """Whether a TightVNC Xvnc lists its applications: what it would say so
-    with is in the program."""
+    with is in the program.  In one that can load its Xpra relay again
+    (can_reload) it is in the relay instead, and such a server always
+    lists them."""
     try:
         with open(path, "rb") as f:
             return b"tightvnc.apps" in f.read()
@@ -595,7 +598,7 @@ class OldTightServer(TightServer):
                 raise Skip("TIGHTVNC_OLD_XVNC=%s is not a program" % path)
             return path
         path = TightServer.binary()
-        if knows_apps(path):
+        if knows_apps(path) or can_reload(path):
             raise Skip("%s lists its applications: set TIGHTVNC_OLD_XVNC to an Xvnc that does not" % path)
         return path
 
