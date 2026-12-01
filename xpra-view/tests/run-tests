@@ -4019,6 +4019,113 @@ def test_install(ctx):
     expect(not os.path.exists(stale), "make install put things in all the same")
 
 
+def test_install_tools(ctx):
+    """xpra-tools' make builds xpra-view and its make install puts it in with the scripts (a relative DESTDIR too; make -n copies nothing), uninstall takes it out; an xpra-view not built, or older than a source, stops install before anything, the dependency check too (smak -j as well), unless XPRA_VIEW=no, which clean honours too"""
+    need("make")
+    here = os.path.dirname(HERE)            # xpra-view/
+    top = os.path.dirname(here)             # xpra-tools/
+    if not os.access(os.path.join(here, "xpra-view"), os.X_OK):
+        raise Skip("xpra-view is not built here")
+    # A copy, times and all, of what the build and install look at (not the
+    # tests, nor xpra-view's objects): the tree itself is not touched.
+    tree = os.path.join(ctx.dir, "tree")
+    os.mkdir(tree)
+    shutil.copy2(os.path.join(top, "Makefile"), tree)
+    for d in ("bin", "lib", "share"):
+        shutil.copytree(os.path.join(top, d), os.path.join(tree, d), symlinks=True,
+                        ignore=shutil.ignore_patterns("tests"))
+    shutil.copytree(here, os.path.join(tree, "xpra-view"), symlinks=True, ignore=shutil.ignore_patterns("tests", "*.o"))
+    xv = os.path.join(tree, "xpra-view")
+    built = os.path.join(xv, "xpra-view")
+    newest = max(os.stat(os.path.join(xv, n)).st_mtime_ns for n in os.listdir(xv)) + 10 ** 9
+    os.utime(built, ns=(newest, newest))
+    where = ["PREFIX=/usr/local", "BINDIR=/usr/local/bin", "MANDIR=/usr/local/share/man/man1",
+             "APPSDIR=/usr/local/share/applications", "XPRATOOLS_PERL5DIR=/usr/local/share/perl5", "FORCE=1"]
+
+    def make(*args):
+        return subprocess.run(["make", "-C", tree] + list(args), capture_output=True, text=True, timeout=120)
+
+    def installed(dest):
+        return sorted(os.path.relpath(os.path.join(d, f), dest) for d, _, fs in os.walk(dest) for f in fs)
+
+    # xpra-view with the scripts, as built; make list says so; uninstall
+    # takes all of it out
+    dest = os.path.join(ctx.dir, "dest")
+    r = make("install", "DESTDIR=" + dest, *where)
+    expect(r.returncode == 0, "make install: " + (r.stdout + r.stderr)[-600:])
+    got = installed(dest)
+    for path in ("usr/local/bin/xpra-view", "usr/local/share/man/man1/xpra-view.1", "usr/local/bin/find-xpra",
+                 "usr/local/bin/show-x11", "usr/local/share/perl5/XpraPod/Registry.pm"):
+        expect(path in got, "make install did not put in %s: %r" % (path, got))
+    with open(built, "rb") as a, open(os.path.join(dest, "usr/local/bin/xpra-view"), "rb") as b:
+        expect(a.read() == b.read(), "the xpra-view that went in is not the one built")
+    r = make("-s", "list", *where)
+    expect("xpra-view/xpra-view → /usr/local/bin/xpra-view" in r.stdout, "make list: " + r.stdout[-400:])
+    r = make("-s", "uninstall", "DESTDIR=" + dest, *where)
+    expect(r.returncode == 0 and not installed(dest),
+           "make uninstall left %r: %s" % (installed(dest), (r.stdout + r.stderr)[-300:]))
+    # a relative DESTDIR, from the top directory as the scripts take it:
+    # xpra-view in the same place (not under xpra-view/), and out again
+    stage = os.path.join(tree, "stage")
+    r = make("install", "DESTDIR=stage", *where)
+    got = installed(stage)
+    expect(r.returncode == 0 and "usr/local/bin/xpra-view" in got and "usr/local/bin/find-xpra" in got
+           and not os.path.exists(os.path.join(xv, "stage")),
+           "make install DESTDIR=stage: %r %s" % (got, (r.stdout + r.stderr)[-300:]))
+    r = make("-s", "uninstall", "DESTDIR=stage", *where)
+    expect(not installed(stage), "make uninstall DESTDIR=stage left %r" % installed(stage))
+    # make -n install copies nothing (make runs a line with $(MAKE) in it
+    # even then)
+    dry = os.path.join(ctx.dir, "dry")
+    r = make("-n", "install", "DESTDIR=" + dry, *where)
+    expect(r.returncode == 0 and not os.path.exists(dry),
+           "make -n install copied %r: %s" % (installed(dry) if os.path.exists(dry) else [], r.stderr[-300:]))
+    # clean with XPRA_VIEW=no leaves xpra-view's build alone
+    make("clean", "XPRA_VIEW=no")
+    expect(os.path.exists(built), "make clean XPRA_VIEW=no took xpra-view's build away")
+
+    # A source newer than xpra-view (a git pull): install stops before
+    # anything goes in, and before the dependency check (whose prompt would
+    # be for nothing); with XPRA_VIEW=no the scripts go in, without it.
+    later = newest + 10 ** 10
+    os.utime(os.path.join(xv, "chooser.cc"), ns=(later, later))
+    stale = os.path.join(ctx.dir, "stale")
+    r = make("install", "DESTDIR=" + stale, *where)
+    expect(r.returncode != 0 and "chooser.cc has changed since xpra-view was built" in r.stderr,
+           "install with an old xpra-view: " + (r.stdout + r.stderr)[-400:])
+    expect(not os.path.exists(stale) or not installed(stale),
+           "an old xpra-view stopped install only after %r went in" % installed(stale))
+    expect("Perl interpreter" not in r.stdout, "an old xpra-view stopped install only after the dependency check")
+    expect("XPRA_VIEW=no" in r.stderr, "the stop does not say that XPRA_VIEW=no leaves xpra-view out: " + r.stderr[-300:])
+    # the same under smak -j, if smak is here (a failed line of a recipe does
+    # not stop the next under it)
+    if shutil.which("smak"):
+        r = subprocess.run(["smak", "-j4", "-C", tree, "install", "DESTDIR=" + stale] + where, capture_output=True,
+                           text=True, timeout=120, stdin=subprocess.DEVNULL)
+        out = r.stdout + r.stderr
+        expect(r.returncode != 0 and (not os.path.exists(stale) or not installed(stale))
+               and "Perl interpreter" not in out, "smak -j4 install with an old xpra-view: " + out[-400:])
+    alone = os.path.join(ctx.dir, "alone")
+    r = make("install", "DESTDIR=" + alone, "XPRA_VIEW=no", *where)
+    got = installed(alone)
+    expect(r.returncode == 0 and "usr/local/bin/find-xpra" in got and not any("xpra-view" in p for p in got),
+           "XPRA_VIEW=no with an old xpra-view: %r %s" % (got, (r.stdout + r.stderr)[-300:]))
+    # not built at all: the same
+    os.unlink(built)
+    r = make("install", "DESTDIR=" + stale, *where)
+    expect(r.returncode != 0 and "xpra-view is not built" in r.stderr and "XPRA_VIEW=no" in r.stderr
+           and (not os.path.exists(stale) or not installed(stale)),
+           "install with no xpra-view built: %r %s" % (installed(stale) if os.path.exists(stale) else [],
+                                                       (r.stdout + r.stderr)[-300:]))
+
+    # make, the default, builds xpra-view in its directory (with -n: what it
+    # would run, the link among it); with XPRA_VIEW=no, nothing
+    r = make("-n")
+    expect(r.returncode == 0 and "-o xpra-view xpra-view.o" in r.stdout, "make -n: " + (r.stdout + r.stderr)[-600:])
+    r = make("-n", "XPRA_VIEW=no")
+    expect(r.returncode == 0 and "-o xpra-view" not in r.stdout, "make -n XPRA_VIEW=no: " + (r.stdout + r.stderr)[-400:])
+
+
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
                 test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_clipboard_crossing,
                 test_clipboard_attach, test_no_clipboard,
@@ -4033,9 +4140,10 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
-                test_version, test_install]
+                test_version, test_install, test_install_tools]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
+        test_install_tools: "tightvnc",
         test_list_fake: "tightvnc", test_list_nohup: "tightvnc",
         test_apps_hello: "tightvnc", test_apps_select: "tightvnc",
         test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",

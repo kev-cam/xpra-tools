@@ -4,6 +4,9 @@
 #   smak check          run its tests (tests/run-tests)
 #   smak install        copy it and its manual page under $(PREFIX)
 #
+# xpra-tools' own make and make install, one directory up, do the first and
+# the last of these too, with its scripts.
+#
 # Needs a C++17 compiler and the headers of libX11, libXrender, libpng,
 # libjpeg and zlib (Debian: libx11-dev libxrender-dev libpng-dev
 # libjpeg-dev zlib1g-dev).  Plain make builds it as well.
@@ -62,7 +65,9 @@ check: xpra-view
 # as another user than the one who compiled.  A file it is built from that
 # has changed since (after a git pull, say) stops it, rather than the old
 # program going in; other files, an editor's among them, do not.
-install:
+# installable is that check alone: xpra-tools' make install makes it before
+# it copies anything.
+installable:
 	@test -x xpra-view || { echo "xpra-view is not built: run make (or smak) first" >&2; exit 1; }
 	@for f in $(SRCS) $(HDRS) Makefile; do \
 	    if [ "$$f" -nt xpra-view ]; then \
@@ -70,6 +75,8 @@ install:
 		exit 1; \
 	    fi; \
 	done
+
+install: installable
 	$(INSTALL) -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)
 	$(INSTALL) -m 755 xpra-view $(DESTDIR)$(BINDIR)/xpra-view
 	$(INSTALL) -m 644 xpra-view.1 $(DESTDIR)$(MANDIR)/xpra-view.1
@@ -87,4 +94,4 @@ clean:
 FORCE:
 	@:
 
-.PHONY: all check install uninstall clean FORCE
+.PHONY: all check installable install uninstall clean FORCE

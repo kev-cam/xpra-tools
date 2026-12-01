@@ -20,8 +20,11 @@ It attaches to
     smak check           # the tests, see below
     sudo make install    # /usr/local/bin/xpra-view and its manual page
 
-`make install` builds nothing, so it can run as root; after a `git pull` it
-stops until `make` has been run again, so that the old program cannot go in.
+xpra-tools' own `make` and `sudo make install`, one directory up, do the
+first and the last with the scripts (find-xpra and the rest). `make install`
+builds nothing, so it can run as root; after a `git pull` it stops until
+`make` has been run again, so that the old program cannot go in (from the
+top directory, before anything at all is copied).
 
 It needs a C++17 compiler and the headers of libX11, libXrender, libpng,
 libjpeg and zlib, and libbrotli if it is there. On Debian:

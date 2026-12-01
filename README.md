@@ -116,10 +116,15 @@ agent.set_mode("autonomous")
 
 `xpra-view/` is a small Xpra client of our own for X11, in C++ on plain
 Xlib: it shows the windows of a stock xpra session, or of TightVNC's
-`Xvnc -xpra`, without Python or GTK, and reconnects by itself. It builds
-and installs on its own (`cd xpra-view && make && sudo make install`); see
-`xpra-view/README.md`. It is GPL-2.0-or-later, like the two projects it
-shares code with.
+`Xvnc -xpra`, without Python or GTK, and reconnects by itself. The top
+directory's `make` builds it (by its own Makefile, in `xpra-view/`), and
+`sudo make install` installs it, with its manual page, along with the
+scripts (find-xpra and the rest); `make help` lists the rest, and
+`XPRA_VIEW=no` leaves it out where it cannot be compiled. `make install`
+builds nothing, so it can run as root, and stops before copying anything
+if xpra-view has not been built since a source changed. Its tests: `make
+-C xpra-view check`; see `xpra-view/README.md`. It is GPL-2.0-or-later,
+like the two projects it shares code with.
 
 ## License
 
