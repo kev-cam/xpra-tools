@@ -25,7 +25,8 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _xpra_view_has _row_actions _last_action_key
               _remembered_action _bump_usage _row_pids _row_forget
               _row_start _relay_running _row_viewers _disconnect_pids
-              _drop_session_ui);
+              _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
+              _machine_ip);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -627,6 +628,41 @@ for my $c (
     check('hangs: unknown', _xpra_view_has('--list'), undef);
     check('hangs: given up within 7 s', (time - $t0 <= 7 ? 1 : 0), 1);
     check('hangs: killed', (`pgrep -f '^sleep 60\$' -P $$` eq '' ? 1 : 0), 1);
+}
+
+# --- the address a host is reached at (net-mgr lists several) -----------------
+{
+    check('ip4: an address', _ip4_int('192.168.223.117'), 0xc0a8df75);
+    check('ip4: not one', _ip4_int('192.168.300.1'), undef);
+    my $nets = _parse_nets(
+        "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n",
+        "2: enp4s0    inet 192.168.223.117/24 brd 192.168.223.255 scope global enp4s0\n",
+        "3: wlo1    inet 192.168.15.135/24 brd 192.168.15.255 scope global dynamic wlo1\n");
+    check('nets: ip -o -4 addr, loopback left out', scalar(@$nets), 2);
+    check('nets: 192.168.223.0/24', join(',', @{ $nets->[0] }), join(',', 0xc0a8df00, 0xffffff00));
+    my $bsd = _parse_nets("\tinet 10.1.2.3 netmask 0xffff0000 broadcast 10.1.255.255\n",
+                          "        inet 172.16.5.4  netmask 255.255.255.0  broadcast 172.16.5.255\n",
+                          "          inet addr:10.9.8.7  Bcast:10.9.8.255  Mask:255.255.255.0\n");
+    check('nets: ifconfig, three ways', join(' ', map { sprintf '%08x/%08x', @$_ } @$bsd),
+          '0a010000/ffff0000 ac100500/ffffff00 0a090800/ffffff00');
+    check('on a local net', _on_local_net('192.168.15.104', $nets), 1);
+    check('not on a local net', _on_local_net('192.168.0.99', $nets), 0);
+    # nas3 as net-mgr lists it, seen from clevo-lx: its first interface
+    # has 192.168.0.99 (which does not answer from there) besides
+    # 192.168.223.221.
+    my $nas3 = [['192.168.0.99', '192.168.223.221'], ['192.168.223.220'], ['192.168.15.104']];
+    check('pick: the first address on a local net', _pick_ssh_ip($nas3, $nets), '192.168.223.221');
+    check('pick: none on a local net: as before', _pick_ssh_ip($nas3, []), '192.168.0.99');
+    check('pick: an interface without addresses passed over',
+          _pick_ssh_ip([[], ['10.0.0.5', '10.0.0.7']], []), '10.0.0.5');
+    check('pick: no address', _pick_ssh_ip([[], []], $nets), undef);
+    # clevo-lx as net-mgr lists it: an address it no longer has first.
+    my $clevo = [['192.168.223.128'], ['192.168.223.250'], ['192.168.223.117'], ['192.168.15.230']];
+    check('machine: this one, by an address of ours',
+          join(' ', _machine_ip($clevo, { '192.168.223.117' => 1, '192.168.15.135' => 1 }, $nets)),
+          '192.168.223.117 1');
+    check('machine: another, at an address it can be reached at',
+          join(' ', _machine_ip($nas3, { '192.168.223.117' => 1 }, $nets)), '192.168.223.221 0');
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;

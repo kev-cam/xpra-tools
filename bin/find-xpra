@@ -624,6 +624,95 @@ sub _local_ips_set {
     return \%ips;
 }
 
+# An IPv4 address as an integer, undef if it is not one.
+sub _ip4_int {
+    my ($ip) = @_;
+    return undef unless defined $ip && $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/
+        && $1 < 256 && $2 < 256 && $3 < 256 && $4 < 256;
+    return ($1 << 24) | ($2 << 16) | ($3 << 8) | $4;
+}
+
+# The IPv4 networks in lines of `ip -o -4 addr show` (192.168.1.5/24) or
+# of ifconfig (netmask 255.255.255.0, netmask 0xffffff00, Mask:...), as
+# [network, mask] pairs of integers.  Loopback is left out.
+sub _parse_nets {
+    my @nets;
+    for (@_) {
+        my ($ip, $mask);
+        if (m{\binet\s+([\d.]+)/(\d+)\b}) {
+            my ($a, $bits) = ($1, $2);
+            ($ip, $mask) = ($a, $bits ? (0xffffffff << (32 - $bits)) & 0xffffffff : 0)
+                if $bits <= 32;
+        } elsif (/\binet\s+(?:addr:\s*)?([\d.]+).*?\b(?:netmask|Mask:)\s*(0x[\da-f]+|[\d.]+)/i) {
+            my ($a, $m) = ($1, $2);
+            ($ip, $mask) = ($a, $m =~ /^0x/i ? hex($m) : _ip4_int($m));
+        }
+        my $n = _ip4_int($ip);
+        next unless defined $n && defined $mask && ($n >> 24) != 127;
+        push @nets, [$n & $mask, $mask];
+    }
+    return \@nets;
+}
+
+# The networks this machine is on (_parse_nets): from `ip` (Linux), else
+# ifconfig (BSD, macOS, older Linux).
+sub _local_nets {
+    my @lines;
+    if (open my $h, '-|', 'ip', '-o', '-4', 'addr', 'show') {
+        @lines = <$h>;
+        close $h;
+    }
+    if (!@lines && open my $h, '-|', 'ifconfig') {
+        @lines = <$h>;
+        close $h;
+    }
+    return _parse_nets(@lines);
+}
+
+# Is $ip on one of the networks $nets (_parse_nets)?
+sub _on_local_net {
+    my ($ip, $nets) = @_;
+    my $n = _ip4_int($ip);
+    return 0 unless defined $n;
+    for my $net (@$nets) {
+        return 1 if ($n & $net->[1]) == $net->[0];
+    }
+    return 0;
+}
+
+# Of a machine's addresses, the one to ssh to.  $ssh_ips holds a list per
+# interface that answers on port 22, in net-mgr's order, each sorted.  The
+# first on a network this machine is on wins: net-mgr may list first an
+# address that cannot be reached from here (nas3's 192.168.0.99, from
+# clevo-lx), and the probe of the host would then fail, leaving its rows
+# without their kinds (a VNC desktop shown as a plain X display, without
+# Attach).  Else, as before, the lowest address of the first interface
+# that has any.
+sub _pick_ssh_ip {
+    my ($ssh_ips, $nets) = @_;
+    for my $ips (@$ssh_ips) {
+        for my $ip (@$ips) {
+            return $ip if _on_local_net($ip, $nets);
+        }
+    }
+    for my $ips (@$ssh_ips) {
+        return $ips->[0] if @$ips;
+    }
+    return undef;
+}
+
+# The address a machine net-mgr lists is reached at ($ssh_ips as for
+# _pick_ssh_ip), and whether it is this machine: it is if any of its
+# addresses is one of ours (%$local_ip), and then that address is the one.
+# (net-mgr may list first an address this machine no longer has: the probe
+# would ssh to whatever has it now, instead of looking here.)
+sub _machine_ip {
+    my ($ssh_ips, $local_ip, $nets) = @_;
+    my ($own) = grep { $local_ip->{$_} } map { @$_ } @$ssh_ips;
+    return ($own, 1) if defined $own;
+    return (_pick_ssh_ip($ssh_ips, $nets), 0);
+}
+
 sub _default_src_ip {
     # The IP we'd use to reach the outside world.  On Linux, ask `ip
     # route get`.  Otherwise, fall back to the first non-loopback IPv4
@@ -714,11 +803,14 @@ for my $p (@$svc_ports) {
 # ip / ifconfig / ipconfig in turn so this works on Linux, BSD/macOS
 # and Cygwin alike.
 my %local_ip = %{ _local_ips_set() };
+# The networks this machine is on, to ssh to a host at an address it can
+# reach (_pick_ssh_ip).
+my $local_nets = _local_nets();
 
 my @candidates;
 for my $m (@$machines) {
     next unless $m->{online};
-    my $best_ip;
+    my @ssh_ips;        # an entry per interface that answers on port 22
     my ($x_n, $vnc_n, $nm_n) = (0, 0, 0);
     for my $mac (@{ $macs_of{$m->{id}} || [] }) {
         for my $p (@{ $svc_for{$mac} || [] }) {
@@ -728,11 +820,12 @@ for my $m (@$machines) {
         }
         next if $ap_mac{$mac};
         next unless $ssh_mac{$mac};
-        ($best_ip) = sort @{ $ip_for{$mac} || [] } unless defined $best_ip;
+        push @ssh_ips, [ sort @{ $ip_for{$mac} || [] } ];
     }
+    my ($best_ip, $is_local) = _machine_ip(\@ssh_ips, \%local_ip, $local_nets);
     next unless defined $best_ip;
     push @candidates, { name => $m->{primary_name} // $best_ip, ip => $best_ip,
-                        local => $local_ip{$best_ip} ? 1 : 0,
+                        local => $is_local,
                         x => $x_n, vnc => $vnc_n, nm => $nm_n };
 }
 # The net-mgr host itself isn't in its own inventory — add it explicitly,
