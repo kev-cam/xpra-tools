@@ -2061,22 +2061,36 @@ int session(std::string &why)
 
     int xfd = ConnectionNumber(dpy);
     bool drained = true;        // no whole packet read and left for later
+    // A write that fails does not end the session at once either: what has
+    // been read is handled first, as at the end of the connection.  Through
+    // ssh the far end can go as soon as the server's side ends (xpra _proxy
+    // does), with "server upgrade" among the packets read and the answers
+    // to the draws before it still to be written.  Nothing is written after
+    // the failure; what is queued is dropped.
+    std::string writeErr;
+    long long writeFailedAt = 0;
+    auto flushOut = [&] {
+        std::string err;
+        if (writeErr.empty() && !conn.flush(err)) {
+            writeErr = err;
+            writeFailedAt = nowMs();
+        }
+        if (!writeErr.empty())
+            conn.discardOutput();
+    };
     for (;;) {
         std::string err;
         // what was asked of either side goes out before waiting
         flushMotion();
         sendFocus();
-        if (!conn.flush(err)) {
-            why = err;
-            return 2;
-        }
+        flushOut();
         XFlush(dpy);
 
         if (quitRequested || chooser.closed()) {
             XwBuf *b = conn.begin("disconnect");
             xwPutStr(b, "client exit");
             conn.send();
-            conn.flush(err);
+            flushOut();
             why = quitRequested ? "interrupted" : "the chooser was closed";
             return 0;
         }
@@ -2087,10 +2101,7 @@ int session(std::string &why)
             xwPutInt(b, now);
             conn.send();
             lastPingSent = now;
-            if (!conn.flush(err)) {
-                why = err;
-                return 2;
-            }
+            flushOut();
         }
         if (now - lastEcho > 60000 && now - lastPingSent < 60000 && helloDone) {
             why = "no answer from the server for a minute";
@@ -2122,10 +2133,7 @@ int session(std::string &why)
             handleXEvent(ev);
         }
 
-        if (!conn.readSome(err)) {
-            why = err;
-            return 2;
-        }
+        conn.readSome();
         // a slice of what has arrived, so that neither side starves the other
         long long until = nowMs() + 30;
         drained = false;
@@ -2149,17 +2157,21 @@ int session(std::string &why)
                 XwBuf *b = conn.begin("disconnect");
                 xwPutStr(b, "client exit");
                 conn.send();
-                conn.flush(err);
+                flushOut();
                 return 3;
             }
             if (nowMs() > until)
                 break;
         }
-        // End of file counts once every whole packet read before it has
-        // been handled: a server that is being upgraded sends its last
-        // draws and then the disconnect packet that says so, and closes.
-        if (drained && conn.peerClosed) {
-            why = "the server closed the connection";
+        // The end of the connection counts once every whole packet read
+        // before it has been handled: a server that is being upgraded sends
+        // its last draws and then the disconnect packet that says so, and
+        // closes.  After a failed write the end is waited for too, but 2 s
+        // at most: nothing reaches the server any more.
+        if (drained && (conn.peerClosed || (!writeErr.empty() && nowMs() - writeFailedAt > 2000))) {
+            why = !writeErr.empty() ? writeErr
+                : !conn.endErr.empty() ? conn.endErr
+                : "the server closed the connection";
             return 2;
         }
         // a choice made in the chooser since the server was last told

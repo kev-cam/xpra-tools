@@ -115,6 +115,7 @@ void Conn::close()
     out.clear();
     in_pos = out_pos = 0;
     peerClosed = false;
+    endErr.clear();
     for (int i = 0; i < XW_MAX_CHUNKS; i++) {
         haveChunk[i] = false;
         chunk[i].clear();
@@ -414,11 +415,11 @@ bool Conn::open(const std::string &target, const std::string &ssh_command,
     return true;
 }
 
-bool Conn::readSome(std::string &err)
+void Conn::readSome()
 {
-    // nothing comes after end of file; what came before it is still there
+    // nothing comes after the end; what came before it is still there
     if (peerClosed)
-        return true;
+        return;
     size_t got = 0;
     // what has been taken is dropped before more is added
     if (in_pos > 0 && in_pos == in.size()) {
@@ -453,10 +454,14 @@ bool Conn::readSome(std::string &err)
             continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK)
             break;
-        err = std::string("read: ") + strerror(errno);
-        return false;
+        // An end too, with what came before it still to be handled: a far
+        // end that closes with what it was sent unread resets the
+        // connection, and the packets before the reset can come in the
+        // same call.
+        peerClosed = true;
+        endErr = std::string("read: ") + strerror(errno);
+        break;
     }
-    return true;
 }
 
 bool Conn::flush(std::string &err)

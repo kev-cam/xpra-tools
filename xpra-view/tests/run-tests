@@ -1404,7 +1404,8 @@ class FakeConnection:
         self.closed = self.closing = False
         self.pings = 0
         self.cond = threading.Condition()
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def _read(self):
         buf, chunks = b"", {}
@@ -1493,6 +1494,21 @@ class FakeConnection:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        self.sock.close()
+
+    def reset(self):
+        """End the connection with a reset and no end of file, as a close
+        does with what the client sent left unread: the client reads what
+        came before it, and then its read fails (ECONNRESET)."""
+        self.closing = True
+        # The reader stops first (a shutdown for reading sends nothing): a
+        # close while it waits on the socket would wait for it.
+        try:
+            self.sock.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+        self.reader.join(10)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         self.sock.close()
 
 
@@ -1867,9 +1883,10 @@ def list_rows(out):
     return [dict(zip(COLUMNS, line.split("\t"))) for line in out.splitlines() if line and not line.startswith("#")]
 
 
-def serve_list(hello=None, packets=(), keep=0.5):
+def serve_list(hello=None, packets=(), keep=0.5, reset=False):
     """A fake server for one --list: it answers the request with this hello
-    (and nothing if hello is None), or with these packets.  Returns the
+    (and nothing if hello is None), or with these packets, and closes the
+    connection keep seconds later (with reset, resets it).  Returns the
     server, and a dictionary that gets the request ("request")."""
     fake = FakeServer(hello=hello or {})
     got = {}
@@ -1884,7 +1901,10 @@ def serve_list(hello=None, packets=(), keep=0.5):
             for p in packets:
                 conn.send(*p)
             time.sleep(keep)
-            conn.close()
+            if reset:
+                conn.reset()
+            else:
+                conn.close()
 
     threading.Thread(target=run, daemon=True).start()
     return fake, got
@@ -1991,6 +2011,12 @@ def test_list_fake(ctx):
         status, out, err = run_list(ctx, fake.target())
         fake.close()
         expect(status == 1 and said in err and not out, "%r: status %d, %r, %r" % (said, status, out, err))
+    for reset, said in ((False, "(the server closed the connection)"), (True, "(read: Connection reset by peer)")):
+        fake, got = serve_list(None, reset=reset)
+        status, out, err = run_list(ctx, fake.target())
+        fake.close()
+        expect(status == 1 and "closed the connection without an answer " + said in err and not out,
+               "%s with no answer: status %d, %r, %r" % ("reset" if reset else "closed", status, out, err))
     closed = free_port()
     status, out, err = run_list(ctx, "tcp://127.0.0.1:%d/" % closed)
     expect(status == 1 and "refused" in err.lower(), "no server: status %d, %r" % (status, err))
@@ -3125,6 +3151,33 @@ def test_upgrade_fake_nohello(ctx):
 
 def test_upgrade_fake_burst(ctx):
     """"server upgrade" read in one go with draws before it and the end of file: handled, not taken for a lost connection"""
+    upgrade_burst(ctx, "finish")
+
+
+def test_upgrade_fake_burst_close(ctx):
+    """the same, the server's end then closed: handled though the client's writes fail (EPIPE) meanwhile"""
+    upgrade_burst(ctx, "close")
+
+
+def test_upgrade_fake_burst_reset(ctx):
+    """the same, ended by a reset instead: handled though the client's read fails (ECONNRESET) right after the packets"""
+    upgrade_burst(ctx, "reset")
+
+
+def upgrade_burst(ctx, end):
+    """"server upgrade" read in one go with draws before it and the end of the
+    connection, which the server makes in one of three ways (end):
+      finish  as TightVNC's Xvnc does: end of file, and what the client
+              still sends read until it closes too (FakeConnection.finish);
+      close   end of file, and then the server's end closed with nothing
+              unread: the client's first write after it is refused (a
+              reset), and the next fails (EPIPE), as through ssh once the
+              far end has gone (xpra _proxy goes at the server's end of
+              file, and ssh with it);
+      reset   a reset and no end of file: the client's read fails
+              (ECONNRESET) in the same call as the packets.
+    Every whole packet read before the end is handled first: "server
+    upgrade", and back at once, not a lost connection tried again in 2 s."""
     if ctx.kind != "tightvnc":
         raise Skip("needs no server: run once")
     cli = ctx.display()
@@ -3162,28 +3215,30 @@ def test_upgrade_fake_burst(ctx):
             warm.append(draw(seq, seq * rows % side, rows, strip))
         conn.send_raw(b"".join(warm))
         conn.sync()
-        # What fifty compressed pictures cost the client, sent while it runs:
-        # the time it is allowed to connect again includes it.
+        # What a hundred compressed pictures cost the client, sent while it
+        # runs: the time it is allowed to connect again includes it.
         t0 = time.monotonic()
-        conn.send_raw(b"".join(slow_draws(seq, 50)))
-        seq += 50
+        conn.send_raw(b"".join(slow_draws(seq, 100)))
+        seq += 100
         conn.sync()
         cost = time.monotonic() - t0
-        # The last megabyte of draws, the packet and the end of file reach the
+        # The last megabyte of draws, the packet and the end reach the
         # client's socket together while it is stopped, as what a server had
         # queued when it is upgraded reaches it over a link whose buffers hold
         # megabytes; woken, it reads them in one go.  Exactly four reads of
         # 256 KB: the client reads on after a read that is not short, so it
-        # reads the end of file in the same call as the packets.  The
-        # megabyte starts with the fifty compressed pictures, which take the
-        # client several turns of its loop (30 ms of packets a turn) to draw,
-        # so that the end of file is known while packets are still to be
-        # handled.  (Uncompressed, 8 MB of draws take less than one turn.)
-        # The last draw's pixels have bytes to spare, which a client ignores,
-        # to make the length.
+        # reads the end (end of file, or the reset) in the same call as the
+        # packets.  The megabyte starts with the hundred compressed pictures,
+        # which take the client several turns of its loop (30 ms of packets a
+        # turn) to draw, so that the end is known while packets are still to
+        # be handled, and the client writes its answers to the draws in
+        # between: after a close, the write at the start of its third turn
+        # fails.  (Uncompressed, 8 MB of draws take less than one turn.)  The
+        # last draw's pixels have bytes to spare, which a client ignores, to
+        # make the length.
         last = FakeServer.frame(rencode(["disconnect", "server upgrade"]))
-        tail = slow_draws(seq, 50)
-        seq += 50
+        tail = slow_draws(seq, 100)
+        seq += 100
         while 4 * chunk - len(last) - sum(map(len, tail)) > 2 * strip:
             seq += 1
             tail.append(draw(seq, seq * rows % side, rows, strip))
@@ -3200,29 +3255,104 @@ def test_upgrade_fake_burst(ctx):
         def unsent():
             """what the client's end has not acknowledged, the end of file included"""
             return struct.unpack("i", fcntl.ioctl(conn.sock.fileno(), termios.TIOCOUTQ, b"\0" * 4))[0]
+
+        def unread():
+            """what the client has sent that is not read here yet"""
+            return struct.unpack("i", fcntl.ioctl(conn.sock.fileno(), termios.FIONREAD, b"\0" * 4))[0]
         os.kill(client.pid, signal.SIGSTOP)
         try:
             try:
                 conn.send_raw(burst)
             except socket.timeout:
                 raise AssertionError("1 MB did not fit in the connection's buffers while the client was stopped")
-            conn.finish()
-            arrived = wait_for(lambda: unsent() == 0, 5, 0.02)
+            if end != "reset":
+                conn.finish()
+            expect(wait_for(lambda: unsent() == 0, 5, 0.02),
+                   "the burst did not all reach the stopped client's socket: %d bytes left" % unsent())
+            if end == "close":
+                # with anything unread, the close would be a reset
+                expect(wait_for(lambda: unread() == 0, 5, 0.02), "what the client sent is not all read")
+                conn.close()
+            elif end == "reset":
+                conn.reset()
         finally:
             os.kill(client.pid, signal.SIGCONT)
         t0 = time.monotonic()
-        expect(arrived, "the burst did not all reach the stopped client's socket: %d bytes left" % unsent())
         again = fake.accept(5)
         took = time.monotonic() - t0
         log = cli.client_log()
-        expect("server upgrade" in log and "the server closed the connection" not in log,
-               "the end of file was taken first: " + log[-400:])
+        expect("server upgrade" in log and not re.search("the server closed the connection|write: |read: ", log),
+               "the end of the connection was taken first: " + log[-400:])
         expect(again, "the client did not connect again: " + log[-400:])
         expect(took < 1.0 + cost, "the client connected again %.1fs after it woke, not at once (%.1fs of it to draw)"
                % (took, cost))
+        if end == "reset":
+            # A reset with no packet before it is a lost connection, and
+            # says it was a reset.
+            again.send("startup-complete")
+            again.sync()
+            n = len(cli.client_log())
+            again.reset()
+            expect(wait_for(lambda: "trying again" in cli.client_log()[n:], 5),
+                   "the client did not take the reset for a lost connection: " + cli.client_log()[n:][-400:])
+            expect("read: Connection reset by peer" in cli.client_log()[n:],
+                   "the client did not say the connection was reset: " + cli.client_log()[n:][-400:])
     finally:
         stop(cli.client)
         fake.close()
+
+
+def test_write_fails(ctx):
+    """a write that fails ends the session 2 s later, though the server still sends: nothing reaches it any more"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    # On a unix socket, the server's end shut for reading fails what the
+    # client writes at once (EPIPE), while what the server sends still
+    # comes.  Directly in /tmp, whatever TMPDIR says: a socket's path has
+    # room for 107 bytes.
+    where, conn = None, None
+    lsock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with steady():
+            where = tempfile.mkdtemp(prefix="xv-sock-", dir="/tmp")
+        path = os.path.join(where, "s")
+        lsock.bind(path)
+        lsock.listen(1)
+        lsock.settimeout(10)
+        client = cli.attach(ctx.client, "socket://" + path)
+        try:
+            conn = FakeConnection(lsock.accept()[0])
+        except socket.timeout:
+            raise AssertionError("the client did not connect: " + cli.client_log()[-300:])
+        expect(conn.wait("hello", 10), "the client sent no hello: " + cli.client_log()[-300:])
+        conn.send("hello", dict(FakeServer.HELLO, **TIGHT_HELLO))
+        conn.send("new-window", 1, 10, 10, 100, 100, {"title": "unanswered"}, {})
+        conn.send("startup-complete")
+        cli.window("unanswered", 10)
+        conn.sync()
+        n = len(cli.client_log())
+        conn.sock.shutdown(socket.SHUT_RD)
+        # a draw every quarter of a second, each answered: the first answer fails
+        t0 = time.monotonic()
+        seq = 0
+        while time.monotonic() - t0 < 6 and "trying again" not in cli.client_log()[n:]:
+            seq += 1
+            conn.send("draw", 1, 0, 0, 100, 100, "rgb24", bytes([seq & 255]) * 30000, seq, 300, {})
+            time.sleep(0.25)
+        took = time.monotonic() - t0
+        log = cli.client_log()[n:]
+        expect("trying again" in log, "the session went on after its writes failed: " + log[-400:])
+        expect("write: Broken pipe" in log, "the client did not say its write failed: " + log[-400:])
+        expect(took < 4.5, "the session ended %.1fs after its writes began to fail, not 2" % took)
+        expect(client.poll() is None, "the client exited: " + log[-400:])
+    finally:
+        stop(cli.client)
+        if conn:
+            conn.close()
+        lsock.close()
+        if where:
+            shutil.rmtree(where, ignore_errors=True)
 
 
 def test_upgrade_no_reconnect(ctx):
@@ -3525,7 +3655,9 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_apps_hello, test_apps_select, test_apps_instance, test_apps_hidden,
                 test_apps_usage, test_apps_startup, test_apps_selectors, test_list, test_apps, test_apps_minimised,
                 test_choose_fake, test_choose,
-                test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_burst, test_upgrade_no_reconnect,
+                test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_burst,
+                test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
+                test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
                 test_version, test_install]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
@@ -3535,7 +3667,9 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",
         test_apps_startup: "tightvnc", test_apps_selectors: "tightvnc", test_apps_minimised: "stock",
         test_choose_fake: "tightvnc",
-        test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc", test_upgrade_fake_burst: "tightvnc",
+        test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc",
+        test_upgrade_fake_burst: "tightvnc", test_upgrade_fake_burst_close: "tightvnc",
+        test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",
         test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
         test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc"}
 # Tests run on other kinds of server than SERVERS: an old TightVNC as well,

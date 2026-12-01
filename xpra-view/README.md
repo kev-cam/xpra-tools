@@ -185,14 +185,19 @@ closing it (exit status 0), greyed rows while the connection is down, and
 closing it while the client waits between two tries, or for a TCP
 connection that is never answered.
 
-`upgrade_fake`, `upgrade_fake_nohello`, `upgrade_fake_burst` and
+`upgrade_fake`, `upgrade_fake_nohello`, `upgrade_fake_burst`,
+`upgrade_fake_burst_close`, `upgrade_fake_burst_reset` and
 `upgrade_no_reconnect` drive a fake server that says "server upgrade": the
 client must be back within a second with the same hello and the same choice
 (and exit on any other reason), try again for a minute when a connection
 then ends before its hello (as one through ssh can), handle the packet when
 it is read in one go with draws and the end of the connection (the client
 is stopped while they arrive, and the draws take it several turns of its
-loop), and exit with `--no-reconnect`. `reload`,
+loop), also when the server's end is then closed, so that the client's
+writes fail meanwhile, or reset, so that its read fails right after the
+packets, and exit with `--no-reconnect`. `write_fails` fails the client's
+writes while the server goes on sending (a unix socket shut for reading at
+the server's end): the session must end 2 s later. `reload`,
 `reload_choose`, `reload_ssh` and `reload_clipboard` have a TightVNC server
 load its Xpra relay again (SIGUSR2) under a client with `--app`, with
 `--choose`, through `ssh://` (with socat), and with something copied on
