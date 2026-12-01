@@ -89,6 +89,11 @@ class, its title, how many windows it has), ticked at first where an
 
 A click, or Space, ticks or unticks a row, and the application's windows
 come or go at once; the keys move from row to row, and a long list scrolls.
+Its two buttons (or the keys `+` and `-`, and Ctrl with the wheel; `0` for
+100%) draw it larger and smaller, from 50% to 300%. 100% follows the
+desktop's Xft.dpi, as GTK, Qt and Tk do: 26-pixel text where that is 192,
+a desktop set to twice the size. The size last chosen is kept in
+`~/.config/xpra-view/chooser` for the next one.
 Against TightVNC the server is told; elsewhere xpra-view hides the windows
 itself, and one shown again comes back as it was, icon and all. The rows
 are greyed while the connection is down, and the window is still drawn and
@@ -184,7 +189,20 @@ wheel), titles in every script and none (a title that changes changes the
 row's pixels, in ASCII and in Cyrillic), ticks by click and by key,
 closing it (exit status 0), greyed rows while the connection is down, and
 closing it while the client waits between two tries, or for a TCP
-connection that is never answered.
+connection that is never answered. `choose_zoom` zooms it in and out with
+the keys, the buttons and Ctrl with the wheel, and measures what that
+does: rows twice as high, and their text, check boxes and tick marks twice
+as large, at 200%; the window as large as at first back at 100%, even
+after + - + at once (not taken for sizing by hand), and left as it is once
+it is sized by hand, where its bottom line then stops short of the
+buttons; 50% the smallest, its button grey; 0 on a French keyboard, where
+0 is shifted; the size kept for the next chooser (the nearest it has for
+one it has not, 100% for one it cannot read, kept too in an
+XDG_CONFIG_HOME not made yet); 26 pixels at 100% on a desktop of Xft.dpi
+192, where of 1000 applications it lists the 780 that X's coordinates can
+place (885 at 90%); and at Xft.dpi 120, a zoom out that skips a size whose
+font would be wider. The tests' displays have X resources of their own,
+none, so that those of the one who runs them are not read.
 
 `upgrade_fake`, `upgrade_fake_nohello`, `upgrade_fake_expiry`,
 `upgrade_fake_burst`, `upgrade_fake_burst_close`, `upgrade_fake_burst_reset`

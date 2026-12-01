@@ -389,7 +389,7 @@ class ClientDisplay(XDisplay):
            ("openbox", "--sm-disable"), ("xfwm4", "--sm-client-disable", "--compositor=off"), ("twm",))
 
     def __init__(self, workdir, wm=False):
-        need("Xvfb", "xdotool", "xwd", "xwininfo")
+        need("Xvfb", "xdotool", "xwd", "xwininfo", "xprop")
         self.wm_cmd = None
         if wm:
             self.wm_cmd = next((list(c) for c in self.WMS if shutil.which(c[0])), None)
@@ -420,6 +420,12 @@ class ClientDisplay(XDisplay):
 
         expect(wait_for(ready, 10) and holds(self.proc, self.n),
                "Xvfb :%d did not start (see %s)" % (self.n, self.xvfb_log.name))
+        # X resources of its own, none: where the root has none, Xlib reads
+        # those of the one who runs the tests (~/.Xdefaults: an Xft.dpi there
+        # sizes the chooser), and ~/.Xdefaults-HOST unless XENVIRONMENT names
+        # another file (env())
+        subprocess.run(["xprop", "-root", "-f", "RESOURCE_MANAGER", "8s", "-set", "RESOURCE_MANAGER", "! run-tests\n"],
+                       env=self.env(), check=True, capture_output=True, timeout=20)
         if self.wm_cmd:
             with steady():
                 self.wm = subprocess.Popen(self.wm_cmd, env=self.env(), stdin=subprocess.DEVNULL,
@@ -429,7 +435,11 @@ class ClientDisplay(XDisplay):
             expect(self.wm.poll() is None, "%s does not start" % self.wm_cmd[0])
 
     def env(self):
-        e = dict(os.environ, DISPLAY=":%d" % self.n)
+        # A configuration of its own: what the chooser keeps (its size) is
+        # the test's, and none kept by the one who runs the tests is read;
+        # nor X resources of theirs (start()).
+        e = dict(os.environ, DISPLAY=":%d" % self.n, XDG_CONFIG_HOME=os.path.join(self.dir, "config"),
+                 XENVIRONMENT=os.devnull)
         e.pop("XAUTHORITY", None)
         e.pop("WAYLAND_DISPLAY", None)
         return e
@@ -2746,15 +2756,28 @@ def open_chooser(cli, target, x=1500, y=900):
     return top
 
 
+def children(cli, window):
+    """A window's children: [(window, its name or None)]."""
+    found = []
+    for line in cli.output("xwininfo", "-id", str(window), "-children").splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("0x"):
+            found.append((int(parts[0], 16), line.split('"')[1] if '"' in line else None))
+    return found
+
+
+def chooser_view(cli, top):
+    """The part of the chooser that shows rows: its child with no name (the
+    zoom buttons have names)."""
+    return next(w for w, name in children(cli, top) if name is None)
+
+
 def chooser_rows(cli, top):
     """The chooser's rows: {selector: window}, each row a window named by
-    the selector of its application."""
-    rows = {}
-    for line in cli.output("xwininfo", "-id", str(top), "-tree").splitlines():
-        parts = line.split()
-        if parts and parts[0].startswith("0x") and '"' in line:
-            rows[line.split('"')[1]] = int(parts[0], 16)
-    return rows
+    the selector of its application, in the list that the part showing rows
+    holds."""
+    lists = children(cli, chooser_view(cli, top))
+    return {name: w for w, name in children(cli, lists[0][0]) if name is not None} if lists else {}
 
 
 def wait_rows(cli, top, selectors, seconds=10):
@@ -2769,13 +2792,14 @@ def click_row(cli, top, row):
     cli.xdo("click", 1)
 
 
-def is_ticked(cli, row):
-    """Whether a row's check box (11 pixels, 8 from the left, in the middle)
-    has a mark in it: anything inside the box other than the background."""
+def is_ticked(cli, row, box=11, margin=8):
+    """Whether a row's check box (11 pixels, 8 from the left, in the middle,
+    at 100% on a desktop with no Xft.dpi) has a mark in it: anything inside
+    the box other than the background."""
     w, h, px = xwd(cli.env(), row)
-    by = (h - 11) // 2
+    by = (h - box) // 2
     return any(px[((by + y) * w + x) * 4:((by + y) * w + x) * 4 + 3] != px[0:3]
-               for y in range(1, 10) for x in range(9, 18))
+               for y in range(1, box - 1) for x in range(margin + 1, margin + box - 1))
 
 
 def is_black(cli, row):
@@ -2785,11 +2809,8 @@ def is_black(cli, row):
 
 
 def is_visible(cli, top, row):
-    """Whether a row is wholly in the part of the chooser that shows rows
-    (its first child)."""
-    view = next(int(l.split()[0], 16) for l in cli.output("xwininfo", "-id", str(top), "-children").splitlines()
-                if l.strip().startswith("0x"))
-    _, vy, _, vh = cli.inside(view)
+    """Whether a row is wholly in the part of the chooser that shows rows."""
+    _, vy, _, vh = cli.inside(chooser_view(cli, top))
     _, ry, _, rh = cli.inside(row)
     return vy <= ry and ry + rh <= vy + vh
 
@@ -2976,6 +2997,319 @@ def test_choose_fake(ctx):
         stop(cli.client)
         filler.close()
         lsock.close()
+
+
+def chooser_zoom(cli, since=0):
+    """The chooser's size as -v said it last, in the client's log from
+    `since` on: (percent, pixels), or None."""
+    said = re.findall(r"chooser: zoom (\d+)%: (\d+) pixels", cli.client_log()[since:])
+    return tuple(int(v) for v in said[-1]) if said else None
+
+
+def ink_height(cli, row):
+    """How high what a row draws in black (its check box, its text) reaches,
+    in pixels; 0 if it draws nothing in black."""
+    w, _, px = xwd(cli.env(), row)
+    ys = [i // 4 // w for i in range(0, len(px), 4) if px[i:i + 3] == b"\0\0\0"]
+    return max(ys) - min(ys) + 1 if ys else 0
+
+
+def mark_span(cli, row, box, margin):
+    """How wide and how high what is drawn inside a row's check box (its edge
+    aside) is, in pixels: (0, 0) if nothing."""
+    w, h, px = xwd(cli.env(), row)
+    by = (h - box) // 2
+    xs, ys = [], []
+    for y in range(1, box - 1):
+        for x in range(margin + 1, margin + box - 1):
+            i = ((by + y) * w + x) * 4
+            if px[i:i + 3] != px[0:3]:
+                xs.append(x)
+                ys.append(y)
+    return (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1) if xs else (0, 0)
+
+
+def settled(cli, *windows):
+    """Where windows are, once two looks a moment apart agree: one that a
+    client has just asked to be moved or sized may not be there yet."""
+    def agree():
+        a = [cli.inside(w) for w in windows]
+        time.sleep(0.1)
+        return a == [cli.inside(w) for w in windows] and a
+    found = wait_for(agree, 5)
+    expect(found, "windows %r do not stay where they are" % (windows,))
+    return found
+
+
+def test_choose_zoom(ctx):
+    """--choose: + and - (keys, the buttons, Ctrl and the wheel) draw the chooser larger and smaller, 0 as at first; the size is kept for the next one, a chooser sized by hand stays so, and 100% follows the desktop's Xft.dpi"""
+    if ctx.kind != "tightvnc":
+        raise Skip("needs no server: run once")
+    cli = ctx.display()
+    kept = os.path.join(cli.env()["XDG_CONFIG_HOME"], "xpra-view", "chooser")
+    apps = [fake_app(i, "app%02d" % i, pid=1000 + i, title="window of app %d" % i) for i in range(1, 6)]
+    fakes = []
+
+    def start(env=None):
+        """A client against a fake server, its chooser listing apps:
+        (client, its connection, the chooser, its rows, where the client's
+        log starts)."""
+        since = len(cli.client_log())
+        fake = FakeServer(hello=TIGHT_HELLO)
+        fakes.append(fake)
+        client = cli.attach(ctx.client, fake.target(), "--choose", "--no-reconnect", env=env)
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        top = open_chooser(cli, fake.target(), 50, 50)
+        conn.send("startup-complete")
+        conn.send("applications", apps)
+        rows = wait_rows(cli, top, ["@%d" % i for i in range(1, 6)])
+        return client, conn, top, rows, since
+
+    # The -v line is said before what it says reaches the X server: what is
+    # on the screen is waited for, never read straight after it.
+    def zoom_is(want, since, what):
+        expect(wait_for(lambda: chooser_zoom(cli, since) == want, 5), "%s: the chooser is at %r, not %r: %s"
+               % (what, chooser_zoom(cli, since), want, cli.client_log()[-400:]))
+
+    def height(window):
+        return cli.inside(window)[3]
+
+    def kept_is(text):
+        got = open(kept).read() if os.path.exists(kept) else None
+        expect(got == text, "kept: %r, not %r" % (got, text))
+
+    def button(top, name):
+        found = [w for w, n in children(cli, top) if n == name]
+        expect(found, "the chooser has no button %r: %r" % (name, children(cli, top)))
+        return found[0]
+
+    def press(top, name):
+        """A click on a zoom button, once it stays where it is."""
+        b = button(top, name)
+        settled(cli, top, b)
+        cli.xdo("mousemove", "--window", b, 3, 3, "click", 1)
+
+    def finish(client, top):
+        close_window(ctx, cli, top)
+        expect(wait_for(lambda: client.poll() is not None, 6), "closing the chooser did not end the client")
+        expect(client.returncode == 0, "exit status %r: %s" % (client.returncode, cli.client_log()[-300:]))
+
+    def wheel(row, b):
+        cli.xdo("mousemove", "--window", row, 5, 5)
+        cli.xdo("keydown", "ctrl")
+        cli.xdo("click", b)
+        cli.xdo("keyup", "ctrl")
+
+    try:
+        # 100% on a desktop that says no Xft.dpi: 13 pixels, as it always
+        # was; nothing kept until it is zoomed
+        client, conn, top, rows, since = start()
+        zoom_is((100, 13), since, "at first")
+        line = [l for l in cli.client_log()[since:].splitlines() if "chooser: zoom" in l][0]
+        expect("Xft.dpi" not in line, "a desktop with no Xft.dpi: " + line)
+        h0 = height(rows["@1"])
+        ink0 = wait_for(lambda: ink_height(cli, rows["@1"]), 3)
+        expect(ink0, "the row of @1 draws nothing in black")
+        w0, t0 = settled(cli, top)[0][2:]
+        expect(h0 == 21, "a row is %d high at 100%%, not 21" % h0)
+        expect(not os.path.exists(kept), "a size was kept before it was zoomed")
+
+        # (keys go to the window under the pointer: there is no window manager)
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "ctrl+plus")
+        zoom_is((110, 14), since, "Ctrl and +")
+        expect(wait_for(lambda: height(rows["@1"]) > h0, 3), "Ctrl and + left a row %d high" % height(rows["@1"]))
+        kept_is("zoom=110\n")
+
+        # the button, to 200%: 26 pixels, twice as large, and the window larger
+        for want in ((125, 16), (150, 20), (175, 23), (200, 26)):
+            press(top, "zoom in")
+            zoom_is(want, since, "zoom in")
+        expect(wait_for(lambda: height(rows["@1"]) == 2 * h0, 3),
+               "at 200%% a row is %d high, not %d" % (height(rows["@1"]), 2 * h0))
+        expect(wait_for(lambda: ink_height(cli, rows["@1"]) >= 1.8 * ink0, 3),
+               "at 200%% what a row draws is %d high, at 100%% %d" % (ink_height(cli, rows["@1"]), ink0))
+        w, t = settled(cli, top)[0][2:]
+        expect(w > w0 and t > t0, "at 200%% the chooser is %dx%d, at 100%% %dx%d" % (w, t, w0, t0))
+        # a click ticks a row as at 100%, its mark as large as its box (at
+        # 11 pixels the mark is 7 or 8 across)
+        n = len(conn.packets)
+        click_row(cli, top, rows["@2"])
+        sel = conn.wait("select-applications", 10, start=n)
+        expect(sel and sel[1] == [2], "a click on @2 at 200%%: select-applications %r" % (sel,))
+        expect(wait_for(lambda: is_ticked(cli, rows["@2"], 22, 16), 5), "@2 does not show its tick at 200%")
+        span = mark_span(cli, rows["@2"], 22, 16)
+        expect(span[0] >= 12 and span[1] >= 12, "at 200%% the mark is %dx%d: not drawn larger" % span)
+        expect(not is_ticked(cli, rows["@3"], 22, 16), "@3 shows a tick at 200% that it has not")
+
+        # smaller: Ctrl and -, - alone, the keypad's -, Ctrl and the wheel;
+        # larger with = (+ unshifted); 0 as at first, the window as well
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "ctrl+minus")
+        zoom_is((175, 23), since, "Ctrl and -")
+        cli.xdo("key", "minus")
+        zoom_is((150, 20), since, "-")
+        cli.xdo("key", "KP_Subtract")
+        zoom_is((125, 16), since, "the keypad's -")
+        wheel(rows["@1"], 5)
+        zoom_is((110, 14), since, "Ctrl and the wheel down")
+        wheel(rows["@1"], 4)
+        zoom_is((125, 16), since, "Ctrl and the wheel up")
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "equal")
+        zoom_is((150, 20), since, "=")
+        cli.xdo("key", "0")
+        zoom_is((100, 13), since, "0")
+        expect(wait_for(lambda: height(rows["@1"]) == h0 and cli.inside(top)[2:] == (w0, t0), 3),
+               "at 100%% again a row is %d high and the chooser %r, not %d and %r"
+               % (height(rows["@1"]), cli.inside(top)[2:], h0, (w0, t0)))
+        # + - + at once, typed while the client is stopped: it reads all
+        # three before the window is sized for the first, and the sizes come
+        # back after it has asked for all three; not taken for sizing by
+        # hand, so 0 makes it as large as at first
+        os.kill(client.pid, signal.SIGSTOP)
+        try:
+            cli.xdo("key", "--delay", "0", "plus", "minus", "plus")
+            time.sleep(0.3)
+        finally:
+            os.kill(client.pid, signal.SIGCONT)
+        zoom_is((110, 14), since, "+ - + at once")
+        cli.xdo("key", "0")
+        zoom_is((100, 13), since, "0 after + - + at once")
+        expect(wait_for(lambda: cli.inside(top)[2:] == (w0, t0), 3),
+               "after + - + at once and 0 the chooser is %r, not %r" % (cli.inside(top)[2:], (w0, t0)))
+
+        # the smallest is 50%, 7 pixels: no smaller, and its button is grey
+        for _ in range(6):
+            cli.xdo("key", "minus")
+        zoom_is((50, 7), since, "- six times")
+        said = cli.client_log().count("chooser: zoom")
+        cli.xdo("key", "minus")
+        time.sleep(0.5)
+        expect(cli.client_log().count("chooser: zoom") == said, "zoomed out past 50%: " + cli.client_log()[-300:])
+        expect(wait_for(lambda: height(rows["@1"]) < h0, 3), "at 50%% a row is %d high" % height(rows["@1"]))
+        expect(wait_for(lambda: not is_black(cli, button(top, "zoom out")) and is_black(cli, button(top, "zoom in")), 3),
+               "at the smallest size, zoom out is not grey, or zoom in is")
+
+        # kept: the next chooser opens at 150% (20 pixels, rows 32 high)
+        while chooser_zoom(cli, since) != (150, 20) and cli.client_log().count("chooser: zoom") < said + 12:
+            n = cli.client_log().count("chooser: zoom")
+            cli.xdo("key", "plus")
+            expect(wait_for(lambda: cli.client_log().count("chooser: zoom") > n, 5), "+ did nothing")
+        zoom_is((150, 20), since, "+ from 50%")
+        expect(wait_for(lambda: height(rows["@1"]) == 32, 3), "at 150%% a row is %d high, not 32" % height(rows["@1"]))
+        kept_is("zoom=150\n")
+        finish(client, top)
+        client, conn, top, rows, since = start()
+        zoom_is((150, 20), since, "the next chooser")
+        expect(wait_for(lambda: height(rows["@1"]) == 32, 3),
+               "the next chooser's rows are %d high, not 32" % height(rows["@1"]))
+        finish(client, top)
+        # a size kept that is not one of its own: the nearest; one that
+        # cannot be read: 100%
+        for text, want in (("zoom=140\n", (150, 20)), ("zoom=x\n", (100, 13))):
+            with open(kept, "w") as f:
+                f.write(text)
+            client, conn, top, rows, since = start()
+            zoom_is(want, since, "kept %r" % text)
+            finish(client, top)
+        # an XDG_CONFIG_HOME not made yet, nor the directory above it: both
+        # are made, and the size kept there
+        deep = os.path.join(ctx.dir, "deep", "er", "config")
+        deep_kept = os.path.join(deep, "xpra-view", "chooser")
+        client, conn, top, rows, since = start(env={"XDG_CONFIG_HOME": deep})
+        zoom_is((100, 13), since, "with an XDG_CONFIG_HOME not made yet")
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "plus")
+        zoom_is((110, 14), since, "+ with an XDG_CONFIG_HOME not made yet")
+        got = open(deep_kept).read() if os.path.exists(deep_kept) else None
+        expect(got == "zoom=110\n", "kept in an XDG_CONFIG_HOME not made yet: %r" % (got,))
+        finish(client, top)
+
+        # sized by hand, it stays that size, its rows larger
+        client, conn, top, rows, since = start()
+        zoom_is((100, 13), since, "before it is sized by hand")
+        cli.xdo("windowsize", top, 900, 300)
+        expect(wait_for(lambda: cli.inside(top)[2:] == (900, 300), 5), "the chooser was not sized by hand")
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "ctrl+plus")
+        zoom_is((110, 14), since, "Ctrl and + in a chooser sized by hand")
+        expect(wait_for(lambda: height(rows["@1"]) > h0, 3), "its rows are %d high" % height(rows["@1"]))
+        time.sleep(0.3)
+        expect(cli.inside(top)[2:] == (900, 300),
+               "zooming in sized again a chooser sized by hand: %r" % (cli.inside(top)[2:],))
+        # narrower than its bottom line: the line stops short of the buttons
+        # (in the 4 pixels left of zoom out, none of its grey)
+        cli.xdo("windowsize", top, 400, 300)
+        expect(wait_for(lambda: cli.inside(top)[2:] == (400, 300), 5), "the chooser was not made narrower")
+        (tx, ty, _, _), (bx, by, _, bh) = settled(cli, top, button(top, "zoom out"))
+        time.sleep(0.3)
+        w, _, px = xwd(cli.env(), top)
+        grey = [x for y in range(by - ty, by - ty + bh) for x in range(max(0, bx - tx - 4), bx - tx)
+                if px[(y * w + x) * 4:(y * w + x) * 4 + 3] == b"\x70\x70\x70"]
+        expect(not grey, "the bottom line runs into the zoom out button (at x %r)" % sorted(set(grey)))
+        # where 0 is shifted (a French keyboard), the 0 it types makes it 100%
+        if shutil.which("setxkbmap"):
+            subprocess.run(["setxkbmap", "fr"], env=cli.env(), check=True, capture_output=True, timeout=20)
+            try:
+                cli.xdo("mousemove", "--window", top, 5, 5)
+                cli.xdo("key", "0")
+                zoom_is((100, 13), since, "0 on a French keyboard")
+            finally:
+                subprocess.run(["setxkbmap", "us"], env=cli.env(), capture_output=True, timeout=20)
+        finish(client, top)
+
+        # a desktop that draws its text twice the size (Xft.dpi 192): 100%
+        # is 26 pixels
+        os.unlink(kept)
+        subprocess.run(["xprop", "-root", "-f", "RESOURCE_MANAGER", "8s", "-set", "RESOURCE_MANAGER",
+                        "Xft.dpi:\t192\n"], env=cli.env(), check=True, capture_output=True, timeout=20)
+        client, conn, top, rows, since = start()
+        zoom_is((100, 26), since, "on a desktop of Xft.dpi 192")
+        expect("Xft.dpi 192" in cli.client_log()[since:], "-v does not say the desktop's Xft.dpi")
+        expect(wait_for(lambda: height(rows["@1"]) == 2 * h0, 3),
+               "with Xft.dpi 192 a row is %d high at 100%%, not %d" % (height(rows["@1"]), 2 * h0))
+        # as many rows as X's 16-bit coordinates can place, 42 pixels high:
+        # 780 of 1000, and End shows the last of them; at 90% (37 high) 885
+        conn.send("applications", [fake_app(i, "app%04d" % i, pid=1000 + i, title="window %d" % i)
+                                   for i in range(1, 1001)])
+
+        def listed(last):
+            r = chooser_rows(cli, top)
+            return "@%d" % last in r and "@%d" % (last + 1) not in r and r
+
+        many = wait_for(lambda: listed(780), 15)
+        expect(many, "of 1000 applications at 42 pixels a row, the chooser lists %d" % len(chooser_rows(cli, top)))
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "End")
+        expect(wait_for(lambda: is_visible(cli, top, many["@780"]), 3), "End does not show the 780th row")
+        cli.xdo("key", "minus")
+        zoom_is((90, 23), since, "- on a desktop of Xft.dpi 192")
+        expect(wait_for(lambda: listed(885), 15),
+               "at 90%% (37 pixels a row) the chooser lists %d" % len(chooser_rows(cli, top)))
+        finish(client, top)
+
+        # At Xft.dpi 120, 100% is 16 pixels (semicondensed, 8 wide), and - never
+        # makes it wider: 90% would be 15 pixels, a font of normal width 9
+        # wide, so the next smaller is 80%, 13 pixels
+        os.unlink(kept)
+        subprocess.run(["xprop", "-root", "-f", "RESOURCE_MANAGER", "8s", "-set", "RESOURCE_MANAGER",
+                        "Xft.dpi:\t120\n"], env=cli.env(), check=True, capture_output=True, timeout=20)
+        client, conn, top, rows, since = start()
+        zoom_is((100, 16), since, "on a desktop of Xft.dpi 120")
+        w16 = settled(cli, top)[0][2]
+        cli.xdo("mousemove", "--window", top, 5, 5)
+        cli.xdo("key", "minus")
+        zoom_is((80, 13), since, "- on a desktop of Xft.dpi 120")
+        expect(wait_for(lambda: cli.inside(top)[2] < w16, 3),
+               "zooming out at Xft.dpi 120 left the chooser %d wide, at 100%% %d" % (cli.inside(top)[2], w16))
+        finish(client, top)
+        expect("X error" not in cli.client_log(), cli.client_log()[-600:])
+    finally:
+        stop(cli.client)
+        for fake in fakes:
+            fake.close()
 
 
 def app_selectors(log, names):
@@ -3606,7 +3940,10 @@ def test_reload_clipboard(ctx):
 def test_version(ctx):
     """--version names the version and the commit built from; the connect line names a TightVNC server's release"""
     r = subprocess.run([ctx.client, "--version"], capture_output=True, text=True, timeout=10)
-    head = "xpra-view 0.5 (build "
+    # the version the Makefile builds
+    version = re.search(r"^VERSION = (\S+)$", open(os.path.join(HERE, "..", "Makefile")).read(), re.M)
+    expect(version, "the Makefile names no VERSION")
+    head = "xpra-view %s (build " % version.group(1)
     expect(r.returncode == 0 and r.stdout.startswith(head), "--version: %r" % r.stdout)
     build = r.stdout[len(head):].split(";")[0]
     sha, _, rest = build.partition("-")
@@ -3691,7 +4028,7 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_list_fake, test_list_nohup,
                 test_apps_hello, test_apps_select, test_apps_instance, test_apps_hidden,
                 test_apps_usage, test_apps_startup, test_apps_selectors, test_list, test_apps, test_apps_minimised,
-                test_choose_fake, test_choose,
+                test_choose_fake, test_choose_zoom, test_choose,
                 test_upgrade_fake, test_upgrade_fake_nohello, test_upgrade_fake_expiry, test_upgrade_fake_burst,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
@@ -3703,7 +4040,7 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_apps_hello: "tightvnc", test_apps_select: "tightvnc",
         test_apps_instance: "tightvnc", test_apps_hidden: "tightvnc", test_apps_usage: "tightvnc",
         test_apps_startup: "tightvnc", test_apps_selectors: "tightvnc", test_apps_minimised: "stock",
-        test_choose_fake: "tightvnc",
+        test_choose_fake: "tightvnc", test_choose_zoom: "tightvnc",
         test_upgrade_fake: "tightvnc", test_upgrade_fake_nohello: "tightvnc", test_upgrade_fake_expiry: "tightvnc",
         test_upgrade_fake_burst: "tightvnc", test_upgrade_fake_burst_close: "tightvnc",
         test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",

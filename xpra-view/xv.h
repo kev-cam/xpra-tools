@@ -328,6 +328,11 @@ public:
     bool handle(XEvent &ev, AppModel &model);
     // the applications ticked or unticked since the last call, by key
     std::vector<std::string> changes();
+    // Its size, for -v, once it is open and each time it is zoomed in or out
+    // ("zoom 150%: 20 pixels, " and the font's name; the desktop's Xft.dpi
+    // too as it opens, where the desktop says it); "" when nothing has
+    // changed since the last call.
+    std::string zoomed();
     // closed by the user: xpra-view is to end
     bool closed() const;
 

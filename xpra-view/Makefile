@@ -34,7 +34,7 @@ HDRS = xv.h xpra_wire.h
 # The version, and the commit it is built from (build-id), for --version.
 # build-id.h is written again only when one of them changes, so that a
 # build with nothing new compiles nothing.
-VERSION = 0.5
+VERSION = 0.6
 
 all: xpra-view
 

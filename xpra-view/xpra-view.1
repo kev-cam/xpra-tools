@@ -348,6 +348,32 @@ Closing it ends the relay and
 .B xpra-view
 (with status 0); the programs in the session keep running.
 .PP
+The two buttons at the right of its bottom line draw it all smaller and
+larger, its size between them: from 50% to 300%, a step at a time to the
+next size whose text is smaller (no wider) or larger (no narrower); a
+button is grey when there is no size further its way.
+So do the keys \- and + (with Ctrl or without, whichever keys type them on
+the keyboard's layout; = is + unshifted, and the keypad's are the same), and
+the wheel with Ctrl held down; 0 makes it 100% again.
+100% is a font of 13 pixels on a desktop that says nothing of its size,
+and larger on one that draws its text larger: by its Xft.dpi, the setting
+GTK, Qt and Tk follow, 26 pixels where that is 192 (a desktop set to twice
+the size).
+The window grows and shrinks with it, unless it has been sized by hand.
+The size last chosen is kept, in
+.I $XDG_CONFIG_HOME/xpra-view/chooser
+.RI ( ~/.config/xpra-view/chooser ),
+for the next chooser.
+Its fonts are the X server's misc fixed fonts, which draw most of Unicode's
+first plane, at the sizes it has (xfonts-base on Debian), and at any other
+as the server scales them, where it does; where it does not, at those it
+has.
+A character the font has not is drawn as a question mark.
+With
+.BR \-v ,
+the chooser says the size it opens at and each it is made ("chooser: zoom
+150%: 20 pixels" and the font).
+.PP
 The clipboard: TightVNC sends the client what an application copies only
 when that application is chosen, or has no window at all (xclip, clipboard
 managers); what the client copies can be pasted by any program there.

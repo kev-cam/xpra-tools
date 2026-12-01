@@ -1862,9 +1862,13 @@ Chooser::State chooserState()
 }
 
 // What was ticked or unticked in the chooser is shown or hidden: here, or
-// by the server once sendSelection() has told it.
+// by the server once sendSelection() has told it.  (And with -v, the size
+// it is drawn at, as it opens and when it is zoomed.)
 void chooserChanged()
 {
+    std::string zoom = chooser.zoomed();
+    if (verbose && !zoom.empty())
+        say("chooser: %s", zoom.c_str());
     std::vector<std::string> keys = chooser.changes();
     if (keys.empty())
         return;
@@ -2369,6 +2373,7 @@ int main(int argc, char **argv)
             say("%s", err.c_str());
             return 1;
         }
+        chooserChanged();               // (its size, for -v)
         chooser.update(appModel, Chooser::CONNECTING, false);
         XFlush(dpy);
     }
