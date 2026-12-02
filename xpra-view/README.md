@@ -133,6 +133,14 @@ with `--choose` unless its "and a chooser" is unticked.
   once, keeping the chosen applications: an upgrade is not the end of the
   session, except with `--no-reconnect` (exit status 1). A server that ends
   the session in any other way, or a signal, ends the client.
+- Files lent in a TightVNC desktop: `xpra-player FILE` there plays the
+  file with a player here (`--player`, else vlc, mpv or mplayer), not
+  copied but lent through the Xpra connection to a `chanfs` here (the
+  libfuse fork's), which mounts it under `--files-dir` as part of the
+  session's whole tree: the player reads as it plays, seeks, and can
+  browse. The player's end closes the channel. Needs `chanfs` on the
+  PATH (or `XPRA_VIEW_CHANFS`); `--no-files` turns it off. See FILES in
+  the manual page.
 - `--version` says which commit it was built from (`xpra-view 0.5 (build
   89c4a59; ...)`; `-dirty` after it: files in `xpra-view/` had changes not
   committed; `-unchecked`: git could not be asked about changes, because
@@ -143,7 +151,8 @@ with `--choose` unless its "and a chooser" is unticked.
 
 ## What it does not do
 
-No sound, notifications, system tray, printing or file transfer,
+No sound, notifications, system tray, printing or file transfer (but
+see xpra-player above),
 and no video encodings. No password or encryption on `tcp://`: use ssh.
 The display needs a 24 bit true colour default visual.
 
@@ -268,6 +277,7 @@ or an `Xtightvnc` on the PATH.
 | `chooser.cc` | `--choose`: the window with a check box for each application |
 | `conn.cc` | transports and packet framing |
 | `pixels.cc` | picture decoding |
+| `files.cc` | files lent in the session (xpra-player): chanfs started, the "chanfs" packets passed to it, the player started |
 | `xpra_wire.c`, `xpra_wire.h` | the wire format: rencodeplus, lz4. The same two files as in TightVNC's `hw/vnc`; keep them identical |
 | `tests/xpraproto.py` | the protocol in Python, for the tests; also TightVNC's |
 | `tests/appwin.c` | an application with a dialog and a popup, for the tests; also TightVNC's |

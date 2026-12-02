@@ -4151,6 +4151,256 @@ def test_install_tools(ctx):
     expect(r.returncode == 0 and "-o xpra-view" not in r.stdout, "make -n XPRA_VIEW=no: " + (r.stdout + r.stderr)[-400:])
 
 
+# --- files lent in the session (files.cc, bin/xpra-player) -------------------
+
+CHANFS_HDR = struct.Struct("<IIQQQQ")      # the libfuse fork's include/chanfs_proto.h
+CHANFS_ATTR = struct.Struct("<IIQq")
+(CF_HELLO, CF_STAT, CF_ATTR, CF_READDIR, CF_DIRENTS, CF_READ, CF_DATA, CF_ERROR, CF_OPEN, CF_CLOSE, CF_INVAL,
+ CF_NAME) = range(1, 13)
+
+
+def chanfs_binary():
+    """The libfuse fork's chanfs, and a FUSE to mount it with; Skip if not."""
+    if not os.path.exists("/dev/fuse") or not shutil.which("fusermount3"):
+        raise Skip("no FUSE here (/dev/fuse, fusermount3)")
+    for path in (os.environ.get("XPRA_VIEW_TEST_CHANFS", ""), "/usr/local/src/libfuse/build/chanfs/chanfs",
+                 shutil.which("chanfs") or ""):
+        if path and os.access(path, os.X_OK):
+            return path
+    raise Skip("no chanfs (the libfuse fork's; set XPRA_VIEW_TEST_CHANFS)")
+
+
+def unmount_files(files):
+    subprocess.run(["fusermount3", "-u", "-z", files], capture_output=True)
+    subprocess.run(["pkill", "-u", str(os.getuid()), "-f", "chanfs " + files + "$"], capture_output=True)
+
+
+def fake_player(ctx):
+    """A player that keeps what it was given (argv, the file's bytes, its directory's names) in
+    ctx.dir/played-N.*, and ends when ctx.dir/release exists."""
+    path = os.path.join(ctx.dir, "fake-player")
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\nn=$(ls %s | grep -c "^played-.*\\.path$")\nout=%s/played-$n\n'
+                'cat "$1" > "$out.bin"\nls "$(dirname "$1")" > "$out.ls"\necho "$1" > "$out.path"\n'
+                'while [ ! -e %s/release ]; do sleep 0.1; done\n' % (ctx.dir, ctx.dir, ctx.dir))
+    os.chmod(path, 0o755)
+    return path
+
+
+class ChanfsProvider(threading.Thread):
+    """A program lending root as name on a fake server's channel chan: what xpra-view's chanfs asks
+    comes in "chanfs" packets, the answers go back in others."""
+
+    def __init__(self, conn, chan, name, root):
+        super().__init__(daemon=True)
+        self.conn, self.chan, self.root = conn, chan, root
+        self.names, self.reads, self.stop, self.seen = [], [], False, []
+        self.start_at = len(conn.packets)
+        self.send(CF_HELLO, 0, 1, 0, name.encode())
+
+    def send(self, t, req, a, b, payload=b""):
+        self.conn.send("chanfs", self.chan, CHANFS_HDR.pack(t, len(payload), 0, req, a, b) + payload)
+
+    def local(self, p):
+        return os.path.join(self.root, p.lstrip("/"))
+
+    def attr(self, path):
+        st = os.stat(path)
+        return CHANFS_ATTR.pack(st.st_mode, st.st_nlink, st.st_size, int(st.st_mtime))
+
+    def run(self):
+        buf, at = b"", self.start_at
+        while not self.stop and not self.conn.closed:
+            with self.conn.cond:
+                new = self.conn.packets[at:]
+                at += len(new)
+                if not new:
+                    self.conn.cond.wait(0.1)
+            for p in new:
+                if p[0] == "chanfs" and p[1] == self.chan:
+                    buf += p[2]
+            while len(buf) >= CHANFS_HDR.size:
+                t, plen, _, req, a, b = CHANFS_HDR.unpack_from(buf)
+                if len(buf) < CHANFS_HDR.size + plen:
+                    break
+                payload, buf = buf[CHANFS_HDR.size:CHANFS_HDR.size + plen], buf[CHANFS_HDR.size + plen:]
+                self.seen.append(t)
+                self.answer(t, req, a, b, payload.decode(errors="replace"))
+
+    def answer(self, t, req, a, b, path):
+        try:
+            if t == CF_NAME:
+                self.names.append(path)
+            elif t == CF_STAT:
+                self.send(CF_ATTR, req, 0, 0, self.attr(self.local(path)))
+            elif t == CF_READDIR:
+                out = b""
+                for n in sorted(os.listdir(self.local(path))):
+                    nb = n.encode()
+                    out += self.attr(os.path.join(self.local(path), n)) + struct.pack("<H", len(nb)) + nb
+                self.send(CF_DIRENTS, req, 0, 0, out)
+            elif t == CF_READ:
+                self.reads.append((path, a, b))
+                with open(self.local(path), "rb") as f:
+                    f.seek(a)
+                    self.send(CF_DATA, req, 0, 0, f.read(b))
+        except OSError as e:
+            if t in (CF_STAT, CF_READDIR, CF_READ):
+                self.send(CF_ERROR, req, e.errno, 0)
+
+
+def test_files_fake(ctx):
+    """files lent: tightvnc.files in the hello only with a chanfs; chanfs-open mounts the program's tree, the
+    player gets the path under it and reads the bytes; its end sends chanfs-close; a path that leaves the
+    tree, or the server's chanfs-close, ends the channel"""
+    chanfs = chanfs_binary()
+    cli = ctx.display()
+    files = os.path.join(ctx.dir, "files")
+    remote = os.path.join(ctx.dir, "remote")
+    os.makedirs(os.path.join(remote, "films"))
+    film = os.urandom(3 << 20)
+    with open(os.path.join(remote, "films", "movie.mkv"), "wb") as f:
+        f.write(film)
+    with open(os.path.join(remote, "films", "movie.srt"), "w") as f:
+        f.write("1\n")
+    player = fake_player(ctx)
+    opts = ("--no-reconnect", "--files-dir=" + files, "--player=" + player)
+
+    # no chanfs: no files
+    fake = FakeServer(hello=TIGHT_HELLO)
+    try:
+        cli.attach(ctx.client, fake.target(), *opts, env={"XPRA_VIEW_CHANFS": os.path.join(ctx.dir, "none")})
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        expect("tightvnc.files" not in conn.packets[0][1], "tightvnc.files without a chanfs")
+        conn.send("chanfs-open", 3, "/films/movie.mkv")
+        expect(conn.wait("chanfs-close", 10, test=lambda p: p[1] == 3), "chanfs-open taken without a chanfs")
+    finally:
+        stop(cli.client)
+        fake.close()
+
+    fake = FakeServer(hello=dict(TIGHT_HELLO, **{"tightvnc.files": 1}))
+    try:
+        cli.attach(ctx.client, fake.target(), *opts, env={"XPRA_VIEW_CHANFS": chanfs})
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        expect(conn.packets[0][1].get("tightvnc.files") == 1, "tightvnc.files: %r" %
+               conn.packets[0][1].get("tightvnc.files"))
+        conn.send("startup-complete")
+        conn.sync()
+
+        # played: the path under the mount, the bytes, the directory's names, the provider told its NAME
+        # (as the relay sends them: chanfs-open, then the program's first bytes)
+        conn.send("chanfs-open", 7, "/films/movie.mkv")
+        prov = ChanfsProvider(conn, 7, "fakehost", remote)
+        prov.start()
+        played = os.path.join(ctx.dir, "played-0")
+        expect(wait_for(lambda: os.path.exists(played + ".path"), 20), "the player did not start: " +
+               cli.client_log()[-600:])
+        expect(open(played + ".path").read().strip() == files + "/fakehost/films/movie.mkv",
+               "the player was given %r" % open(played + ".path").read())
+        expect(open(played + ".bin", "rb").read() == film, "the player read other bytes")
+        expect(open(played + ".ls").read().split() == ["movie.mkv", "movie.srt"], "the directory: %r" %
+               open(played + ".ls").read())
+        expect(prov.names == ["fakehost"], "NAME: %r (seen %r)" % (prov.names, prov.seen[:8]))
+        # it has none of xpra-view's descriptors: no socket (the Xpra connection, the X one, chanfs's)
+        # (not xpra-view, whose --player= names it too)
+        pids = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "^/bin/sh " + re.escape(player)],
+                              capture_output=True,
+                              text=True).stdout.split()
+        expect(pids, "the player is not running")
+        for pid in pids:
+            fds = os.listdir("/proc/%s/fd" % pid)
+            socks = [fd for fd in fds if os.readlink("/proc/%s/fd/%s" % (pid, fd)).startswith("socket:")]
+            expect(not socks, "the player has sockets: fds %s" % socks)
+        expect(not conn.of_type("chanfs-close"), "closed while the player plays")
+        # its end: chanfs-close, and the tree goes
+        open(os.path.join(ctx.dir, "release"), "w").close()
+        expect(conn.wait("chanfs-close", 10, test=lambda p: p[1] == 7), "no chanfs-close when the player ended")
+        expect(wait_for(lambda: os.listdir(files) == [], 10), "the tree stayed: %r" % os.listdir(files))
+        prov.stop = True
+        os.unlink(os.path.join(ctx.dir, "release"))
+
+        # a path that leaves the tree: refused, nothing played
+        for bad in ("/films/../../etc/passwd", "films/movie.mkv"):
+            conn.send("chanfs-open", 8, bad)
+            expect(conn.wait("chanfs-close", 10, test=lambda p: p[1] == 8), "%r was taken" % bad)
+            conn.sync()
+            conn.packets[:] = [p for p in conn.packets if p[0] != "chanfs-close"]
+        expect(not os.path.exists(os.path.join(ctx.dir, "played-1.path")), "a path that leaves the tree was played")
+
+        # the server closes it (the program has gone): the tree goes, the player is left to find that
+        # (as the relay sends them: chanfs-open, then the program's first bytes)
+        conn.send("chanfs-open", 9, "")
+        prov = ChanfsProvider(conn, 9, "fakehost", remote)
+        prov.start()
+        expect(wait_for(lambda: os.listdir(files) == ["fakehost"], 10), "a tree lent: %r" % os.listdir(files))
+        # (the directory can be there before NAME has come back through xpra-view)
+        expect(wait_for(lambda: prov.names == ["fakehost"], 10), "NAME: %r" % prov.names)
+        conn.send("chanfs-close", 9)
+        expect(wait_for(lambda: os.listdir(files) == [], 10), "the tree stayed after chanfs-close: %r" %
+               os.listdir(files))
+        prov.stop = True
+        expect(cli.client.poll() is None, "xpra-view ended: " + cli.client_log()[-400:])
+    finally:
+        open(os.path.join(ctx.dir, "release"), "w").close()
+        stop(cli.client)
+        fake.close()
+        unmount_files(files)
+
+
+def test_files(ctx):
+    """xpra-player in a TightVNC desktop: the file is played by xpra-view's player, through the relay and
+    chanfs, byte for byte, and xpra-player ends with it; with --no-files it is played in the session"""
+    chanfs = chanfs_binary()
+    xpra_player = os.path.join(HERE, "..", "..", "bin", "xpra-player")
+    need("xprop")
+    srv = ctx.server()
+    cli = ctx.display()
+    files = os.path.join(ctx.dir, "files")
+    film = os.urandom(8 << 20)
+    path = os.path.join(ctx.dir, "a film.mkv")
+    with open(path, "wb") as f:
+        f.write(film)
+    player = fake_player(ctx)
+    try:
+        cli.attach(ctx.client, srv.target(), "--files-dir=" + files, "--player=" + player,
+                   env={"XPRA_VIEW_CHANFS": chanfs})
+        expect(wait_for(lambda: "files lent in the session go under" in cli.client_log() and
+                        "connected to" in cli.client_log(), 15), "not connected: " + cli.client_log()[-400:])
+        local = os.path.join(ctx.dir, "local-player")
+        with open(local, "w") as f:
+            f.write("#!/bin/sh\necho \"$1\" > %s/played-here\n" % ctx.dir)
+        os.chmod(local, 0o755)
+        env = dict(srv.env(), XPRA_PLAYER_LOCAL=local)
+        p = subprocess.Popen([xpra_player, "-v", path], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        played = os.path.join(ctx.dir, "played-0")
+        expect(wait_for(lambda: os.path.exists(played + ".path"), 20), "not played by xpra-view: " +
+               cli.client_log()[-600:])
+        expect(open(played + ".bin", "rb").read() == film, "the bytes played are not the file's")
+        expect(p.poll() is None, "xpra-player ended while its file plays")
+        open(os.path.join(ctx.dir, "release"), "w").close()
+        out = p.communicate(timeout=20)[0].decode(errors="replace")
+        expect(p.returncode == 0, "xpra-player: status %r: %s" % (p.returncode, out))
+        expect("lent to the viewer as" in out and "the viewer has closed the channel" in out, out)
+        expect(not os.path.exists(os.path.join(ctx.dir, "played-here")), "played in the session as well")
+        stop(cli.client)
+
+        # a viewer that takes no files: played in the session
+        cli.attach(ctx.client, srv.target(), "--no-files", env={"XPRA_VIEW_CHANFS": chanfs})
+        expect(wait_for(lambda: "connected to" in cli.client_log().split("--no-files")[-1] or
+                        cli.client_log().count("connected to") >= 2, 15), cli.client_log()[-300:])
+        time.sleep(0.5)
+        r = subprocess.run([xpra_player, "-v", path], env=env, capture_output=True, text=True, timeout=30)
+        expect(r.returncode == 0, "xpra-player: %r %s" % (r.returncode, r.stderr))
+        expect("the viewer takes no files" in r.stderr, r.stderr)
+        expect(open(os.path.join(ctx.dir, "played-here")).read().strip() == path, "not played in the session")
+    finally:
+        open(os.path.join(ctx.dir, "release"), "w").close()
+        stop(cli.client)
+        unmount_files(files)
+
+
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
                 test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_clipboard_crossing,
                 test_clipboard_attach, test_no_clipboard,
@@ -4165,6 +4415,7 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
+                test_files_fake, test_files,
                 test_version, test_install, test_install_tools]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
@@ -4178,7 +4429,8 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_upgrade_fake_burst: "tightvnc", test_upgrade_fake_burst_close: "tightvnc",
         test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",
         test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
-        test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc"}
+        test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc",
+        test_files_fake: "tightvnc", test_files: "tightvnc"}
 # Tests run on other kinds of server than SERVERS: an old TightVNC as well,
 # whose applications xpra-view makes itself (the tightvnc kind is then the
 # one that lists them, and those tests say to build it when it does not).

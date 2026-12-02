@@ -126,6 +126,20 @@ if xpra-view has not been built since a source changed. Its tests: `make
 -C xpra-view check`; see `xpra-view/README.md`. It is GPL-2.0-or-later,
 like the two projects it shares code with.
 
+## xpra-player
+
+`bin/xpra-player FILE`, run in a TightVNC desktop viewed with xpra-view,
+plays a video that is in the session with a player where it is viewed.
+The file is not copied: xpra-player lends the session's files, through the
+Xpra connection (TightVNC's relay passes them on, reading nothing), to the
+viewer's `chanfs`, which mounts them as ordinary files (read-only, read as
+they are played, the whole tree browsable). chanfs and its protocol are in
+the libfuse fork (kev-cam/libfuse: `chanfs/`, `include/chanfs_proto.h`);
+xpra-player is a chanfs provider in Perl. Anywhere else, or with
+`--local`, it plays the file in the session. `xpra-player.desktop` makes it
+a handler for video files there. See `xpra-player --help` and FILES in
+xpra-view's manual page.
+
 ## License
 
 MIT

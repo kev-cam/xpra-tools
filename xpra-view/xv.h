@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -282,6 +283,59 @@ private:
     XwArena *arena;
     XwBuf buf;
     const XwValue *value;
+};
+
+// ---------------------------------------------------------------------------
+// files.cc: files lent by a program in the session (xpra-player), through a
+// TightVNC relay that says "tightvnc.files": a chanfs here mounts them, and
+// a player plays the one the program asked for
+
+struct pollfd;
+
+class Files {
+public:
+    Files(Conn &conn, std::function<void(const std::string &)> say);
+    ~Files();
+    Files(const Files &) = delete;
+    Files &operator=(const Files &) = delete;
+
+    // off: --no-files.  dir: --files-dir ("": $XDG_RUNTIME_DIR/xpra-view/
+    // files).  player: --player ("": $XPRA_VIEW_PLAYER, else vlc, mpv or
+    // mplayer, the first there is).  Files are taken only where chanfs is
+    // ($XPRA_VIEW_CHANFS, else on the PATH).
+    void configure(bool off, const std::string &dir, const std::string &player, bool verbose);
+    // "tightvnc.files" goes in the hello
+    bool available() const { return !chanfs.empty(); }
+
+    // A packet of the files' ("chanfs-open", "chanfs", "chanfs-close")?
+    // Then it has been handled.
+    bool handle(const XwValue *p);
+    // the channels' sockets to chanfs, for the main poll; what poll said
+    void addPollFds(std::vector<struct pollfd> &fds);
+    void afterPoll(const std::vector<struct pollfd> &fds);
+    // the connection has gone: every channel with it (players play on
+    // until they find their files gone)
+    void endSession();
+
+private:
+    struct Chan;
+    int connectChanfs(std::string &err);
+    std::map<long long, std::unique_ptr<Chan>>::iterator
+    dropChan(std::map<long long, std::unique_ptr<Chan>>::iterator it, bool tell);
+    void closeChan(Chan &c, bool tell);
+    void writeChan(Chan &c);
+    void look(Chan &c, const uint8_t *p, size_t n);
+    void startPlayer(Chan &c);
+    void reapPlayers();
+
+    void say(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+    Conn &conn;
+    std::function<void(const std::string &)> sayFn;
+    bool verbose = false;
+    std::string chanfs, filesDir, player;
+    std::map<long long, std::unique_ptr<Chan>> chans;
+    std::vector<int> orphans;
 };
 
 // ---------------------------------------------------------------------------

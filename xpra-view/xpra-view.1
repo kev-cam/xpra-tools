@@ -181,6 +181,24 @@ Show the session's desktop background window too (see
 Do not share the clipboard (see
 .BR CLIPBOARD ).
 .TP
+.B \-\-no\-files
+Take no files lent in the session (see
+.BR FILES ).
+.TP
+.BI \-\-files\-dir= DIR
+Where chanfs mounts the files lent in the session (default:
+.IR $XDG_RUNTIME_DIR/xpra\-view/files ,
+or
+.I /tmp/xpra\-view\-UID/files
+without
+.BR XDG_RUNTIME_DIR ).
+.TP
+.BI \-\-player= COMMAND
+What plays a file lent in the session, given its path as its last
+argument (default:
+.BR XPRA_VIEW_PLAYER ,
+else the first of vlc, mpv and mplayer there is).
+.TP
 .B \-\-no\-reconnect
 Exit when the connection is lost or the server is upgraded, with status 1.
 .TP
@@ -209,6 +227,45 @@ When the connection ends, what the session had copied is let go here.
 A stock xpra server compresses large clipboard contents with brotli;
 .B \-\-version
 says whether this build reads it (it needs libbrotli at build time).
+.SH FILES
+In a TightVNC desktop (\fBXvnc \-xpra\fR, with a relay that says
+\fBtightvnc.files\fR),
+.B xpra\-player
+.I FILE
+plays a video that is in the session with a player here.
+The file is not copied: xpra\-player lends the session's files through
+the Xpra connection to a
+.B chanfs
+here (the libfuse fork's), which mounts them at
+.IR DIR / NAME
+.RI ( DIR :
+.BR \-\-files\-dir ;
+.IR NAME :
+the session's host name, NAME\-2 if that is taken), so that the player
+sees ordinary files: it reads what it plays as it plays it, seeks, finds
+subtitles beside the film, and can browse the rest of the tree.
+When the player ends, the channel closes, the tree goes, and xpra\-player
+ends; when xpra\-player ends first, the tree goes and the player finds its
+file gone.
+.B xpra\-player \-\-mirror
+lends the tree without playing anything.
+.PP
+Files are taken only where chanfs is
+.RB ( XPRA_VIEW_CHANFS ,
+else on the
+.BR PATH ),
+and not with
+.BR \-\-no\-files ;
+otherwise the hello does not offer them, and xpra\-player plays the file in
+the session instead.
+chanfs is started on the first file lent, if it is not running already,
+and stays (an empty directory) after xpra\-view ends, for the next one.
+A path that is not absolute, or that would leave the tree (".."), is
+refused.
+The tree is read-only.
+A player that hands its file to one already running (VLC set to one
+instance) ends at once, and the tree with it: start it with an option that
+stops that, or use another.
 .SH DESKTOP SESSIONS
 A session can have a desktop of its own, as a VNC desktop shared by
 .B Xvnc \-xpra
@@ -476,7 +533,9 @@ says), refused, or is a TightVNC without application support, and when a
 signal stopped it (SIGINT, SIGTERM, SIGHUP: the ssh it runs is ended
 first); 2 for a mistake on the command line.
 .SH LIMITATIONS
-No sound, notifications, system tray, printing or file transfer.
+No sound, notifications, system tray, printing or file transfer (but
+see
+.BR FILES ).
 Pictures come as raw pixels, PNG or JPEG only (no video encodings), which
 suits terminals and tools better than moving pictures.
 The display must have a 24 bit true colour default visual.

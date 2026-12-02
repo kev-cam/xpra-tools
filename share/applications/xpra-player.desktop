@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=xpra-player
+GenericName=Video player (where the desktop is viewed)
+Comment=Play a video with the player where this TightVNC desktop is viewed with xpra-view, or here
+Exec=xpra-player %f
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/mpeg;video/quicktime;video/x-msvideo;video/x-ms-wmv;video/x-flv;video/ogg;video/mp2t;video/3gpp;audio/mpeg;audio/ogg;audio/flac;audio/x-wav;

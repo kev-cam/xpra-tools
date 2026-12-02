@@ -1,0 +1,291 @@
+#!/usr/bin/perl
+# xpra-player — play a video that is here, in the session, with a player
+# where the session is viewed.
+#
+#   xpra-player [options] FILE      play FILE
+#   xpra-player [options] --mirror  lend the tree alone: the viewer's player
+#                                   (or anything there) can browse it
+#
+# In a TightVNC desktop viewed with xpra-view (Xvnc -xpra), the file is not
+# copied: xpra-player lends the viewer this machine's files, through the
+# Xpra connection, as a chanfs provider (the libfuse fork's chanfs/ and
+# include/chanfs_proto.h).  xpra-view mounts them with chanfs - a player
+# there sees ordinary files, reads what it plays as it plays it, and seeks
+# - and starts its player (vlc, mpv or mplayer) on FILE.  When the player
+# ends, xpra-view closes the channel and xpra-player exits.
+#
+# Anywhere else - no TightVNC relay in this X server, a viewer without
+# chanfs, plain VNC - or with --local, FILE is played here instead, with
+# $XPRA_PLAYER_LOCAL or the first of vlc, mpv, mplayer and xdg-open.
+#
+# Options:
+#   --local        play here, whatever the viewer can do
+#   --root=DIR     lend DIR and what is under it, not the whole tree (/)
+#   --name=NAME    the directory the viewer puts the tree in (default: this
+#                  host's name; NAME-2 if that is taken there)
+#   --mirror       lend the tree and play nothing; runs until the viewer
+#                  closes the channel or it is interrupted
+#   -v, --verbose  say what is going on
+#
+# The relay is found by the root window's _TIGHTVNC_FILES property (xprop).
+# Only the X server's own user can connect to it.  Read-only: nothing is
+# ever written here through it.
+
+use strict;
+use warnings;
+use Cwd qw(realpath);
+use Errno qw(ENOENT EIO EINVAL);
+use Fcntl qw(:mode);
+use IO::Handle;
+use Socket qw(AF_UNIX SOCK_STREAM pack_sockaddr_un);
+use Sys::Hostname qw(hostname);
+
+my $VERSION = '__GIT_VERSION__';
+
+# include/chanfs_proto.h
+use constant {
+    HELLO => 1, STAT => 2, ATTR => 3, READDIR => 4, DIRENTS => 5, READ => 6,
+    DATA => 7, ERROR => 8, OPEN => 9, CLOSE => 10, INVAL => 11, NAME => 12,
+    PROTO => 1, HDR => 40, MAX_PAYLOAD => 4 << 20,
+};
+my $HDR_FMT  = 'VVQ<Q<Q<Q<';           # struct chanfs_msg, little-endian
+my %open;                               # path => handle, while the viewer has it open
+my $named = 0;                          # chanfs has named the tree's directory
+my $ATTR_FMT = 'VVQ<q<';               # struct chanfs_attr
+
+my ($local, $mirror, $verbose, $root, $name) = (0, 0, 0, '/', undef);
+my @files;
+for my $a (@ARGV) {
+    if    ($a eq '--local')            { $local = 1 }
+    elsif ($a eq '--mirror')           { $mirror = 1 }
+    elsif ($a eq '-v' || $a eq '--verbose') { $verbose = 1 }
+    elsif ($a =~ /^--root=(.+)$/)      { $root = $1 }
+    elsif ($a =~ /^--name=([^\/]+)$/)  { $name = $1 }
+    elsif ($a eq '--version')          { print "xpra-player $VERSION\n"; exit 0 }
+    elsif ($a eq '-h' || $a eq '--help') { usage(0) }
+    elsif ($a =~ /^-/ && $a ne '-')    { print STDERR "xpra-player: unknown option $a\n"; usage(2) }
+    else                               { push @files, $a }
+}
+usage(2) if $mirror ? @files : @files != 1;
+
+sub usage {
+    print STDERR "usage: xpra-player [--local] [--root=DIR] [--name=NAME] [-v] FILE\n",
+                 "       xpra-player [--root=DIR] [--name=NAME] [-v] --mirror\n";
+    exit $_[0];
+}
+sub say { print STDERR "xpra-player: @_\n" if $verbose }
+sub fail { print STDERR "xpra-player: @_\n"; exit 1 }
+
+$root = realpath($root) // fail("$root: $!");
+-d $root or fail("$root: not a directory");
+$root =~ s{/+$}{};                       # "" for /
+$name //= (split /\./, hostname())[0] || 'session';
+
+my $file = '';
+if (!$mirror) {
+    $file = realpath($files[0]);
+    defined $file && -f $file or fail("$files[0]: " . (defined $file ? 'not a file' : $!));
+}
+
+exit play_here($file) if $local;
+
+# the path the viewer is to play, in the tree lent
+my $lent = $file;
+if (!$mirror) {
+    if ($root ne '') {
+        substr($lent, 0, length($root) + 1) eq "$root/"
+            or fail("$file is not under --root=$root");
+        $lent = substr($lent, length($root));
+    }
+    $lent =~ /\n/ and exit play_here($file);
+}
+
+my $sock = connect_relay();
+exit play_here($file) unless $sock;
+print $sock "chanfs1 $lent\n";
+my $line = read_line($sock);
+if (!defined $line || $line !~ /^ok (\d+)$/) {
+    say(defined $line && $line =~ /^no (.*)/ ? "the viewer takes no files: $1" : 'the relay did not answer');
+    exit play_here($file);
+}
+say("channel $1 to the viewer: lending $name ($root/), "
+    . ($mirror ? 'to browse' : "to play $lent"));
+send_msg(HELLO, 0, PROTO, 0, $name);
+exit serve($sock);
+
+# --- the relay ---------------------------------------------------------------
+
+sub connect_relay {
+    return undef unless $ENV{DISPLAY};
+    my $out = `xprop -root _TIGHTVNC_FILES 2>/dev/null`;
+    my ($abs) = $out =~ /^_TIGHTVNC_FILES\(STRING\) = "\@([\w.-]+)"/m;
+    unless ($abs) {
+        say("no TightVNC relay that lends files in $ENV{DISPLAY}");
+        return undef;
+    }
+    socket(my $s, AF_UNIX, SOCK_STREAM, 0) or return undef;
+    unless (connect($s, pack_sockaddr_un("\0$abs"))) {
+        say("the relay's files socket \@$abs: $!");
+        return undef;
+    }
+    $s->autoflush(1);
+    return $s;
+}
+
+sub read_line {
+    my ($s) = @_;
+    my $l = '';
+    while (length($l) < 512) {
+        my $n = sysread($s, my $c, 1);
+        return undef unless $n;
+        return $l if $c eq "\n";
+        $l .= $c;
+    }
+    return undef;
+}
+
+sub read_full {
+    my ($n) = @_;
+    my $buf = '';
+    while (length($buf) < $n) {
+        my $got = sysread($sock, $buf, $n - length($buf), length($buf));
+        return undef unless $got;
+    }
+    return $buf;
+}
+
+sub send_msg {
+    my ($type, $req, $a, $b, $payload) = @_;
+    $payload //= '';
+    my $m = pack($HDR_FMT, $type, length($payload), 0, $req, $a, $b) . $payload;
+    while (length $m) {
+        my $n = syswrite($sock, $m);
+        die "write: $!\n" unless defined $n && $n > 0;
+        substr($m, 0, $n, '');
+    }
+}
+
+# --- the provider ------------------------------------------------------------
+
+# a path in the tree lent, here; undef for one that would leave it (with
+# --root, by a link too)
+sub here {
+    my ($p) = @_;
+    return undef unless $p =~ m{^/} && $p !~ m{(^|/)\.\.(/|$)} && $p !~ /\0/;
+    my $h = $root . ($p eq '/' ? '' : $p) || '/';
+    if ($root ne '') {
+        my $real = realpath($h);
+        return undef if defined $real && $real ne $root && substr($real, 0, length($root) + 1) ne "$root/";
+    }
+    return $h;
+}
+
+# the attributes of what a path leads to (links followed: chanfs shows no links)
+sub attr_of {
+    my ($path) = @_;
+    my @st = stat($path) or return undef;
+    return pack($ATTR_FMT, $st[2], $st[3], $st[7], $st[9]);
+}
+
+sub serve {
+    $SIG{PIPE} = 'IGNORE';
+    # the viewer's chanfs names the tree's directory, or the channel closes
+    # first: then the viewer could not take it after all
+    while (defined(my $h = read_full(HDR))) {
+        my ($type, $plen, undef, $req, $a, $b) = unpack($HDR_FMT, $h);
+        return 1 if $plen > MAX_PAYLOAD;
+        my $payload = $plen ? read_full($plen) : '';
+        last unless defined $payload;
+        if ($type == NAME) {
+            $named = 1;
+            print STDERR "xpra-player: lent to the viewer as $payload/\n" if $verbose || $mirror;
+        } elsif ($type == STAT) {
+            my $p = here($payload);
+            my $at = defined $p ? attr_of($p) : undef;
+            if (defined $at) { send_msg(ATTR, $req, 0, 0, $at) }
+            else             { send_msg(ERROR, $req, defined $p ? ($! + 0 || ENOENT) : EINVAL, 0) }
+        } elsif ($type == READDIR) {
+            readdir_reply($req, $payload);
+        } elsif ($type == READ) {
+            read_reply($req, $payload, $a, $b);
+        } elsif ($type == OPEN) {
+            say("opened there: $payload");
+        } elsif ($type == CLOSE) {
+            say("closed there: $payload");
+            close(delete $open{$payload}) if $open{$payload};
+        }
+        # HELLO from chanfs, and types not known: nothing to do
+    }
+    unless ($named || $mirror) {
+        say('the viewer closed the channel before taking the tree');
+        return play_here($file);
+    }
+    say('the viewer has closed the channel');
+    return 0;
+}
+
+sub readdir_reply {
+    my ($req, $dir) = @_;
+    my $p = here($dir);
+    my $dh;
+    unless (defined $p && opendir($dh, $p)) {
+        send_msg(ERROR, $req, defined $p ? ($! + 0 || EIO) : EINVAL, 0);
+        return;
+    }
+    my @names = sort grep { $_ ne '.' && $_ ne '..' && !/\// } readdir($dh);
+    closedir($dh);
+    my $out = '';
+    for my $n (@names) {
+        next if $root ne '' && !defined here(($dir eq '/' ? '' : $dir) . "/$n");   # a link out of --root
+        my $at = attr_of("$p/$n") // next;      # a dangling link: not shown
+        my $entry = $at . pack('v', length($n)) . $n;
+        if (length($out) + length($entry) > (1 << 20)) {
+            send_msg(DIRENTS, $req, 0, 1, $out);    # more follow
+            $out = '';
+        }
+        $out .= $entry;
+    }
+    send_msg(DIRENTS, $req, 0, 0, $out);
+}
+
+sub read_reply {
+    my ($req, $path, $off, $len) = @_;
+    my $p = here($path);
+    unless (defined $p) { send_msg(ERROR, $req, EINVAL, 0); return }
+    $len = MAX_PAYLOAD if $len > MAX_PAYLOAD;
+    my $fh = $open{$path};
+    unless ($fh) {
+        unless (open($fh, '<:raw', $p)) { send_msg(ERROR, $req, $! + 0 || EIO, 0); return }
+        # kept while it is open there (until CLOSE): reads come in a row
+        $open{$path} = $fh;
+    }
+    my $buf = '';
+    unless (sysseek($fh, $off, 0)) { send_msg(ERROR, $req, $! + 0 || EIO, 0); return }
+    while (length($buf) < $len) {
+        my $n = sysread($fh, $buf, $len - length($buf), length($buf));
+        unless (defined $n) { send_msg(ERROR, $req, $! + 0 || EIO, 0); return }
+        last if $n == 0;
+    }
+    send_msg(DATA, $req, 0, 0, $buf);
+}
+
+# --- here instead ------------------------------------------------------------
+
+sub play_here {
+    my ($f) = @_;
+    if ($mirror) {
+        print STDERR "xpra-player: no viewer to lend the tree to\n";
+        return 1;
+    }
+    my @cmd;
+    if ($ENV{XPRA_PLAYER_LOCAL}) {
+        @cmd = split ' ', $ENV{XPRA_PLAYER_LOCAL};
+    } else {
+        for my $p (qw(vlc mpv mplayer xdg-open)) {
+            if (grep { -x "$_/$p" } split /:/, $ENV{PATH} // '/usr/bin:/bin') { @cmd = ($p); last }
+        }
+    }
+    @cmd or fail("no player here (vlc, mpv, mplayer, xdg-open; or XPRA_PLAYER_LOCAL)");
+    say("playing $f here with $cmd[0]");
+    exec(@cmd, $f) or fail("$cmd[0]: $!");
+}

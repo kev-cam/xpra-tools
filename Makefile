@@ -37,11 +37,11 @@ FORCE            ?=
 XPRA_VIEW        ?= yes
 
 BINS = launch-xpra show-x11 find-xpra find-xpra-gocryptfs xpra-helper xpra-web \
-       xpra-pod xpra-pod-build
+       xpra-pod xpra-pod-build xpra-player
 
 LIBS = lib/XpraPod/Registry.pm
 
-APPS = xpra-helper.desktop
+APPS = xpra-helper.desktop xpra-player.desktop
 
 INSTALL ?= install
 
@@ -116,6 +116,8 @@ check '/usr/bin/perl -MTk -e 1' libtk-perl 'Perl/Tk (find-xpra chooser window)';
 check '[ -x /usr/bin/ssh-askpass ]' ssh-askpass-gnome \
                          'ssh-askpass GUI (find-xpra password prompts; any /usr/bin/ssh-askpass provider works: ssh-askpass-gnome, ssh-askpass, ksshaskpass, ...)'; \
 check_opt 'command -v nmap'   nmap   'nmap — fallback discovery if NET_MGR_LISTEN unset'; \
+check_opt 'command -v xprop' x11-utils 'xprop — xpra-player finds the TightVNC relay that lends files with it'; \
+check_opt 'command -v chanfs' chanfs 'chanfs (the libfuse fork'"'"'s) — xpra-view takes files lent by xpra-player with it'; \
 check_opt 'command -v sudo-cat' sudo-cat 'sudo-cat — required by show-x11 to read /proc/*/cmdline'; \
 check_opt 'command -v gocryptfs' gocryptfs 'gocryptfs — needed only if ~/.ssh/keys-gocryptfs is configured (find-xpra-gocryptfs mounts the cleartext at ~/.keys on demand)'; \
 check_opt 'command -v fusermount' fuse 'fusermount — companion to gocryptfs; same condition as above'; \

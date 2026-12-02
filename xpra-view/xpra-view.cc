@@ -135,6 +135,9 @@ void say(const char *fmt, ...)
     va_end(ap);
 }
 
+// files lent in the session (files.cc)
+Files files(conn, [](const std::string &line) { say("%s", line.c_str()); });
+
 long long nowMs()
 {
     struct timespec ts;
@@ -1560,6 +1563,9 @@ void sendHello()
     // same server then sends every window, as to any client.
     if (appModel.active)
         xwKeyBool(b, "tightvnc.apps", 1);
+    // a chanfs here: a TightVNC relay's files can be lent to us (files.cc)
+    if (files.available())
+        xwKeyInt(b, "tightvnc.files", 1);
     // A stock server builds its side of the connection from what the hello
     // asks for: without these it takes no pings, and drops every pointer
     // packet without a word.
@@ -1705,6 +1711,8 @@ bool handlePacket(const XwValue *p, std::string &why)
 
     if (xwIsStr(type, "draw")) {
         handleDraw(p);
+    } else if (files.handle(p)) {
+        // lent files: chanfs-open, chanfs, chanfs-close
     } else if (xwIsStr(type, "hello")) {
         const XwValue *caps = xwItem(p, 1);
         helloDone = true;
@@ -2113,15 +2121,18 @@ int session(std::string &why)
             return 2;
         }
 
-        if (!XPending(dpy)) {
-            struct pollfd fds[2];
+        {
+            std::vector<struct pollfd> fds(2);
             fds[0].fd = xfd;
             fds[0].events = POLLIN;
             fds[1].fd = conn.readFd();
             fds[1].events = POLLIN | (conn.wantWrite() ? POLLOUT : 0);
-            // packets read and left by the last slice wake nothing: with
-            // any, only look at what else there is, without waiting
-            int rc = poll(fds, 2, !drained ? 0 : clipOn ? 200 : 1000);
+            // and the sockets to chanfs of the files lent
+            files.addPollFds(fds);
+            // packets read and left by the last slice wake nothing, nor do
+            // X events queued already: with any, only look at what else
+            // there is, without waiting
+            int rc = poll(fds.data(), fds.size(), !drained || XPending(dpy) ? 0 : clipOn ? 200 : 1000);
             if (rc < 0 && errno != EINTR) {
                 why = std::string("poll: ") + strerror(errno);
                 return 2;
@@ -2130,6 +2141,9 @@ int session(std::string &why)
                 why = "the X display is gone";
                 return 0;
             }
+            if (rc < 0)
+                fds.resize(2);
+            files.afterPoll(fds);
         }
 
         while (XPending(dpy)) {
@@ -2225,6 +2239,11 @@ void usage()
           "  --jpeg                   let the server send lossy pictures (for slow links)\n"
           "  --show-desktop           show the session's desktop background window too\n"
           "  --no-clipboard           do not share the clipboard (CLIPBOARD, PRIMARY)\n"
+          "  --no-files               take no files lent in the session (xpra-player)\n"
+          "  --files-dir=DIR          where chanfs mounts files lent in the session\n"
+          "                           (default: $XDG_RUNTIME_DIR/xpra-view/files)\n"
+          "  --player=COMMAND         what plays a file lent (default: $XPRA_VIEW_PLAYER,\n"
+          "                           else vlc, mpv or mplayer)\n"
           "  --no-reconnect           exit when the connection is lost or the server is\n"
           "                           upgraded\n"
           "  -v, --verbose            say what is going on\n"
@@ -2238,6 +2257,9 @@ void usage()
 int main(int argc, char **argv)
 {
     std::string target, sshCommand, remoteCommand;
+    // files lent in the session (files.cc)
+    std::string filesDir, playerCommand;
+    bool noFiles = false;
     bool reconnect = true, listOnly = false;
     int listWait = 0;
     for (int i = 1; i < argc; i++) {
@@ -2266,6 +2288,12 @@ int main(int argc, char **argv)
             showDesktop = true;
         else if (a == "--no-clipboard")
             clipboardWanted = false;
+        else if (a == "--no-files")
+            noFiles = true;
+        else if (a.compare(0, 12, "--files-dir=") == 0 && a.size() > 12)
+            filesDir = a.substr(12);
+        else if (a.compare(0, 9, "--player=") == 0)
+            playerCommand = a.substr(9);
         else if (a.compare(0, 6, "--ssh=") == 0)
             sshCommand = a.substr(6);
         else if (a.compare(0, 17, "--remote-command=") == 0)
@@ -2322,6 +2350,8 @@ int main(int argc, char **argv)
     // Before the first connection: the hello asks for a TightVNC server's
     // applications only when they are to be chosen among.
     appModel.active = !appModel.patterns.empty() || chooseWanted;
+    // where chanfs and a player are: files lent in the session are taken
+    files.configure(noFiles, filesDir, playerCommand, verbose);
 
     dpy = XOpenDisplay(nullptr);
     if (!dpy) {
@@ -2419,6 +2449,7 @@ int main(int argc, char **argv)
             helloDone = false;          // nothing is sent until the next hello
             destroyAll();
             clipEnd();
+            files.endSession();
             XFlush(dpy);
             conn.close();
             if (rc == 0)
