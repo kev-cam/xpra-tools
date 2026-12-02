@@ -5524,6 +5524,8 @@ sub _relay_apps_dialog {
                      -foreground => '#555555', -justify => 'left',
                      -anchor => 'w', -wraplength => 600)
             ->pack(-anchor => 'w');
+        $top->update('idletasks');
+        $top->geometry('');            # (as large as it now asks to be, as below)
         $relay_btn->configure(-text => 'Retry', -state => 'normal',
                               -command => sub {
                                   $close->();
@@ -5579,8 +5581,9 @@ sub _relay_apps_dialog {
                     . 'opens no chooser. ' . $whole_hint);
         my @tick = map { $_->{relayed} ? 1 : 0 } @apps;
         if (@apps) {
-            # Rows in a canvas that scrolls once they would fill more than
-            # 3/5 of the screen (as in the --pick host chooser).
+            # Rows in a canvas as tall as they are, up to half the screen,
+            # with a scrollbar whenever they are taller than the room they
+            # have (past that half, or once the window is made smaller).
             my $outer = $body->Frame->pack(-fill => 'both', -expand => 1);
             my $canvas = $outer->Canvas(-borderwidth => 0,
                                         -highlightthickness => 0);
@@ -5590,18 +5593,31 @@ sub _relay_apps_dialog {
             $canvas->pack(-side => 'left', -fill => 'both', -expand => 1);
             my $grid = $canvas->Frame;
             $canvas->createWindow(0, 0, -window => $grid, -anchor => 'nw');
-            my $cap_h = int($top->screenheight * 0.6);
+            my $cap_h = int($top->screenheight * 0.5);
+            my $fit_sb = sub {
+                return unless Tk::Exists($canvas);
+                if ($grid->reqheight > $canvas->height + 1) {
+                    $sb->pack(-side => 'right', -fill => 'y', -before => $canvas)
+                        unless $sb->ismapped;
+                } elsif ($sb->ismapped) {
+                    $sb->packForget;
+                }
+            };
             $grid->bind('<Configure>', sub {
                 $canvas->configure(-scrollregion => [ $canvas->bbox('all') ]);
                 my $h = $grid->reqheight;
                 $canvas->configure(-width  => $grid->reqwidth,
                                    -height => $h > $cap_h ? $cap_h : $h);
-                $sb->pack(-side => 'right', -fill => 'y', -before => $canvas)
-                    if $h > $cap_h && !$sb->ismapped;
+                $fit_sb->();
             });
+            $canvas->Tk::bind('<Configure>', $fit_sb);
+            # the wheel anywhere in the dialog (its rows' widgets included:
+            # the toplevel is in every one's bindtags)
             for my $ev ('<Button-4>', '<Button-5>') {
                 my $d = $ev eq '<Button-4>' ? -3 : 3;
-                $canvas->Tk::bind($ev, sub { $canvas->yview('scroll', $d, 'units') });
+                $top->bind($ev, sub {
+                    $canvas->yview('scroll', $d, 'units') if Tk::Exists($canvas);
+                });
             }
             for my $i (0 .. $#apps) {
                 my $app = $apps[$i];
@@ -5635,6 +5651,11 @@ sub _relay_apps_dialog {
             -state    => $can_choose ? 'normal' : 'disabled')
             ->pack(-anchor => 'w', -pady => [8, 0]);
         _x_name($choose_cb, $can_choose ? 'and a chooser' : 'no chooser');
+        # The dialog as large as it now asks to be: one the window manager
+        # placed while it was asking keeps that size otherwise (marco does),
+        # showing only the first application.
+        $top->update('idletasks');
+        $top->geometry('');
         my $relay = sub {
             my %seen;
             my @sel = grep { !$seen{$_}++ }
