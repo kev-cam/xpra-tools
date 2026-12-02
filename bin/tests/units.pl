@@ -26,7 +26,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _remembered_action _bump_usage _row_pids _row_forget
               _row_start _relay_running _row_viewers _disconnect_pids
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
-              _machine_ip);
+              _machine_ip _host_xpra_forced _apply_xpra_setting);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -663,6 +663,45 @@ for my $c (
           '192.168.223.117 1');
     check('machine: another, at an address it can be reached at',
           join(' ', _machine_ip($nas3, { '192.168.223.117' => 1 }, $nets)), '192.168.223.221 0');
+}
+
+{
+    # A host whose VNC desktops the user said serve Xpra (Add/Edit host,
+    # Settings): _extra_hosts entry with xpra, by name or address.
+    $SETTINGS = { _extra_hosts => [ { name => 'nas3', ip => '192.168.223.221', xpra => 1, disp => 4 },
+                                    { name => 'lenny', ip => 'lenny' } ] };
+    check('xpra setting: by name', join(' ', map { $_ // '-' } _host_xpra_forced('nas3', undef)), '1 4');
+    check('xpra setting: by address', join(' ', map { $_ // '-' } _host_xpra_forced('x', '192.168.223.221')), '1 4');
+    check('xpra setting: a host without it', join(' ', map { $_ // '-' } _host_xpra_forced('lenny', 'lenny')), '0 -');
+    check('xpra setting: no such host', join(' ', map { $_ // '-' } _host_xpra_forced('other', undef)), '0 -');
+    my $vnc = { host => 'nas3', disp => ':2', disp_n => 2, kind => 'vnc', vnc_port => 5902 };
+    _apply_xpra_setting($vnc);
+    check('xpra setting: a VNC desktop is vnc+xpra', _kind_label($vnc), 'vnc+xpra');
+    my $pinned = { host => 'nas3', disp => ':4', disp_n => 4, kind => 'X', apps => '(root display)' };
+    _apply_xpra_setting($pinned);
+    check('xpra setting: the pinned display, taken for plain X, is vnc+xpra',
+          join(' ', _kind_label($pinned), $pinned->{vnc_port}, $pinned->{apps}), 'vnc+xpra 5904 (vnc)');
+    my $x0 = { host => 'nas3', disp => ':0', disp_n => 0, kind => 'X' };
+    _apply_xpra_setting($x0);
+    check('xpra setting: another plain X display stays X', _kind_label($x0), 'X');
+    my $xp = { host => 'nas3', disp => ':20', disp_n => 20, kind => 'xpra' };
+    _apply_xpra_setting($xp);
+    check('xpra setting: an xpra session stays xpra', _kind_label($xp), 'xpra');
+    my $other = { host => 'lenny', disp => ':2', disp_n => 2, kind => 'vnc' };
+    _apply_xpra_setting($other);
+    check('xpra setting: not on a host without it', _kind_label($other), 'vnc');
+    my $menu = join ',', @{ (_row_actions($pinned))[0] };
+    check('xpra setting: its menu has Attach and Xpra attach', $menu =~ /^Attach,Xpra attach,/ ? 1 : 0, 1);
+    # taken away: back as they were
+    $SETTINGS->{_extra_hosts}[0]{xpra} = 0;
+    _apply_xpra_setting($_) for $vnc, $pinned;
+    check('xpra setting taken away: the VNC desktop is vnc again', _kind_label($vnc), 'vnc');
+    check('xpra setting taken away: the pinned display is X again, as it was',
+          join(' ', _kind_label($pinned), $pinned->{apps}), 'X (root display)');
+    # a row found to be vnc+xpra by the probe is left so
+    my $found = { host => 'lenny', disp => ':3', disp_n => 3, kind => 'vnc', xpra_sock => 1 };
+    _apply_xpra_setting($found);
+    check('xpra setting: what the probe found stays', _kind_label($found), 'vnc+xpra');
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;

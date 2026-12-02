@@ -547,7 +547,11 @@ sub _ssh_config_users {
 sub usage { <<'EOF' }
 usage: find-xpra [options]
   --listen HOST[:PORT]  net-mgr address (default: $NET_MGR_LISTEN, then
-                        127.0.0.1:7531, then nmap-scan local /24 for :7531)
+                        127.0.0.1:7531, then nmap-scan local /24 for :7531);
+                        one asked for must answer, but with none found
+                        this machine and the hosts added by hand are
+                        probed (and with no sessions, the chooser opens
+                        in Add host)
   --user USER           ssh as USER and only show sessions owned by USER
   --ssh-user USER       override ssh user only (default: from ssh_config(5))
   --ssh-key FILE        ssh -i FILE (private key to authenticate with)
@@ -579,7 +583,9 @@ usage: find-xpra [options]
                         :20 (presumed plain X), displays over :1000, and
                         sessions whose only contents are session plumbing
   --host HOST           add HOST to the probe list (repeatable); if no
-                        sessions are discovered, offers :0 as fallback
+                        sessions are discovered, offers :0 as fallback;
+                        a HOST that does not answer (ssh cannot reach it
+                        or log in) ends find-xpra with status 1
   --debug               print the probe command for each candidate and
                         leave ssh's stderr attached so failures show why
   --version             print the version and build date, then exit
@@ -753,6 +759,11 @@ sub scan_net_mgr {
 
 # --- discover candidate hosts via net-mgr ---------------------------------
 
+# A net-mgr asked for (--listen, $NET_MGR_LISTEN, --scan) must answer;
+# one looked for and not found only means no discovery: this machine is
+# probed, and the hosts added by hand, and with nothing found the chooser
+# opens on Add host.
+my $listen_asked = defined $listen || $scan;
 unless (defined $listen) {
     if ($scan) {
         $listen = scan_net_mgr($no_local)
@@ -760,27 +771,42 @@ unless (defined $listen) {
     } elsif (probe_net_mgr('127.0.0.1:7531')) {
         $listen = '127.0.0.1:7531';
     } elsif (!$no_scan) {
-        $listen = scan_net_mgr($no_local)
-            or die "no net-mgr found locally or on the subnet; use --listen HOST\n";
+        $listen = scan_net_mgr($no_local);
+        warn "find-xpra: no net-mgr found locally or on the subnet: this machine and the hosts added by hand only\n"
+            unless defined $listen;
     } else {
-        die "no local net-mgr at 127.0.0.1:7531 and --no-scan set; use --listen HOST\n";
+        warn "find-xpra: no local net-mgr at 127.0.0.1:7531 (and --no-scan): this machine and the hosts added by hand only\n";
     }
 }
 
-my $cli = NetMgr::Client->new(listen => $listen);
-$cli->hello(consumer => "net-show-x11.$$");
-my $machines = $cli->snapshot(1, 'machines');
-my $ifaces   = $cli->snapshot(2, 'interfaces');
-my $addrs    = $cli->snapshot(3, 'addresses', where => "family = 'v4'");
-my $ports22  = $cli->snapshot(4, 'ports', where => "port = 22");
-my $aps      = $cli->snapshot(5, 'aps');
-# Service ports used to prioritise the --pick list.  X11: 6000-6063
-# (TCP-listening Xorg/Xvfb), VNC: 5900-5999, net-mgr: 7531.
-my $svc_ports = $cli->snapshot(6, 'ports',
-    where => "(port >= 6000 AND port <= 6063)"
-           . " OR (port >= 5900 AND port <= 5999)"
-           . " OR port = 7531");
-$cli->bye;
+my ($machines, $ifaces, $addrs, $ports22, $aps, $svc_ports) = ([], [], [], [], [], []);
+if (defined $listen) {
+    my $ok = eval {
+        my $cli = NetMgr::Client->new(listen => $listen);
+        $cli->hello(consumer => "net-show-x11.$$");
+        $machines = $cli->snapshot(1, 'machines');
+        $ifaces   = $cli->snapshot(2, 'interfaces');
+        $addrs    = $cli->snapshot(3, 'addresses', where => "family = 'v4'");
+        $ports22  = $cli->snapshot(4, 'ports', where => "port = 22");
+        $aps      = $cli->snapshot(5, 'aps');
+        # Service ports used to prioritise the --pick list.  X11: 6000-6063
+        # (TCP-listening Xorg/Xvfb), VNC: 5900-5999, net-mgr: 7531.
+        $svc_ports = $cli->snapshot(6, 'ports',
+            where => "(port >= 6000 AND port <= 6063)"
+                   . " OR (port >= 5900 AND port <= 5999)"
+                   . " OR port = 7531");
+        $cli->bye;
+        1;
+    };
+    unless ($ok) {
+        my $why = $@ // 'failed';
+        $why =~ s/ at \S+ line \d+.*//s;
+        die "find-xpra: net-mgr at $listen: $why\n" if $listen_asked;
+        warn "find-xpra: net-mgr at $listen: $why: this machine and the hosts added by hand only\n";
+        ($machines, $ifaces, $addrs, $ports22, $aps, $svc_ports) = ([], [], [], [], [], []);
+        undef $listen;
+    }
+}
 
 my %ap_mac  = map { $_->{mac} => 1 } @$aps;
 my %ssh_mac = map { $_->{mac} => 1 } @$ports22;
@@ -832,7 +858,7 @@ for my $m (@$machines) {
 # unless it's loopback (covered by the localhost probe; adding 127.0.0.1
 # would either duplicate it or, with --no-local, ssh-probe ourselves
 # under the wrong host label).
-my ($mgr_host) = split /:/, $listen, 2;
+my ($mgr_host) = split /:/, ($listen // '127.0.0.1'), 2;
 my $mgr_is_local = $mgr_host =~ /^(?:127\.|::1$|localhost$)/
                 || $local_ip{$mgr_host};
 unless ($mgr_is_local
@@ -1313,6 +1339,71 @@ sub _mark_xpra_vnc {
     delete $s->{xpra_listed};      # its Info reads "(vnc)", not "(empty xpra)"
 }
 
+# Stop with status 1, saying why: on stderr, and in a window as well unless
+# with --list (find-xpra is often started from a menu, with no terminal).
+sub _fail {
+    my ($why) = @_;
+    print STDERR "find-xpra: $why\n";
+    exit 1 if $list_only || !$ENV{DISPLAY};
+    my $mw = _tk_mw();
+    $mw->title('find-xpra');
+    $mw->deiconify;
+    $mw->Label(-text => $why, -padx => 30, -pady => 30, -wraplength => 600)->pack;
+    # Destroy the window so MainLoop returns cleanly, then exit at
+    # the script level — calling `exit` directly from inside a Tk
+    # callback unwinds Perl while MainLoop is still on the stack and
+    # Tk's END handler then segfaults tearing down a half-live UI.
+    $mw->Button(-text => 'Close', -command => sub { $mw->destroy })->pack(-pady => 6);
+    Tk::MainLoop();
+    exit 1;
+}
+
+# Whether the user has said, in Add/Edit host or the host's Settings, that
+# the VNC desktops of host $host (or $ip) serve Xpra clients too (TightVNC's
+# Xvnc -xpra): for when the probe cannot tell (it cannot log in, or the Xvnc
+# was started with -xprasocket, or by a wrapper ps does not show as such).
+# (forced, the host's pinned display or undef).
+sub _host_xpra_forced {
+    my ($host, $ip) = @_;
+    for my $e (@{ $SETTINGS->{_extra_hosts} || [] }) {
+        next unless $e->{xpra};
+        for my $k (grep { defined && length } $host, $ip) {
+            return (1, $e->{disp})
+                if ($e->{name} // '') eq $k || ($e->{ip} // '') eq $k;
+        }
+    }
+    return (0, undef);
+}
+
+# Row $s as its host's Xpra setting says (_host_xpra_forced): a VNC desktop
+# there is shown as vnc+xpra, and so is a display taken for plain X that is
+# the host's pinned display or has a VNC port (what a probe that could not
+# log in leaves).  Undone when the setting is taken away.
+sub _apply_xpra_setting {
+    my ($s) = @_;
+    my ($forced, $pin) = _host_xpra_forced($s->{host}, $s->{ip});
+    if ($forced) {
+        return if $s->{xpra_sock};
+        my $k  = $s->{kind} // '';
+        my $dn = $s->{disp_n};
+        ($dn) = ($s->{disp} // '') =~ /^:(\d+)$/ unless defined $dn;
+        return unless $k eq 'vnc'
+            || ($k eq 'X' && (defined $s->{vnc_port}
+                              || (defined $pin && defined $dn && $pin == $dn)));
+        $s->{_xpra_set} = $k;
+        $s->{_xpra_set_apps} = $s->{apps};
+        $s->{kind}      = 'vnc';
+        $s->{xpra_sock} = 1;
+        $s->{vnc_port} //= 5900 + $dn if defined $dn;
+        delete $s->{xpra_listed};
+        $s->{apps} = '(vnc)' if ($s->{apps} // '') eq '(root display)';
+    } elsif (defined(my $was = delete $s->{_xpra_set})) {
+        $s->{kind} = $was;
+        $s->{apps} = delete $s->{_xpra_set_apps};
+        delete $s->{xpra_sock};
+    }
+}
+
 # The kind of a session as shown: "vnc+xpra" for a VNC desktop whose Xvnc
 # also serves Xpra clients (-xpra).
 sub _kind_label {
@@ -1397,10 +1488,13 @@ for my $c (@candidates) {
             my $in_vnc    = 0;
             my $in_disps  = 0;
             my $in_psvnc  = 0;
+            my $answered  = 0;
             my %vnc_seen;
             while (defined(my $line = <$oh>)) {
                 chomp $line;
                 _dbg("[debug] $c->{name}> $line");
+                # (it answered: --host checks this)
+                print { $pipe } "__ok__\t$c->{name}\n" unless $answered++;
                 if ($line eq '__XPRA__')     { $in_xpra = 1; $in_xstart = 0; $in_vnc = 0; $in_disps = 0; $in_psvnc = 0; next }
                 if ($line eq '__XSTART__')  { $in_xpra = 0; $in_xstart = 1; $in_vnc = 0; $in_disps = 0; $in_psvnc = 0; next }
                 if ($line eq '__VNC__')     { $in_xpra = 0; $in_xstart = 0; $in_vnc = 1; $in_disps = 0; $in_psvnc = 0; next }
@@ -1507,6 +1601,7 @@ my @psxpra;          # [{host, disp_n, user}, ...] (from ps xpra scan)
 my %vnc_users;       # "$host\t$user" -> 1 (users running a VNC server)
 my %remote_id;       # candidate-name -> machine-id (from `show-x11 -id`)
 my %remote_host;     # candidate-name -> remote `hostname`
+my %answered;        # candidate-name -> 1: its probe printed something
 my %xs_for_host;     # candidate-name -> [ {disp_n, cmd}, ... ]
 my %buf;
 my $deadline = time + $overall_to;
@@ -1524,6 +1619,8 @@ while ($sel->count) {
             if ($line =~ /^__id\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
                 $remote_host{$1} = $2;
                 $remote_id{$1}   = $3;
+            } elsif ($line =~ /^__ok__\t(.*)$/) {
+                $answered{$1} = 1;
             } elsif ($line =~ /^__xpra__\t([^\t]*)\t([^\t]*)$/) {
                 $xpra_listed{"$1\t$2"} = 1;
             } elsif ($line =~ /^__xs__\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
@@ -1569,6 +1666,17 @@ for my $pid (keys %pid_for) {
         kill 'KILL', $pid;
         waitpid($pid, 0);
     }
+}
+
+# A host asked for with --host must answer: one whose probe got nothing
+# back (ssh could not reach it, or log in) ends find-xpra, instead of a row
+# that cannot be used.  (Found by discovery, or added by hand in an earlier
+# run, a host that does not answer is only left out.)
+for my $h (@extra_hosts) {
+    my ($c) = grep { ($_->{name} // '') eq $h || ($_->{ip} // '') eq $h } @candidates;
+    next if $c && ($c->{local} || $answered{ $c->{name} // '' });
+    _fail("--host $h: no answer (ssh could not reach it, or log in"
+          . ($no_prompt ? ", with --no-prompt" : '') . ")");
 }
 
 # Dedupe aliased hosts: every show-x11 -id call printed `# host: H id: M`
@@ -1898,6 +2006,9 @@ for my $s (@sessions) {
                           (defined $c->{_inner_disp} ? (inner_disp => $c->{_inner_disp}) : ()) };
     }
 }
+# The hosts the user said serve Xpra on their VNC desktops (before the
+# filter below, which would drop a display taken for plain X).
+_apply_xpra_setting($_) for @sessions;
 unless ($all || $any) {
     # Lower-bound only here (hide presumed-plain-X displays under :20).
     # The high-display ceiling is applied as a single final gate further
@@ -2208,21 +2319,12 @@ unless ($all || $any) {
 _dbg("[debug] parent: " . scalar(@sessions) . " sessions ready, "
      . ($list_only ? '--list mode' : 'about to open Tk chooser'));
 
+# Nothing found: --list says so (status 1); the chooser opens empty, in
+# Add host (once its window is up, below).
+my $open_add_host;
 unless (@sessions) {
     if ($list_only) { print STDERR "no X11/xpra/VNC sessions found\n"; exit 1 }
-    my $mw = _tk_mw();
-    $mw->title('find-xpra');
-    $mw->deiconify;
-    $mw->Label(-text => 'No X11/xpra/VNC sessions found.', -padx => 30, -pady => 30)
-       ->pack;
-    # Destroy the window so MainLoop returns cleanly, then exit at
-    # the script level — calling `exit` directly from inside a Tk
-    # callback unwinds Perl while MainLoop is still on the stack and
-    # Tk's END handler then segfaults tearing down a half-live UI.
-    $mw->Button(-text => 'Close', -command => sub { $mw->destroy })
-       ->pack(-pady => 6);
-    Tk::MainLoop();
-    exit 1;
+    $open_add_host = 1;
 }
 
 if ($list_only) {
@@ -2419,8 +2521,19 @@ sub _pack_host_form_fields {
                 ->pack(-padx => 8);
         }
     }
+    # The host's VNC desktops serve Xpra too (_host_xpra_forced).
+    unless ($skip->{xpra}) {
+        $vals{xpra} = $defaults->{xpra} ? 1 : 0;
+        $parent->Checkbutton(
+            -text     => "Its VNC desktops serve Xpra too\n"
+                       . "(TightVNC Xvnc -xpra): shown as vnc+xpra,\n"
+                       . "whose Attach relays their applications",
+            -variable => \$vals{xpra}, -anchor => 'w', -justify => 'left',
+        )->pack(-padx => 8, -pady => [10, 2], -anchor => 'w');
+    }
     my $collect = sub {
         my %out;
+        $out{xpra} = 1 if $vals{xpra};
         for my $k (qw(name ip user)) {
             my $v = $vals{$k};
             $v =~ s/^\s+|\s+$//g;
@@ -2620,6 +2733,7 @@ sub _add_host_probe {
     $entry->{user}       = $host_user  if defined $host_user;
     $entry->{disp}       = $host_disp  if defined $host_disp;
     $entry->{inner_disp} = $host_inner if defined $host_inner;
+    $entry->{xpra}       = 1           if $h->{xpra};
     push @$extras, $entry;
     _save_settings($SETTINGS);
     _keys_ensure();
@@ -3178,6 +3292,7 @@ sub _row_visible {
 }
 sub _render_row {
     my ($s) = @_;
+    _apply_xpra_setting($s);       # (the host's Xpra setting may be new)
     return 0 unless _row_visible($s);
     my @info;
     push @info, _kind_label($s) if defined $s->{kind} && $s->{kind} ne 'xpra';
@@ -3552,6 +3667,7 @@ sub _row_actions {
 }
 for my $s (@sessions) { _render_row($s) }
 $mw->after(50, $_update_scroll);
+$mw->after(300, sub { _add_host_probe($mw) }) if $open_add_host;
 
 # Re-render every row from scratch — used by the "known hosts only"
 # toggle.  Destroys current row widgets, resets the grid row counter, and
@@ -4001,7 +4117,8 @@ sub _show_settings {
         ->pack(-anchor => 'w', -padx => 12, -pady => [12, 4]);
     my $disp_box = $body->Frame->pack(-anchor => 'w', -padx => 30);
     my $disp_fields = _pack_host_form_fields($disp_box,
-        { disp => $cur_disp, inner_disp => $cur_inner },
+        { disp => $cur_disp, inner_disp => $cur_inner,
+          xpra => ($extra_entry && $extra_entry->{xpra}) },
         skip => { name => 1, ip => 1, user => 1 });
 
     # Hide this session (host+display): hidden sessions show only via the
@@ -4056,7 +4173,8 @@ sub _show_settings {
         my $dvals = $disp_fields->{collect}->();
         my $want_persist = $extra_entry
                         || defined $dvals->{disp}
-                        || defined $dvals->{inner_disp};
+                        || defined $dvals->{inner_disp}
+                        || $dvals->{xpra};
         if ($want_persist) {
             unless ($extra_entry) {
                 $extra_entry = { name => $host, ip => ($s->{ip} // $host) };
@@ -4066,6 +4184,8 @@ sub _show_settings {
                 if (defined $dvals->{$k}) { $extra_entry->{$k} = $dvals->{$k} }
                 else                      { delete $extra_entry->{$k} }
             }
+            if ($dvals->{xpra}) { $extra_entry->{xpra} = 1 }
+            else                { delete $extra_entry->{xpra} }
         }
 
         # Store an explicit 0/1 (not delete-when-0) so un-hiding the local

@@ -29,6 +29,9 @@ attach"; "Relay apps...").
              name, the whole name (ps -o user:32), and with one that knows
              no width (busybox's, which cuts it to 8 characters with no
              "+"), still the desktop
+    hosts    a net-mgr asked for (--listen) that does not answer stops
+             find-xpra; so does a --host that does not answer (status 1,
+             saying so), where a host added by hand earlier is left out
     dialog   the dialog on an Xvfb, driven with xdotool, against stand-ins
              for xpra-view (fake-xpra-view), the VNC viewer (fake-net-vnc),
              ps (busybox's: it knows no width and cuts the desktops'
@@ -1357,6 +1360,33 @@ def test_dialog(workdir, procs):
     no_complaints("")
 
 
+def test_hosts(workdir, procs):
+    """a net-mgr asked for that does not answer stops find-xpra; so does a --host that does not answer (status 1, saying so), where a host added by hand earlier is only left out"""
+    net_mgr = start_net_mgr(procs, workdir)
+    cfg = write_config(workdir, keep=())
+    env = clean_env(XDG_CONFIG_HOME=cfg, TMPDIR=workdir)
+
+    def run(argv):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=90, env=env, cwd=workdir)
+
+    # --listen at an address where nothing answers
+    dead = "127.0.0.1:%d" % free_port()
+    r = run(find_xpra_argv(dead, "--list"))
+    expect(r.returncode != 0 and "net-mgr at " + dead in r.stderr
+           and "added by hand only" not in r.stderr and "sessions found" not in r.stderr,
+           "--listen %s (nothing there) did not stop find-xpra there: status %d, %s"
+           % (dead, r.returncode, r.stderr.strip()[-300:]))
+    # --host at an address nothing answers at (TEST-NET-1)
+    r = run(find_xpra_argv(net_mgr, "--list", "--timeout", "2", "--host", "192.0.2.1"))
+    expect(r.returncode == 1 and "--host 192.0.2.1: no answer" in r.stderr,
+           "--host 192.0.2.1 (nothing there): status %d, %s" % (r.returncode, r.stderr.strip()[-300:]))
+    # the same host added by hand in an earlier run: left out, no failure
+    cfg = write_config(workdir, keep=(), _extra_hosts=[{"name": "192.0.2.1", "ip": "192.0.2.1"}])
+    r = run(find_xpra_argv(net_mgr, "--list", "--timeout", "2"))
+    expect(r.returncode == 0 and "no answer" not in r.stderr,
+           "a host added by hand that does not answer: status %d, %s" % (r.returncode, r.stderr.strip()[-300:]))
+
+
 def test_attach(workdir, procs):
     need("Xvfb", "xdotool", "xwininfo", "xclock", "xpra")
     if subprocess.run(["perl", "-MTk", "-e", "1"], capture_output=True).returncode != 0:
@@ -1463,7 +1493,7 @@ def test_attach(workdir, procs):
     expect(not bad, "find-xpra complained:\n" + "".join(bad[:10]))
 
 
-TESTS = [("syntax", test_syntax), ("units", test_units), ("probe", test_probe), ("dialog", test_dialog),
+TESTS = [("syntax", test_syntax), ("units", test_units), ("probe", test_probe), ("hosts", test_hosts), ("dialog", test_dialog),
          ("attach", test_attach)]
 
 
