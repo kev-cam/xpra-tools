@@ -1032,13 +1032,14 @@ def test_dialog(workdir, procs):
     expect(last("term")[1] == every[1], "the relay of step 6 was not stopped: %s" % calls(state))
     expect(fourth[2:] == ["--app=@3", ":%d" % a], "relay: %s" % fourth)
 
-    # 9. A desktop to be reached as another user (here: a per-host ssh user
-    #    set for localhost, with a key for that user in the Keys settings):
+    # 9. A desktop to be reached as another user (here: root set as the
+    #    per-host ssh user for localhost, the one such user who overrides
+    #    the desktop's owner, with a key for root in the Keys settings):
     #    xpra-view goes through ssh://USER@localhost/N, with find-xpra's ssh
     #    options and the user's key in --ssh=, for the listing and the relay
     #    alike.  The stand-in connects nowhere: the commands are the test.
     stop_proc(fx)
-    config(localhost={"ssh_user": "relaytest"}, _user_keys={"relaytest": "/nonexistent/relaytest_key"})
+    config(localhost={"ssh_user": "root"}, _user_keys={"root": "/nonexistent/relaytest_key"})
     fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
     rows()
     choose(0, 3)                             # the relay of step 8, adopted
@@ -1046,7 +1047,7 @@ def test_dialog(workdir, procs):
     scr.named(d, "stopped first")
     ssh = ("--ssh=ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new "
            "-o ServerAliveInterval=3 -o ServerAliveCountMax=2 -i /nonexistent/relaytest_key")
-    url = "ssh://relaytest@localhost/%d" % a
+    url = "ssh://root@localhost/%d" % a
     listing = last("list")
     expect(listing[2:] == ["--list", ssh, url], "listing: %s" % listing)
     scr.click(scr.named(d, "Relay"))
@@ -1273,7 +1274,7 @@ def test_dialog(workdir, procs):
     #     has a blank in its path, which xpra-view's --ssh= cannot carry),
     #     Attach's menu says why, lists nothing and offers no Relay all,
     #     but still Whole desktop (VNC), the VNC viewer.
-    config(localhost={"ssh_user": "relaytest"}, _user_keys={"relaytest": "/no such/relaytest key"})
+    config(localhost={"ssh_user": "root"}, _user_keys={"root": "/no such/relaytest key"})
     lists, vncs, relays = count("list"), count("net-vnc"), count("relay")
     fx = procs.popen(find_xpra_argv(net_mgr), fx_log, env=env, cwd=workdir)
     rows()

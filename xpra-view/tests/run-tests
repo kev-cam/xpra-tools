@@ -1388,7 +1388,7 @@ def test_relay(ctx):
 
 
 def test_ssh(ctx):
-    """ssh://host/display, through a real ssh to this machine"""
+    """ssh://host/display, through a real ssh to this machine; under another host name, the socket found in /proc/net/unix"""
     need("xclock", "ssh")
     if ctx.kind != "tightvnc":
         raise Skip("one kind of server is enough for this")
@@ -1404,6 +1404,31 @@ def test_ssh(ctx):
     cli.window("over ssh", 25)
     time.sleep(0.5)
     same_pictures(srv, cli, "over ssh")
+    stop(cli.client)
+
+    # The far end under another host name (an Xvnc started before a
+    # rename), with an xpra that cannot help: the socket is not where the
+    # name says, and only the kernel's list of sockets (/proc/net/unix)
+    # finds it.
+    stub = os.path.join(ctx.dir, "farbin")
+    os.makedirs(stub)
+    for name, body in (("hostname", "echo renamed-host"), ("xpra", "echo stub xpra >&2; exit 1")):
+        with open(os.path.join(stub, name), "w") as f:
+            f.write("#!/bin/sh\n%s\n" % body)
+        os.chmod(os.path.join(stub, name), 0o755)
+    wrapper = os.path.join(ctx.dir, "ssh-renamed")
+    with open(wrapper, "w") as f:
+        f.write("#!/bin/sh\n# ssh, the far end with %s first on its PATH\n"
+                "last=\"\"; for a; do last=$a; done\n"
+                "n=$#; i=0; for a; do i=$((i+1)); [ $i -lt $n ] && set -- \"$@\" \"$a\"; done\n"
+                "shift $n\n"
+                "exec ssh -o BatchMode=yes \"$@\" \"env PATH=%s:/usr/bin:/bin $last\"\n" % (stub, stub))
+    os.chmod(wrapper, 0o755)
+    srv.run("xclock", "-title", "renamed")
+    time.sleep(1.5)
+    cli.attach(ctx.client, "ssh://localhost/%d" % srv.n, "--ssh=" + wrapper)
+    cli.window("renamed", 25)
+    expect("stub xpra" not in cli.client_log(), "the far end fell back to xpra: " + cli.client_log()[-300:])
 
 
 class FakeConnection:

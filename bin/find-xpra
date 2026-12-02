@@ -4871,12 +4871,13 @@ sub _name_cut {
 
 # Where xpra-view reaches a desktop's Xpra socket.  The socket is in the
 # home of the user who started the Xvnc (~/.xpra/HOST-N), so that user
-# logs in: an explicit per-host ssh user (host Settings, or the Add/Edit
-# host dialog) if there is one; else the owner of the display's socket
-# (here as it is now, on another machine as the probe found it:
-# xpra_user), and the Xvnc's owner from the ps record failing that.  A
-# name that ps cut short ("kevinca+") cannot log in: that is refused,
-# pointing to the host's SSH user setting.  The local
+# logs in: the owner of the display's socket (here as it is now, on
+# another machine as the probe found it: xpra_user), or the Xvnc's owner
+# as ps shows it, when that is a whole name; else an explicit per-host ssh
+# user (host Settings, or the Add/Edit host dialog), which wins anyway when
+# it is root; else the name ps shows.  A name that ps cut short
+# ("kevinca+") cannot log in: that is refused, pointing to the host's SSH
+# user setting.  The local
 # user's own desktop here is :N, another user's here
 # ssh://OWNER@localhost/N, one on another machine ssh://OWNER@NAME/N with
 # the host's ssh arguments (HostName, port) and this program's ssh options
@@ -4889,10 +4890,21 @@ sub _relay_target {
     my ($s, %o) = @_;
     my $dn = $s->{disp_n};
     return { error => "it has no display number" } unless defined $dn;
-    my $login = _host_login_user($s->{host}, $s->{ip});
-    unless (defined $login) {
-        $login = _display_owner($dn) if $s->{local};
-        $login //= $s->{xpra_user} // $s->{user};
+    # Only the socket's owner reaches it (~/.xpra is the owner's alone),
+    # root aside: a host's SSH user, one for all its desktops, is wrong for
+    # those of other users (nas3's :2 is wdkc's, its :4 claude's).
+    my $host_login = _host_login_user($s->{host}, $s->{ip});
+    my $owner = $s->{local} ? _display_owner($dn) : undef;
+    $owner //= $s->{xpra_user};
+    $owner = undef if defined $owner && !length $owner;
+    my $login;
+    if (defined $owner && !_name_cut($owner)
+            && !(defined $host_login && $host_login eq 'root')) {
+        $login = $owner;
+    } elsif (defined $host_login) {
+        $login = $host_login;
+    } else {
+        $login = $owner // $s->{user};
         $login = undef if defined $login && !length $login;
         return { error => "ps " . ($s->{local} ? 'here' : "on $s->{host}")
                         . " shows the name of the user who started its Xvnc "

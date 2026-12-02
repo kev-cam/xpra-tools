@@ -293,11 +293,21 @@ for my $c (
           "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3");
     check('relay: xpra_user wins over user', $T->(%nas3, user => 'dkc'),
           "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3");
+    # A host's SSH user is for its desktops whose owner is not known: the
+    # owner reaches the socket, another user does not (root aside).
     $SETTINGS = { nas3 => { ssh_user => 'wdkc', ssh_port => 2222 } };
-    check('relay: per-host ssh user and port', $T->(%nas3),
+    check('relay: the owner wins over the per-host ssh user (the port stays)', $T->(%nas3),
+          "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3 -p 2222");
+    check('relay: per-host ssh user, the owner not known',
+          $T->(%nas3, user => '', xpra_user => undef),
           "ssh://wdkc\@nas3/4 | $base -o HostName=192.168.15.3 -p 2222");
+    $SETTINGS = { nas3 => { ssh_user => 'root' } };
+    check('relay: a per-host root wins over the owner', $T->(%nas3),
+          "ssh://root\@nas3/4 | $base -o HostName=192.168.15.3");
     $SETTINGS = { _extra_hosts => [ { name => 'nas3', ip => '192.168.15.3', user => 'kc' } ] };
-    check('relay: Add-host user', $T->(%nas3),
+    check('relay: the owner wins over the Add-host user', $T->(%nas3),
+          "ssh://claude\@nas3/4 | $base -o HostName=192.168.15.3");
+    check('relay: Add-host user, the owner not known', $T->(%nas3, user => '', xpra_user => undef),
           "ssh://kc\@nas3/4 | $base -o HostName=192.168.15.3");
     $SETTINGS = { _ssh_extra_args => '-C  -Y' };
     $ssh_key = '/k/explicit';
@@ -415,9 +425,9 @@ for my $c (
     check('xpra attach: remote, the owner logs in', $X->(%nas3),
           "xpra attach --ssh=$base -o HostName=192.168.15.3 ssh://claude\@nas3/4 | ssh 1");
     $SETTINGS = { nas3 => { ssh_user => 'wdkc', ssh_port => 2222, dpi => 144 } };
-    check('xpra attach: per-host ssh user, port and dpi', $X->(%nas3),
+    check('xpra attach: per-host port and dpi; the owner, not the per-host user', $X->(%nas3),
           "xpra attach --ssh=$base -o HostName=192.168.15.3 -p 2222 --dpi=144 "
-          . "ssh://wdkc\@nas3/4 | ssh 1");
+          . "ssh://claude\@nas3/4 | ssh 1");
     my $key = "/home/x/my key's";
     $SETTINGS = { _user_keys => { claude => $key } };
     my $x = _xpra_vnc_attach_cmd({ %nas3 });

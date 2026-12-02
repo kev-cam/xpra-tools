@@ -330,15 +330,25 @@ bool Conn::open(const std::string &target, const std::string &ssh_command,
         // to the session's socket.  socat or nc do that at once and need
         // nothing else installed; "xpra _proxy" knows more places to look
         // and is what is left when neither is there, or no socket is found.
+        // Besides the usual places, the display's sockets that the kernel
+        // lists as listening (/proc/net/unix, which anyone can read: an
+        // Xvnc -xpra started under another host name or HOME, or another
+        // user's).  One found there that the login cannot reach (another
+        // user's ~/.xpra) is said, with whose the display is, instead of
+        // an xpra _proxy that cannot reach it either.
         // It is one word for the far end's shell, whichever that is: no
         // single quote inside, no exclamation mark.
         static const char *const relay =
-            "sh -c 'd=%d; h=$(hostname); r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; f=; "
-            "for s in \"$r/xpra/$h-$d\" \"$HOME/.xpra/$h-$d\" \"$r/xpra/$d/socket\"; do "
-            "if [ -S \"$s\" ]; then f=$s; "
+            "sh -c 'd=%d; h=$(hostname); r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; f=; u=; "
+            "for s in \"$r/xpra/$h-$d\" \"$HOME/.xpra/$h-$d\" \"$r/xpra/$d/socket\" "
+            "$(grep -oE \"[^ ]+/[.]?xpra/([^/ ]+-$d|$d/socket)\\$\" /proc/net/unix 2>/dev/null | sort -u); do "
+            "if [ -S \"$s\" ] && [ -w \"$s\" ]; then f=$s; "
             "if command -v socat >/dev/null 2>&1; then exec socat - \"UNIX-CONNECT:$s\"; fi; "
             "if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -e -U; then exec nc -U \"$s\"; fi; "
-            "fi; done; "
+            "elif [ -z \"$u\" ] && grep -qF \" $s\" /proc/net/unix 2>/dev/null; then u=$s; fi; done; "
+            "if [ -z \"$f\" ] && [ -n \"$u\" ]; then o=$(stat -c %U /tmp/.X11-unix/X$d 2>/dev/null); "
+            "echo \"xpra-view: the Xpra socket of display :$d on $h is $u, which $(id -un) cannot reach: "
+            "log in as ${o:-the user who started it}\" >&2; exit 1; fi; "
             "if command -v xpra >/dev/null 2>&1; then exec xpra _proxy :$d; fi; "
             "if [ -n \"$f\" ]; then echo \"xpra-view: $h has none of socat, nc -U, xpra to reach $f with\" >&2; "
             "else echo \"xpra-view: no Xpra session for display :$d on $h (no socket $HOME/.xpra/$h-$d)\" >&2; fi; "

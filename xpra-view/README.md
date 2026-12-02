@@ -39,9 +39,12 @@ libjpeg and zlib, and libbrotli if it is there. On Debian:
     xpra-view socket:///path/to/socket
 
 `ssh://` runs ssh, and at the far end `socat` or `nc -U` on the session's
-socket (`$XDG_RUNTIME_DIR/xpra/HOST-N` or `~/.xpra/HOST-N`); when neither is
-installed, or there is no socket in those places, `xpra _proxy :N`, which is
-what the stock client runs. So the far end needs one of the three, and a
+socket (`$XDG_RUNTIME_DIR/xpra/HOST-N` or `~/.xpra/HOST-N`, else one for the
+display that `/proc/net/unix` lists, as for an Xvnc started under another
+host name); when neither is installed, or there is no socket in those
+places, `xpra _proxy :N`, which is what the stock client runs. A socket
+found that the login cannot reach (another user's `~/.xpra`) is said, with
+the display's owner, who is the one to log in. So the far end needs one of the three, and a
 machine that only runs TightVNC's `Xvnc -xpra` needs no xpra at all.
 `--remote-command` replaces the lot, for a socket somewhere unusual:
 
