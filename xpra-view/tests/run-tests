@@ -4181,7 +4181,8 @@ def fake_player(ctx):
     path = os.path.join(ctx.dir, "fake-player")
     with open(path, "w") as f:
         f.write('#!/bin/sh\nn=$(ls %s | grep -c "^played-.*\\.path$")\nout=%s/played-$n\n'
-                'cat "$1" > "$out.bin"\nls "$(dirname "$1")" > "$out.ls"\necho "$1" > "$out.path"\n'
+                'cat "$1" > "$out.bin"\nls "$(dirname "$1")" > "$out.ls"\necho "$XDG_RUNTIME_DIR" > "$out.rt"\n'
+                'echo "$1" > "$out.path"\n'
                 'while [ ! -e %s/release ]; do sleep 0.1; done\n' % (ctx.dir, ctx.dir, ctx.dir))
     os.chmod(path, 0o755)
     return path
@@ -4281,7 +4282,12 @@ def test_files_fake(ctx):
 
     fake = FakeServer(hello=dict(TIGHT_HELLO, **{"tightvnc.files": 1}))
     try:
-        cli.attach(ctx.client, fake.target(), *opts, env={"XPRA_VIEW_CHANFS": chanfs})
+        # as from "su - USER": no XDG_RUNTIME_DIR, which the player needs for sound; the user's
+        # /run/user/UID (here the test's own) is put back
+        run_user = os.path.join(ctx.dir, "run-user")
+        os.makedirs(os.path.join(run_user, str(os.getuid())), mode=0o700)
+        cli.attach(ctx.client, fake.target(), *opts, env={"XPRA_VIEW_CHANFS": chanfs, "XDG_RUNTIME_DIR": "",
+                                                          "XPRA_VIEW_TEST_RUN_USER": run_user})
         conn = fake.accept()
         expect(conn, "the client did not connect: " + cli.client_log()[-300:])
         expect(conn.packets[0][1].get("tightvnc.files") == 1, "tightvnc.files: %r" %
@@ -4303,6 +4309,9 @@ def test_files_fake(ctx):
         expect(open(played + ".ls").read().split() == ["movie.mkv", "movie.srt"], "the directory: %r" %
                open(played + ".ls").read())
         expect(prov.names == ["fakehost"], "NAME: %r (seen %r)" % (prov.names, prov.seen[:8]))
+        run = os.path.join(run_user, str(os.getuid()))
+        expect(open(played + ".rt").read().strip() == run, "the player's XDG_RUNTIME_DIR: %r, not %s" %
+               (open(played + ".rt").read(), run))
         # it has none of xpra-view's descriptors: no socket (the Xpra connection, the X one, chanfs's)
         # (not xpra-view, whose --player= names it too)
         pids = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "^/bin/sh " + re.escape(player)],

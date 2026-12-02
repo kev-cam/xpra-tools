@@ -231,6 +231,24 @@ void Files::configure(bool off, const std::string &dir, const std::string &playe
             say("no chanfs here (the libfuse fork's): files lent in the session are not taken");
         return;
     }
+    // Started from "su - USER" (or ssh, cron), there is no XDG_RUNTIME_DIR:
+    // then the player cannot reach the user's sound server (PipeWire,
+    // PulseAudio), which is found by it.  The user's own /run/user/UID,
+    // private as systemd makes it, is that directory: it is put back, for
+    // the player and chanfs (and the default --files-dir).
+    // (XPRA_VIEW_TEST_RUN_USER: the tests' own in place of /run/user)
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt) {
+        const char *base = getenv("XPRA_VIEW_TEST_RUN_USER");
+        std::string run = std::string(base && *base ? base : "/run/user") + "/" + std::to_string(getuid());
+        struct stat st;
+        if (stat(run.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+            (st.st_mode & 077) == 0) {
+            setenv("XDG_RUNTIME_DIR", run.c_str(), 1);
+            if (verbose)
+                say("no XDG_RUNTIME_DIR: %s, so that the player has sound", run.c_str());
+        }
+    }
     filesDir = dir;
     if (filesDir.empty()) {
         const char *run = getenv("XDG_RUNTIME_DIR");

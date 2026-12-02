@@ -260,6 +260,12 @@ otherwise the hello does not offer them, and xpra\-player plays the file in
 the session instead.
 chanfs is started on the first file lent, if it is not running already,
 and stays (an empty directory) after xpra\-view ends, for the next one.
+Started without
+.B XDG_RUNTIME_DIR
+(from \fBsu \- USER\fR, say), xpra\-view sets it to the user's own
+.IR /run/user/UID ,
+if that is there and private: the player finds the sound server
+(PipeWire, PulseAudio) by it.
 A path that is not absolute, or that would leave the tree (".."), is
 refused.
 The tree is read-only.
