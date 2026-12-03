@@ -88,7 +88,8 @@ sub _apply_target_display {
 # ssh silently can't prompt and publickey-only connections fail with no
 # visible reason.  $SETTINGS->{_askpass} pins a choice from the Settings
 # dialog; otherwise auto-detect the first installed one.  Distros scatter
-# these: a bare name on PATH, or under /usr/lib*/openssh, /usr/libexec.
+# these: a bare name on PATH, or under /usr/lib*/openssh, /usr/libexec
+# (Cygwin's gnome-ssh-askpass: /usr/libexec/gnome-ssh-askpass.exe).
 my @ASKPASS_CANDIDATES = qw(
     /usr/bin/ssh-askpass
     /usr/bin/ssh-askpass-gnome
@@ -99,6 +100,7 @@ my @ASKPASS_CANDIDATES = qw(
     /usr/lib/openssh/ssh-askpass
     /usr/libexec/openssh/ssh-askpass
     /usr/libexec/openssh/gnome-ssh-askpass
+    /usr/libexec/gnome-ssh-askpass
 );
 # Return the askpass program to use: the configured one (if set), else the
 # first candidate that exists on disk, else undef (no usable askpass).

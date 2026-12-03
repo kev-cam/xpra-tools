@@ -4056,6 +4056,7 @@ def test_install_tools(ctx):
     tree = os.path.join(ctx.dir, "tree")
     os.mkdir(tree)
     shutil.copy2(os.path.join(top, "Makefile"), tree)
+    shutil.copy2(os.path.join(top, "deps.sh"), tree)
     for d in ("bin", "lib", "share"):
         shutil.copytree(os.path.join(top, d), os.path.join(tree, d), symlinks=True,
                         ignore=shutil.ignore_patterns("tests"))
@@ -4410,6 +4411,51 @@ def test_files(ctx):
         unmount_files(files)
 
 
+def test_deps(ctx):
+    """deps.sh: what xpra-view's build lacks, and the command that installs it, in this platform's names: on
+    Cygwin (a fake uname, no compiler) setup-x86_64.exe -P with Cygwin's packages and xpra's Windows installer;
+    here apt's names; a status of 1 only for what is required"""
+    top = os.path.dirname(os.path.dirname(HERE))
+    deps = os.path.join(top, "deps.sh")
+    # a Cygwin with sh, perl and make, nothing to compile with, no xpra
+    fake = os.path.join(ctx.dir, "cygbin")
+    os.mkdir(fake)
+    with open(os.path.join(fake, "uname"), "w") as f:
+        f.write("#!/bin/sh\necho Cygwin\n")
+    os.chmod(os.path.join(fake, "uname"), 0o755)
+    for prog in ("sh", "awk", "tr", "rm", "cat", "perl", "make", "ssh"):
+        path = shutil.which(prog)
+        if path:
+            os.symlink(path, os.path.join(fake, prog))
+    env = dict(os.environ, PATH=fake, CYGWIN_SETUP="/no/such/setup-x86_64.exe")
+    env.pop("CXX", None)
+    r = subprocess.run(["/bin/sh", deps, "build"], env=env, capture_output=True, text=True, timeout=60)
+    out = r.stdout + r.stderr
+    expect(r.returncode == 1, "status %r without a compiler: %s" % (r.returncode, out))
+    expect("To install them (Cygwin)" in out, out)
+    expect(" -q -P gcc-g++,libX11-devel,libXrender-devel,libpng-devel,libjpeg-devel,zlib-devel" in out, out)
+    expect("pkgconf,libbrotli-devel" in out, "the optional ones: " + out)
+    expect("https://cygwin.com/setup-x86_64.exe" in out, "where setup comes from, when it is not found: " + out)
+    r = subprocess.run(["/bin/sh", deps, "build", "--quiet"], env=env, capture_output=True, text=True, timeout=60)
+    expect(r.returncode == 1 and "MISSING" not in r.stdout and "gcc-g++" in r.stdout and "brotli" not in r.stdout,
+           "--quiet: %r" % r.stdout)
+    r = subprocess.run(["/bin/sh", deps, "runtime", "/no/such/perl5"], env=env, capture_output=True, text=True,
+                       timeout=60)
+    out = r.stdout
+    expect(r.returncode == 1, "runtime: status %r: %s" % (r.returncode, out))
+    expect("xpra: the Windows installer from https://xpra.org/dists/windows/" in out, out)
+    expect("net-mgr: make install in its checkout" in out, out)
+    expect("chanfs" not in out, "chanfs offered on Cygwin: " + out)
+    # here, with what xpra-view is built with: nothing required missing, apt's names for the rest
+    if shutil.which("apt-get") and os.access(os.path.join(HERE, "..", "xpra-view"), os.X_OK):
+        r = subprocess.run(["/bin/sh", deps, "build"], capture_output=True, text=True, timeout=120)
+        expect(r.returncode == 0, "the build's needs, here where it builds: %s" % (r.stdout + r.stderr))
+        expect("  ok       libx11-dev" in r.stdout, r.stdout)
+        r = subprocess.run(["/bin/sh", deps, "runtime"], env=dict(os.environ, PATH="/usr/bin:/bin"),
+                           capture_output=True, text=True, timeout=60)
+        expect(r.returncode == 0 or "sudo apt install" in r.stdout, "required missing, no apt line: " + r.stdout)
+
+
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
                 test_come_and_go, test_wm_click, test_wm_focus, test_desktop, test_clipboard, test_clipboard_crossing,
                 test_clipboard_attach, test_no_clipboard,
@@ -4424,7 +4470,7 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
-                test_files_fake, test_files,
+                test_files_fake, test_files, test_deps,
                 test_version, test_install, test_install_tools]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
@@ -4439,7 +4485,7 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",
         test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
         test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc",
-        test_files_fake: "tightvnc", test_files: "tightvnc"}
+        test_files_fake: "tightvnc", test_files: "tightvnc", test_deps: "tightvnc"}
 # Tests run on other kinds of server than SERVERS: an old TightVNC as well,
 # whose applications xpra-view makes itself (the tightvnc kind is then the
 # one that lists them, and those tests say to build it when it does not).

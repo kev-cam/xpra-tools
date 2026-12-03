@@ -8,7 +8,9 @@
 #   make list       show what install would put where; nothing is changed
 #   make uninstall  take out what install put in
 #   make clean      remove what make built
-#   make deps       check the scripts' runtime dependencies
+#   make deps       check the scripts' runtime dependencies, and print the
+#                   commands that install what is missing (deps.sh)
+#   make build-deps the same for compiling xpra-view
 #   make help       the targets and the variables
 #
 # install builds nothing, so that root can install what the checkout's
@@ -45,13 +47,20 @@ APPS = xpra-helper.desktop xpra-player.desktop
 
 INSTALL ?= install
 
-.PHONY: all xpra-view xpra-view-installable list install uninstall clean deps help
+.PHONY: all xpra-view xpra-view-installable list install uninstall clean deps build-deps help
 
 # The default: xpra-view built, by make or smak, whichever runs this.
 all: xpra-view
 
+# A build that fails says what of its needs is missing, and how to install it
+# here (deps.sh build); a build that works costs no look.
 xpra-view:
-	@if [ "$(XPRA_VIEW)" != no ]; then $(MAKE) -C xpra-view; fi
+	@if [ "$(XPRA_VIEW)" != no ]; then \
+	  $(MAKE) -C xpra-view || { \
+	    sh ./deps.sh build --quiet; \
+	    echo "(make build-deps: the whole list; XPRA_VIEW=no: the scripts without xpra-view)" >&2; \
+	    exit 1; }; \
+	fi
 
 help:
 	@echo 'Targets:'
@@ -61,7 +70,9 @@ help:
 	@echo '  list       — show what would be installed'
 	@echo '  uninstall  — remove what install put in'
 	@echo '  clean      — remove what make built'
-	@echo '  deps       — check runtime dependencies'
+	@echo '  deps       — check runtime dependencies, and print the commands that install'
+	@echo '               what is missing (apt, dnf, or Cygwin'"'"'s setup-x86_64.exe)'
+	@echo '  build-deps — the same for what compiling xpra-view needs'
 	@echo
 	@echo 'Vars (override on command line):'
 	@echo '  PREFIX            ($(PREFIX))'
@@ -82,56 +93,16 @@ list:
 	  echo "  xpra-view/xpra-view.1 → $(DESTDIR)$(MANDIR)/xpra-view.1"; \
 	fi
 
-# --- shared dependency-check shell snippet --------------------------------
-# Sets $$miss to the space-separated list of missing required packages and
-# $$opt_miss to missing optionals.  Used by both `deps` and `install`.
-
-define DEPS_CHECK_SH
-miss=""; opt_miss=""; \
-check() { \
-  if /bin/sh -c "$$1" >/dev/null 2>&1; then \
-    printf "  ok       %-20s %s\n" "$$2" "$$3"; \
-  else \
-    printf "  MISSING  %-20s %s\n" "$$2" "$$3"; \
-    miss="$$miss $$2"; \
-  fi; \
-}; \
-check_opt() { \
-  if /bin/sh -c "$$1" >/dev/null 2>&1; then \
-    printf "  ok       %-20s %s (optional)\n" "$$2" "$$3"; \
-  else \
-    printf "  optional %-20s %s\n" "$$2" "$$3"; \
-    opt_miss="$$opt_miss $$2"; \
-  fi; \
-}; \
-check 'command -v perl'  perl       'Perl interpreter'; \
-check 'command -v xpra || [ -x "/cygdrive/c/Program Files/Xpra/Xpra_cmd.exe" ] || [ -x "/cygdrive/c/Program Files (x86)/Xpra/Xpra_cmd.exe" ]' \
-                         xpra       'xpra (attach/start sessions; on Cygwin the Windows install under Program Files is detected automatically)'; \
-check 'command -v ssh'   openssh-client 'ssh client (remote show-x11 probe)'; \
-check_opt 'command -v ip || command -v ifconfig || command -v ipconfig' \
-                         iproute2   'ip / ifconfig / ipconfig (local-IP detection + nmap-scan source IP; any one is fine)'; \
-check '/usr/bin/perl -MNetMgr::Client -I$(NETMGR_PERL5DIR) -e 1' \
-                         net-mgr    "NetMgr::Client at $(NETMGR_PERL5DIR) (install net-mgr)"; \
-check '/usr/bin/perl -MTk -e 1' libtk-perl 'Perl/Tk (find-xpra chooser window)'; \
-check '[ -x /usr/bin/ssh-askpass ]' ssh-askpass-gnome \
-                         'ssh-askpass GUI (find-xpra password prompts; any /usr/bin/ssh-askpass provider works: ssh-askpass-gnome, ssh-askpass, ksshaskpass, ...)'; \
-check_opt 'command -v nmap'   nmap   'nmap — fallback discovery if NET_MGR_LISTEN unset'; \
-check_opt 'command -v xprop' x11-utils 'xprop — xpra-player finds the TightVNC relay that lends files with it'; \
-check_opt 'command -v chanfs' chanfs 'chanfs (the libfuse fork'"'"'s) — xpra-view takes files lent by xpra-player with it'; \
-check_opt 'command -v sudo-cat' sudo-cat 'sudo-cat — required by show-x11 to read /proc/*/cmdline'; \
-check_opt 'command -v gocryptfs' gocryptfs 'gocryptfs — needed only if ~/.ssh/keys-gocryptfs is configured (find-xpra-gocryptfs mounts the cleartext at ~/.keys on demand)'; \
-check_opt 'command -v fusermount' fuse 'fusermount — companion to gocryptfs; same condition as above'; \
-miss=$$(echo $$miss | tr ' ' '\n' | sort -u | tr '\n' ' '); \
-miss=$${miss% }; miss=$${miss# }
-endef
+# --- dependencies ----------------------------------------------------------
+# deps.sh checks them and prints the commands that install what is missing,
+# for this platform (Debian/Ubuntu: apt; Fedora: dnf; Cygwin: setup-x86_64.exe
+# -P); it installs nothing.
 
 deps:
-	@$(DEPS_CHECK_SH); \
-	if [ -n "$$miss" ]; then \
-	  echo; echo "Missing required: $$miss"; \
-	  echo "Install on Debian/Ubuntu:  sudo apt install $$miss"; \
-	  exit 1; \
-	fi
+	@sh ./deps.sh runtime "$(NETMGR_PERL5DIR)"
+
+build-deps:
+	@sh ./deps.sh build
 
 # xpra-view is checked first, as a prerequisite (built, and not older than
 # what it is made from), so that when it would stop install nothing is
@@ -147,10 +118,7 @@ xpra-view-installable:
 	fi
 
 install: xpra-view-installable
-	@$(DEPS_CHECK_SH); \
-	if [ -n "$$miss" ]; then \
-	  echo; echo "Missing required: $$miss"; \
-	  echo "Install on Debian/Ubuntu:  sudo apt install $$miss"; \
+	@if ! sh ./deps.sh runtime "$(NETMGR_PERL5DIR)"; then \
 	  if [ "$(FORCE)" = "1" ]; then \
 	    echo "(FORCE=1: continuing despite missing dependencies)"; \
 	  elif [ -t 0 ]; then \

@@ -126,6 +126,21 @@ if xpra-view has not been built since a source changed. Its tests: `make
 -C xpra-view check`; see `xpra-view/README.md`. It is GPL-2.0-or-later,
 like the two projects it shares code with.
 
+## Dependencies (Linux, Cygwin)
+
+`make deps` checks what the scripts need and `make build-deps` what
+compiling xpra-view needs; both print the commands that install what is
+missing on this platform (`deps.sh`): `sudo apt install ...` on
+Debian/Ubuntu, `sudo dnf install ...` on Fedora, and on Cygwin
+`setup-x86_64.exe -q -P ...` with Cygwin's package names (in Cygwin's and
+in Windows' form), plus what is not a package there: xpra's Windows
+installer (https://xpra.org/dists/windows/; find-xpra runs
+`C:\Program Files\Xpra\Xpra_cmd.exe`), nmap's, net-mgr. A `make` that
+fails to build xpra-view says the same of what it lacks. They install
+nothing. On Cygwin, xpra-view and find-xpra draw on Cygwin/X
+(`xorg-server`, `startxwin`); files lent by xpra-player are not taken
+there (no FUSE): they are played in the session.
+
 ## xpra-player
 
 `bin/xpra-player FILE`, run in a TightVNC desktop viewed with xpra-view,
