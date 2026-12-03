@@ -107,7 +107,7 @@ note() {
         if [ $plat = cygwin ]; then
             echo "xpra: the Windows installer from https://xpra.org/dists/windows/ (find-xpra runs C:\\Program Files\\Xpra\\Xpra_cmd.exe)"
         else
-            echo "xpra: see https://github.com/Xpra-org/xpra/wiki/Download"
+            echo "xpra: not a package here; xpra.org's repository: see https://github.com/Xpra-org/xpra/wiki/Download"
         fi ;;
     nmap) echo "nmap: the Windows installer from https://nmap.org/download.html" ;;
     net-mgr) echo "net-mgr: make install in its checkout (/usr/local/src/net-mgr), so that NetMgr/Client.pm is under $netmgr" ;;
@@ -135,6 +135,12 @@ hint() {        # hint WHAT NAMES...
     pkgs= notes=
     for n in "$@"; do
         p=$(pkg "$n")
+        # (a package this system's apt cannot install - Ubuntu 26.04 has
+        # no xpra - is a note, not part of the apt command)
+        if [ -n "$p" ] && [ $plat = debian ] && command -v apt-cache >/dev/null 2>&1 &&
+           ! apt-cache policy $p 2>/dev/null | grep -q 'Candidate: [^(]'; then
+            p=
+        fi
         if [ -n "$p" ]; then pkgs="$pkgs $p"
         else notes="$notes
   $(note "$n")"

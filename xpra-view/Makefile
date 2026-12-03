@@ -9,7 +9,10 @@
 #
 # Needs a C++17 compiler and the headers of libX11, libXrender, libpng,
 # libjpeg and zlib (Debian: libx11-dev libxrender-dev libpng-dev
-# libjpeg-dev zlib1g-dev).  Plain make builds it as well.
+# libjpeg-dev zlib1g-dev; make build-deps, one directory up, says what is
+# missing on this platform, Cygwin's too).  Plain make builds it as well.
+# _GNU_SOURCE: Cygwin's headers hide POSIX (gethostname, sigaction, pipe2)
+# under -std=c++17 without it; Linux's g++ defines it anyway.
 
 CXX ?= c++
 CC ?= cc
@@ -53,10 +56,10 @@ build-id.h: FORCE
 	if cmp -s build-id.h.new build-id.h; then rm -f build-id.h.new; else mv -f build-id.h.new build-id.h; fi
 
 %.o: %.cc
-	$(CXX) -std=c++17 $(PNG_CFLAGS) $(BROTLI_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) -std=c++17 -D_GNU_SOURCE $(PNG_CFLAGS) $(BROTLI_CFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 xpra_wire.o: xpra_wire.c xpra_wire.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ xpra_wire.c
+	$(CC) -D_GNU_SOURCE $(CPPFLAGS) $(CFLAGS) -c -o $@ xpra_wire.c
 
 check: xpra-view
 	python3 tests/run-tests

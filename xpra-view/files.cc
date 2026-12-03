@@ -118,7 +118,12 @@ pid_t spawn(const std::vector<std::string> &argv, bool quiet)
     posix_spawnattr_init(&at);
     // not killed with us by a ^C at the terminal: a player plays on, and
     // ends when its file goes
+#ifdef POSIX_SPAWN_SETSID
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+#else
+    // (Cygwin has no POSIX_SPAWN_SETSID: there the player is in our session)
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+#endif
     sigset_t none, all;
     sigemptyset(&none);
     sigfillset(&all);
