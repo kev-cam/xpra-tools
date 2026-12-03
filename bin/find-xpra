@@ -405,32 +405,64 @@ sub _sess_target {
              ($s->{_extra} ? (_extra => 1) : ()) };
 }
 
-# Resolve an explicit per-host SSH login user: the Settings-dialog
-# override ($SETTINGS->{HOST}{ssh_user}) first, else a user typed into
-# the Add/Edit-host dialog (persisted under _extra_hosts).  Returns undef
-# when neither is set, so callers fall back to ssh_config / $ssh_user.
-# This is the login used for attach / VNC / SSH actions — not just the
-# discovery probe.
-sub _host_login_user {
+# The hand-added entries (_extra_hosts) of host $host (or $ip).  A host
+# may have several: one per display, each with its own user (nas3's :2 as
+# wdkc, its :4 as claude), and one with no display, for the host as a
+# whole.
+sub _extra_entries {
     my ($host, $ip) = @_;
-    my $u = (defined $host && $SETTINGS->{$host} ? $SETTINGS->{$host}{ssh_user} : undef)
-         // (defined $ip   && $SETTINGS->{$ip}   ? $SETTINGS->{$ip}{ssh_user}   : undef);
-    unless (defined $u && length $u) {
-        for my $e (@{ $SETTINGS->{_extra_hosts} || [] }) {
-            next unless defined $e->{user} && length $e->{user};
-            my $match;
-            $match = 1 if defined $e->{name}
-                       && ((defined $host && $e->{name} eq $host)
-                        || (defined $ip   && $e->{name} eq $ip));
-            $match = 1 if defined $e->{ip}
-                       && ((defined $host && $e->{ip} eq $host)
-                        || (defined $ip   && $e->{ip} eq $ip));
-            next unless $match;
-            $u = $e->{user};
-            last;
-        }
+    my @k = grep { defined && length } $host, $ip;
+    return grep {
+        my $e = $_;
+        grep { ($e->{name} // '') eq $_ || ($e->{ip} // '') eq $_ } @k
+    } @{ $SETTINGS->{_extra_hosts} || [] };
+}
+
+# The entry that speaks for display $dn of host $host: the one pinned to
+# $dn, else the one with no display; undef when there is neither (an entry
+# pinned to another display says nothing of this one).  With $dn undef:
+# the one with no display, else the first.
+sub _extra_entry_for {
+    my ($host, $ip, $dn) = @_;
+    my @e = _extra_entries($host, $ip);
+    if (defined $dn) {
+        my ($pinned) = grep { defined $_->{disp} && $_->{disp} == $dn } @e;
+        return $pinned if $pinned;
     }
+    my ($whole) = grep { !defined $_->{disp} } @e;
+    return $whole // (defined $dn ? undef : $e[0]);
+}
+
+# Resolve an explicit SSH login user for display $dn of a host: a user
+# typed into the Add/Edit-host dialog for that very display first, then
+# the Settings-dialog override ($SETTINGS->{HOST}{ssh_user}), then a user
+# typed in for the host as a whole (_extra_entry_for).  Returns undef
+# when none is set, so callers fall back to the display's owner,
+# ssh_config / $ssh_user.  This is the login used for attach / VNC / SSH
+# actions — not just the discovery probe.
+sub _host_login_user {
+    my ($host, $ip, $dn) = @_;
+    my $e = _extra_entry_for($host, $ip, $dn);
+    my $pinned = $e && defined $dn && defined $e->{disp};
+    my $u = $pinned ? $e->{user} : undef;
+    $u = undef unless defined $u && length $u;
+    $u //= (defined $host && $SETTINGS->{$host} ? $SETTINGS->{$host}{ssh_user} : undef)
+        // (defined $ip   && $SETTINGS->{$ip}   ? $SETTINGS->{$ip}{ssh_user}   : undef);
+    $u = undef unless defined $u && length $u;
+    $u //= $e->{user} if $e && !$pinned;
     return (defined $u && length $u) ? $u : undef;
+}
+
+# A row with no login of its own (_host_login_user) on a host whose entries
+# are pinned to other displays: the host was probed as one of their users,
+# who is not this desktop's; log in as its owner, as ps showed it.
+sub _owner_login {
+    my ($s) = @_;
+    return if $s->{local};
+    return unless grep { defined $_->{disp} } _extra_entries($s->{host}, $s->{ip});
+    my $o = $s->{xpra_user} // $s->{user};
+    return unless defined $o && length $o && !_name_cut($o);
+    $s->{_attach_as} = $o;
 }
 
 # Resolve the ssh login user for a candidate by consulting ssh_config.
@@ -872,20 +904,33 @@ for my $h (@extra_hosts) {
     next if grep { ($_->{name} // '') eq $h || ($_->{ip} // '') eq $h } @candidates;
     push @candidates, { name => $h, ip => $h, _extra => 1 };
 }
+# A host with several entries (one per display, each with its user) is
+# probed once: as the user of its entry with no display, else of its first
+# entry with a user (the probe sees the other users' desktops through ps).
+# Its pinned displays are kept in _pins, each with its own user.
 for my $h (@{ $SETTINGS->{_extra_hosts} // [] }) {
     my ($n, $ip) = ($h->{name}, $h->{ip});
     my ($existing) = grep { ($_->{name} // '') eq $n || ($_->{ip} // '') eq $ip } @candidates;
-    if ($existing) {
-        $existing->{_extra}      = 1;
-        $existing->{ssh_user}    = $h->{user}       if defined $h->{user};
-        $existing->{_disp}       = $h->{disp}       if defined $h->{disp};
-        $existing->{_inner_disp} = $h->{inner_disp} if defined $h->{inner_disp};
-    } else {
-        push @candidates, { name => $n, ip => $ip, _extra => 1,
-                            (defined $h->{user}       ? (ssh_user    => $h->{user})       : ()),
-                            (defined $h->{disp}       ? (_disp       => $h->{disp})       : ()),
-                            (defined $h->{inner_disp} ? (_inner_disp => $h->{inner_disp}) : ()) };
+    unless ($existing) {
+        push @candidates, $existing = { name => $n, ip => $ip };
     }
+    $existing->{_extra} = 1;
+    # (_probe_user: 1 from a pinned entry, 2 from the whole host's)
+    my $rank = defined $h->{disp} ? 1 : 2;
+    if (defined $h->{user} && length $h->{user}
+            && ($existing->{_probe_user} // 0) < $rank) {
+        $existing->{ssh_user}    = $h->{user};
+        $existing->{_probe_user} = $rank;
+    }
+    $existing->{_inner_disp} = $h->{inner_disp}
+        if defined $h->{inner_disp} && !defined $h->{disp};
+    push @{ $existing->{_pins} }, $h if defined $h->{disp};
+}
+# A display pinned by hand is wanted: a Remove of it, earlier, is undone.
+for my $h (@{ $SETTINGS->{_extra_hosts} // [] }) {
+    next unless defined $h->{disp} && $SETTINGS->{_removed};
+    delete $SETTINGS->{_removed}{"$_\t$h->{disp}"}
+        for grep { defined && length } $h->{name}, $h->{ip};
 }
 
 if ($no_local) {
@@ -916,7 +961,11 @@ if (defined $user && $user ne ($ENV{USER} // '')) {
 unless (defined $ssh_user) {
     for my $c (@candidates) {
         next if $c->{local};
-        $c->{ssh_user} = _ssh_config_user($c->{name}, $c->{ip});
+        # A user set for the host by hand (Settings, or typed into Add/Edit
+        # host: the whole host's entry, else its first display's) is who
+        # probes it; ssh_config's only when there is none.
+        $c->{ssh_user} = _host_login_user($c->{name}, $c->{ip})
+                      // _ssh_config_user($c->{name}, $c->{ip});
     }
 }
 
@@ -1366,15 +1415,12 @@ sub _fail {
 # was started with -xprasocket, or by a wrapper ps does not show as such).
 # (forced, the host's pinned display or undef).
 sub _host_xpra_forced {
-    my ($host, $ip) = @_;
-    for my $e (@{ $SETTINGS->{_extra_hosts} || [] }) {
-        next unless $e->{xpra};
-        for my $k (grep { defined && length } $host, $ip) {
-            return (1, $e->{disp})
-                if ($e->{name} // '') eq $k || ($e->{ip} // '') eq $k;
-        }
-    }
-    return (0, undef);
+    my ($host, $ip, $dn) = @_;
+    my @x = grep { $_->{xpra} } _extra_entries($host, $ip);
+    return (0, undef) unless @x;
+    # (with several entries, the pin of the display asked about)
+    my ($e) = grep { defined $dn && defined $_->{disp} && $_->{disp} == $dn } @x;
+    return (1, ($e // $x[0])->{disp});
 }
 
 # Row $s as its host's Xpra setting says (_host_xpra_forced): a VNC desktop
@@ -1383,7 +1429,9 @@ sub _host_xpra_forced {
 # log in leaves).  Undone when the setting is taken away.
 sub _apply_xpra_setting {
     my ($s) = @_;
-    my ($forced, $pin) = _host_xpra_forced($s->{host}, $s->{ip});
+    my $sdn = $s->{disp_n};
+    ($sdn) = ($s->{disp} // '') =~ /^:(\d+)$/ unless defined $sdn;
+    my ($forced, $pin) = _host_xpra_forced($s->{host}, $s->{ip}, $sdn);
     if ($forced) {
         return if $s->{xpra_sock};
         my $k  = $s->{kind} // '';
@@ -1988,11 +2036,15 @@ for my $s (@sessions) {
 {
     my %seen = map { ("$_->{host}\t$_->{disp}", 1) } @sessions;
     for my $c (grep { $_->{_extra} } @candidates) {
-        my $name = _name_for($c);
-        my $dn = $c->{_disp} // 0;
+      my $name = _name_for($c);
+      for my $pin (@{ $c->{_pins} || [] }, $c->{_pins} ? () : (undef)) {
+        my $dn = $pin ? $pin->{disp} : 0;
         next if $seen{"$name\t:$dn"};
         # If sessions were found but no pinned display requested, skip
-        next if !defined $c->{_disp} && (grep { $_->{host} eq $name } @sessions);
+        next if !$pin && (grep { $_->{host} eq $name } @sessions);
+        $seen{"$name\t:$dn"} = 1;
+        my $inner = $pin ? $pin->{inner_disp} : $c->{_inner_disp};
+        my $puser = $pin && defined $pin->{user} && length $pin->{user} ? $pin->{user} : undef;
         # Default kind by display number (same heuristic as the main
         # aggregation): :20+ is presumed xpra, otherwise plain X.  Without
         # this, an explicitly-added xpra host whose probe couldn't reach
@@ -2002,10 +2054,11 @@ for my $s (@sessions) {
         my $apps = $kind eq 'xpra' ? '(xpra)' : '(root display)';
         push @sessions, { host => $name, disp => ":$dn", disp_n => $dn,
                           ip => $c->{ip}, local => 0, kind => $kind,
-                          user => $ssh_user // $user_for_name{$name} // $ENV{USER} // '',
+                          user => $puser // $ssh_user // $user_for_name{$name} // $ENV{USER} // '',
                           cmds => [], procs => [], n => 0,
                           apps => $apps, _extra => 1,
-                          (defined $c->{_inner_disp} ? (inner_disp => $c->{_inner_disp}) : ()) };
+                          (defined $inner ? (inner_disp => $inner) : ()) };
+      }
     }
 }
 # The hosts the user said serve Xpra on their VNC desktops (before the
@@ -2290,8 +2343,12 @@ for my $s (@sessions) {
 # into the Add/Edit-host dialog) so attach / VNC / SSH actions log in as
 # that user, not just the discovery probe.
 for my $s (@sessions) {
-    my $u = _host_login_user($s->{host}, $s->{ip});
+    my $u = _host_login_user($s->{host}, $s->{ip}, $s->{disp_n});
     $s->{_attach_as} = $u if defined $u;
+    _owner_login($s) unless defined $u;
+    my $pe = _extra_entry_for($s->{host}, $s->{ip}, $s->{disp_n});
+    $s->{inner_disp} = $pe->{inner_disp}
+        if $pe && defined $pe->{disp} && defined $pe->{inner_disp};
 }
 
 # Drop sessions whose only contents are session plumbing (no real app to
@@ -2613,24 +2670,6 @@ sub _drop_session_ui {
     }
 }
 
-sub _remove_extra_host {
-    # $all_rows: also tear down rows that aren't flagged _extra (used when
-    # editing a discovered host — its old rows must go before the re-probe
-    # re-renders them, or we'd leave a stale duplicate behind).
-    my ($host, $all_rows) = @_;
-    my $extras = $SETTINGS->{_extra_hosts} // [];
-    @$extras = grep { $_->{name} ne $host && $_->{ip} ne $host } @$extras;
-    _save_settings($SETTINGS);
-    my (@keep, @gone);
-    for my $s (@sessions) {
-        my $match = ($s->{host} eq $host || ($s->{ip} // '') eq $host)
-                 && ($all_rows || $s->{_extra});
-        if ($match) { push @gone, $s } else { push @keep, $s }
-    }
-    @sessions = @keep;
-    _drop_session_ui($_) for @gone;
-}
-
 # Soft-hide a single session row (host+display) — the "Hide" action.
 # Reversible: the row is suppressed now and stays out of the normal list,
 # but the ↕ "show hidden" toggle reveals it and Settings → Hide un-ticks
@@ -2645,7 +2684,7 @@ sub _hide_session {
 }
 
 # Hard-remove a single session row (host+display) — the "Remove" action.
-# The old code routed Remove through _remove_extra_host($host), which tore
+# Remove once tore
 # down EVERY row sharing the host; clicking Remove on one bad display
 # wiped the lot.  Here we drop just the clicked row and blocklist that
 # host+display in _removed so it never reappears on a rescan and the ↕
@@ -2680,15 +2719,13 @@ sub _remove_session {
         @$extras = grep { $_->{name} ne $host && $_->{ip} ne $host
                        && ($ip eq '' || ($_->{name} ne $ip && $_->{ip} ne $ip)) }
                    @$extras;
-    } else {
-        # Other rows remain — only clear a pin that targeted this display,
-        # so the fallback "(root display)" row for it doesn't re-appear.
-        for my $e (@$extras) {
-            next unless $e->{name} eq $host || $e->{ip} eq $host
-                     || ($ip ne '' && ($e->{name} eq $ip || $e->{ip} eq $ip));
-            delete $e->{disp}
-                if defined $e->{disp} && defined $dn && $e->{disp} == $dn;
-        }
+    } elsif (defined $dn) {
+        # Other rows remain — only forget the entry pinned to this display
+        # (its user is this display's alone), so the fallback "(root
+        # display)" row for it doesn't re-appear.
+        my %gone = map { ($_ => 1) } grep { defined $_->{disp} && $_->{disp} == $dn }
+                                     _extra_entries($host, $ip);
+        @$extras = grep { !$gone{$_} } @$extras;
     }
     _save_settings($SETTINGS);
     _rerender_rows() if defined &_rerender_rows;
@@ -2699,7 +2736,8 @@ sub _edit_extra_host {
     my $old_host = $sess->{host};
     my $old_ip   = $sess->{ip} // '';
     my $extras = $SETTINGS->{_extra_hosts} // [];
-    my ($cur) = grep { $_->{name} eq $old_host || $_->{ip} eq $old_ip } @$extras;
+    my $old = _extra_entry_for($old_host, $old_ip, $sess->{disp_n});
+    my $cur = $old ? { %$old } : undef;
     # Discovered rows aren't in _extra_hosts yet — seed the dialog from the
     # live session so user/display pre-fill, then editing promotes it to a
     # persisted (sticky) extra host via _add_host_probe.
@@ -2715,7 +2753,13 @@ sub _edit_extra_host {
     };
     my $h = _ask_host($mw, $cur);
     return unless defined $h;
-    _remove_extra_host($old_host, 1);
+    # Only this entry goes (the host's others, for its other displays, each
+    # with its user, stay), and only this row: the probe puts back what it
+    # finds, in place of the rows it finds again.
+    @$extras = grep { !$old || $_ != $old } @$extras;
+    _save_settings($SETTINGS);
+    @sessions = grep { $_ != $sess } @sessions;
+    _drop_session_ui($sess);
     _add_host_probe($mw, $h);
 }
 
@@ -2728,9 +2772,26 @@ sub _add_host_probe {
     my $host_user  = $h->{user};
     my $host_disp  = $h->{disp};
     my $host_inner = $h->{inner_disp};
-    # Persist — remove any stale entries for this name or IP first
+    # Persist — replacing the entry for this name or IP and this display
+    # (or the one with no display): those for its other displays stay.
     my $extras = $SETTINGS->{_extra_hosts} //= [];
-    @$extras = grep { $_->{name} ne $host && $_->{ip} ne $host_ip } @$extras;
+    my $same_disp = sub {
+        defined $host_disp ? (defined $_[0]{disp} && $_[0]{disp} == $host_disp)
+                           : !defined $_[0]{disp}
+    };
+    @$extras = grep {
+        !((($_->{name} // '') eq $host || ($_->{ip} // '') eq ($host_ip // ''))
+          && $same_disp->($_))
+    } @$extras;
+    # Added again by hand: a Remove of it (of all its displays, when no
+    # display was given) is undone.
+    if (my $rm = $SETTINGS->{_removed}) {
+        for my $k (keys %$rm) {
+            my ($rh, $rd) = split /\t/, $k, 2;
+            next unless $rh eq $host || (defined $host_ip && $rh eq $host_ip);
+            delete $rm->{$k} if !defined $host_disp || $rd eq $host_disp;
+        }
+    }
     my $entry = { name => $host, ip => $host_ip };
     $entry->{user}       = $host_user  if defined $host_user;
     $entry->{disp}       = $host_disp  if defined $host_disp;
@@ -3011,8 +3072,13 @@ sub _add_host_probe {
             $s->{_attach_as} = $s->{user} if $other;
             # An explicit per-host login (Settings, or the user just typed
             # into the Add/Edit-host dialog) wins — apply it to attach/ssh.
-            my $hu = _host_login_user($s->{host}, $s->{ip}) // $host_user;
-            $s->{_attach_as} = $hu if defined $hu && length $hu;
+            # (this display's own user, else the host's; the user typed into
+            # the dialog is for its display, when it gave one)
+            my $hu = _host_login_user($s->{host}, $s->{ip}, $s->{disp_n})
+                  // (!defined $host_disp || (defined $s->{disp_n} && $s->{disp_n} == $host_disp)
+                      ? $host_user : undef);
+            if (defined $hu && length $hu) { $s->{_attach_as} = $hu }
+            else                           { _owner_login($s) }
             $s->{apps} = length $main        ? _fmt_cmd($main, 60)
                        : $s->{xpra_listed}   ? '(empty xpra)'
                        : $s->{kind} eq 'vnc' ? '(vnc)'
@@ -3020,6 +3086,15 @@ sub _add_host_probe {
                        :                       '(daemons only)';
         }
         @new = sort { $a->{disp_n} <=> $b->{disp_n} } @new;
+        # A row the host already has (listed at startup, or by an earlier
+        # Add) gives way to the one found now: no row twice.
+        my %now = map { ("$_->{host}\t$_->{disp_n}" => 1) } grep { defined $_->{disp_n} } @new;
+        my @dup = grep { defined $_->{disp_n} && $now{"$_->{host}\t$_->{disp_n}"} } @sessions;
+        if (@dup) {
+            my %d = map { ($_ => 1) } @dup;
+            @sessions = grep { !$d{$_} } @sessions;
+            _drop_session_ui($_) for @dup;
+        }
         for my $s (@new) {
             # Skip over-limit rows entirely — don't render and don't keep
             # them in @sessions (where the reap timer would still poll them).
@@ -4004,10 +4079,7 @@ sub _show_settings {
     # write back without re-scanning. Matches by name OR ip — same shape
     # _edit_extra_host uses.
     my $extras = $SETTINGS->{_extra_hosts} //= [];
-    my ($extra_entry) = grep {
-        ($_->{name} // '') eq $host
-        || (defined $s->{ip} && ($_->{ip} // '') eq $s->{ip})
-    } @$extras;
+    my $extra_entry = _extra_entry_for($host, $s->{ip}, $s->{disp_n});
     my $cur_inner = $extra_entry ? $extra_entry->{inner_disp} : $s->{inner_disp};
     my $cur_disp  = $extra_entry && defined $extra_entry->{disp}
                   ? $extra_entry->{disp}
@@ -4895,7 +4967,7 @@ sub _relay_target {
     # Only the socket's owner reaches it (~/.xpra is the owner's alone),
     # root aside: a host's SSH user, one for all its desktops, is wrong for
     # those of other users (nas3's :2 is wdkc's, its :4 claude's).
-    my $host_login = _host_login_user($s->{host}, $s->{ip});
+    my $host_login = _host_login_user($s->{host}, $s->{ip}, $dn);
     my $owner = $s->{local} ? _display_owner($dn) : undef;
     $owner //= $s->{xpra_user};
     $owner = undef if defined $owner && !length $owner;

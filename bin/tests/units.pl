@@ -26,7 +26,8 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _remembered_action _bump_usage _row_pids _row_forget
               _row_start _relay_running _row_viewers _disconnect_pids
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
-              _machine_ip _host_xpra_forced _apply_xpra_setting);
+              _machine_ip _host_xpra_forced _apply_xpra_setting
+              _extra_entries _extra_entry_for _owner_login);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -712,6 +713,43 @@ for my $c (
     my $found = { host => 'lenny', disp => ':3', disp_n => 3, kind => 'vnc', xpra_sock => 1 };
     _apply_xpra_setting($found);
     check('xpra setting: what the probe found stays', _kind_label($found), 'vnc+xpra');
+}
+
+# --- a host added by hand for two displays, each with its user ----------------
+{
+    my $save = $SETTINGS;
+    $SETTINGS = { _extra_hosts => [
+        { name => 'nas3', ip => 'nas3', disp => 2, user => 'wdkc', xpra => 1 },
+        { name => 'nas3', ip => 'nas3', disp => 4, user => 'claude', inner_disp => 7 },
+    ] };
+    check('per display: :2 logs in as its user', _host_login_user('nas3', 'nas3', 2), 'wdkc');
+    check('per display: :4 logs in as its user', _host_login_user('nas3', 'nas3', 4), 'claude');
+    check('per display: :3 has none (no other display\'s user)',
+          _host_login_user('nas3', 'nas3', 3) // 'undef', 'undef');
+    check('per display: the entry of :4', _extra_entry_for('nas3', undef, 4)->{inner_disp}, 7);
+    check('per display: two entries', scalar(my @e = _extra_entries('nas3', 'nas3')), 2);
+    # the Settings override is for the host: a display's own user wins over it
+    $SETTINGS->{nas3} = { ssh_user => 'dkc' };
+    check('per display: its own user wins over Settings', _host_login_user('nas3', 'nas3', 4), 'claude');
+    check('per display: Settings for the rest', _host_login_user('nas3', 'nas3', 3), 'dkc');
+    delete $SETTINGS->{nas3};
+    # an entry for the whole host speaks for the displays with none of their own
+    push @{ $SETTINGS->{_extra_hosts} }, { name => 'nas3', ip => 'nas3', user => 'kc' };
+    check('per display: the whole host\'s user for :3', _host_login_user('nas3', 'nas3', 3), 'kc');
+    check('per display: :2 still its own', _host_login_user('nas3', 'nas3', 2), 'wdkc');
+    check('per display: no display asked: the whole host\'s', _host_login_user('nas3', 'nas3'), 'kc');
+    pop @{ $SETTINGS->{_extra_hosts} };
+    # the Xpra setting of :2's entry: forced for the host, pinned as asked
+    check('per display: xpra forced, pin of :2', join(',', map { $_ // 'undef' } _host_xpra_forced('nas3', 'nas3', 2)), '1,2');
+    check('per display: xpra forced, :4 asked: :2\'s pin', join(',', map { $_ // 'undef' } _host_xpra_forced('nas3', 'nas3', 4)), '1,2');
+    # a desktop with no entry of its own: its owner logs in
+    my $r = { host => 'nas3', ip => 'nas3', disp_n => 5, user => 'kc', local => 0 };
+    _owner_login($r);
+    check('per display: a desktop with no entry: its owner', $r->{_attach_as} // 'undef', 'kc');
+    my $l = { host => 'lenny', ip => 'lenny', disp_n => 5, user => 'kc', local => 0 };
+    _owner_login($l);
+    check('per display: not on a host without pinned entries', $l->{_attach_as} // 'undef', 'undef');
+    $SETTINGS = $save;
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;
