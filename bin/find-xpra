@@ -4451,6 +4451,17 @@ sub _show_last_log {
 exit 0;
 
 our $XPRA_BIN;
+# Order two paths by the version numbers in them (7.0.10 after 7.0.9).
+sub _ver_cmp {
+    my @a = $_[0] =~ /(\d+)/g;
+    my @b = $_[1] =~ /(\d+)/g;
+    while (@a || @b) {
+        my $c = (shift(@a) // -1) <=> (shift(@b) // -1);
+        return $c if $c;
+    }
+    return $_[0] cmp $_[1];
+}
+
 sub _xpra_bin {
     return $XPRA_BIN if defined $XPRA_BIN;
     _dbg("[debug] _xpra_bin: \$^O=$^O  XPRA=" . ($ENV{XPRA} // '(unset)'));
@@ -4475,6 +4486,11 @@ sub _xpra_bin {
             'C:/Program Files (x86)/Xpra/Xpra_cmd.exe',
             'C:/Program Files/Xpra/Xpra.exe',
             'C:/Program Files (x86)/Xpra/Xpra.exe',
+            # xpra.org's zip, unpacked under Program Files as it comes
+            # (Xpra-x86_64_7.0.1-r0): the newest version first
+            (reverse sort { _ver_cmp($a, $b) }
+             map { glob("'$_/Xpra-*/Xpra_cmd.exe'") }
+             '/cygdrive/c/Program Files', '/cygdrive/c/Program Files (x86)'),
         ) {
             my $hit = -e $p ? 'exists' : 'missing';
             my $exec = -x $p ? 'exec'   : 'noexec';

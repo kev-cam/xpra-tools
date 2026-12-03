@@ -4443,7 +4443,7 @@ def test_deps(ctx):
                        timeout=60)
     out = r.stdout
     expect(r.returncode == 1, "runtime: status %r: %s" % (r.returncode, out))
-    expect("xpra: the Windows installer from https://xpra.org/dists/windows/" in out, out)
+    expect("xpra: the Windows installer, or its zip unpacked under C:\\Program Files (Xpra-VERSION), from https://xpra.org/dists/windows/" in out, out)
     expect("net-mgr: make install in its checkout" in out, out)
     expect("chanfs" not in out, "chanfs offered on Cygwin: " + out)
     # here, with what xpra-view is built with: nothing required missing, apt's names for the rest

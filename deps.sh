@@ -105,7 +105,7 @@ note() {
     case $1 in
     xpra)
         if [ $plat = cygwin ]; then
-            echo "xpra: the Windows installer from https://xpra.org/dists/windows/ (find-xpra runs C:\\Program Files\\Xpra\\Xpra_cmd.exe)"
+            echo "xpra: the Windows installer, or its zip unpacked under C:\\Program Files (Xpra-VERSION), from https://xpra.org/dists/windows/ (find-xpra runs Xpra_cmd.exe there)"
         else
             echo "xpra: not a package here; xpra.org's repository: see https://github.com/Xpra-org/xpra/wiki/Download"
         fi ;;
@@ -180,7 +180,7 @@ probe() {       # probe HEADER LIBS
 case $what in
 runtime)
     check 'command -v perl' perl 'Perl interpreter'
-    check 'command -v xpra || [ -x "/cygdrive/c/Program Files/Xpra/Xpra_cmd.exe" ] || [ -x "/cygdrive/c/Program Files (x86)/Xpra/Xpra_cmd.exe" ]' \
+    check 'command -v xpra || for f in "/cygdrive/c/Program Files"*/Xpra/Xpra_cmd.exe "/cygdrive/c/Program Files"*/Xpra-*/Xpra_cmd.exe; do [ -x "$f" ] && exit 0; done; exit 1' \
           xpra 'xpra (attach/start sessions; on Cygwin the Windows install under Program Files is detected automatically)'
     check 'command -v ssh' openssh-client 'ssh client (remote show-x11 probe)'
     check_opt 'command -v ip || command -v ifconfig || command -v ipconfig' \
