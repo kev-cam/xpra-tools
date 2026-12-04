@@ -4451,6 +4451,26 @@ sub _show_last_log {
 exit 0;
 
 our $XPRA_BIN;
+# The ssh the xpra here is to run, in its --ssh=: "ssh", but for Windows'
+# Xpra under Cygwin, Cygwin's own ssh by its Windows path (C:/cygwin64/
+# bin/ssh.exe: no blank, no backslash, so no quoting however --ssh= is
+# split).  Windows' Xpra finds "ssh" as Windows' OpenSSH (System32), which
+# cannot run Cygwin's askpass (/usr/libexec/gnome-ssh-askpass: "No such
+# file") and has known_hosts and keys of its own.
+my $XPRA_SSH;
+sub _xpra_ssh {
+    return $XPRA_SSH if defined $XPRA_SSH;
+    $XPRA_SSH = 'ssh';
+    if ($^O eq 'cygwin' && _xpra_bin() =~ /\.exe\z/i) {
+        (my $ssh = `command -v ssh 2>/dev/null`) =~ s/\s+\z//;
+        $ssh = '/usr/bin/ssh' unless length $ssh && $ssh =~ m{^/};
+        (my $w = `cygpath -m '$ssh' 2>/dev/null`) =~ s/\s+\z//;
+        $w .= '.exe' if length $w && $w !~ /\.exe\z/i;
+        $XPRA_SSH = $w if length $w && $w !~ /\s/;
+    }
+    return $XPRA_SSH;
+}
+
 # Order two paths by the version numbers in them (7.0.10 after 7.0.9).
 sub _ver_cmp {
     my @a = $_[0] =~ /(\d+)/g;
@@ -4527,13 +4547,15 @@ sub _attach_cmd {
     my $name = $s->{host};
     my $ip   = $s->{ip};
     my @opts;
+    my $xssh = _xpra_ssh();
     if ($s->{_extra}) {
         $name = $ip // $name;
     } elsif (defined $name && defined $ip && $name ne $ip) {
-        push @opts, "--ssh=ssh -o HostName=$ip";
+        push @opts, "--ssh=$xssh -o HostName=$ip";
     } else {
         $name = $ip if defined $ip;
     }
+    push @opts, "--ssh=$xssh" if !@opts && $xssh ne 'ssh';
     my $login_user = $s->{_attach_as} // $ssh_user;
     my $url = defined $login_user
         ? "ssh://$login_user\@$name/$disp_n"
@@ -5015,7 +5037,9 @@ sub _relay_target {
         $name = pop @tgt;              # the login: OWNER takes its place
         $name =~ s/^.*\@//;
     }
-    my @ssh = ('ssh', ssh_opts(interactive => 1, key_user => $login), @tgt);
+    # (the stock xpra's --ssh=: the ssh it is to run, _xpra_ssh)
+    my @ssh = ($o{quote} ? _xpra_ssh() : 'ssh',
+               ssh_opts(interactive => 1, key_user => $login), @tgt);
     if ($o{quote}) {
         @ssh = map { _sh_word($_) } @ssh;
     } elsif (my ($bad) = grep { /\s/ } @ssh) {

@@ -27,13 +27,14 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _row_start _relay_running _row_viewers _disconnect_pids
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
               _machine_ip _host_xpra_forced _apply_xpra_setting
-              _extra_entries _extra_entry_for _owner_login);
+              _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
 my @sessions;                   # (the sessions listed)
 our %XPRA_VIEW_HELP;
 our $XPRA_BIN;
+our $XPRA_SSH;
 $ENV{XPRA} = 'xpra';            # (what _xpra_bin runs: the stock client)
 sub _dbg { }
 sub _save_settings { }
@@ -750,6 +751,38 @@ for my $c (
     _owner_login($l);
     check('per display: not on a host without pinned entries', $l->{_attach_as} // 'undef', 'undef');
     $SETTINGS = $save;
+}
+
+# --- the ssh the stock xpra runs (--ssh=) ------------------------------------
+{
+    my ($save_bin, $save_path) = ($XPRA_BIN, $ENV{PATH});
+    $XPRA_SSH = undef;
+    check('xpra ssh: here, plain ssh', _xpra_ssh(), 'ssh');
+    my $rt = _relay_target({ host => 'nas3', ip => '192.168.15.3', disp => ':4', disp_n => 4,
+                             local => 0, user => 'claude', xpra_user => 'claude' }, quote => 1);
+    check('xpra ssh: the relay\'s --ssh= starts with it', ($rt->{ssh} // '') =~ /^ssh -o / ? 1 : 0, 1);
+    # Cygwin with Windows' Xpra: Cygwin's ssh, by its Windows path
+    my $dir = tempdir(CLEANUP => 1);
+    for (['cygpath', "#!/bin/sh\necho C:/cygwin64/bin/ssh.exe\n"], ['ssh', "#!/bin/sh\n"]) {
+        open my $f, '>', "$dir/$_->[0]" or die; print $f $_->[1]; close $f; chmod 0755, "$dir/$_->[0]";
+    }
+    {
+        local $^O = 'cygwin';
+        local $ENV{PATH} = "$dir:$save_path";
+        $XPRA_BIN = '/cygdrive/c/Program Files/Xpra-x86_64_7.0.1-r0/Xpra_cmd.exe';
+        $XPRA_SSH = undef;
+        check('xpra ssh: Cygwin, Windows Xpra: Cygwin\'s ssh', _xpra_ssh(), 'C:/cygwin64/bin/ssh.exe');
+        $rt = _relay_target({ host => 'nas3', ip => '192.168.15.3', disp => ':4', disp_n => 4,
+                              local => 0, user => 'claude', xpra_user => 'claude' }, quote => 1);
+        check('xpra ssh: the relay\'s --ssh= for it', ($rt->{ssh} // '') =~ m{^C:/cygwin64/bin/ssh\.exe -o } ? 1 : 0, 1);
+        $rt = _relay_target({ host => 'nas3', ip => '192.168.15.3', disp => ':4', disp_n => 4,
+                              local => 0, user => 'claude', xpra_user => 'claude' });
+        check('xpra ssh: xpra-view\'s --ssh= keeps plain ssh', ($rt->{ssh} // '') =~ /^ssh -o / ? 1 : 0, 1);
+        $XPRA_BIN = '/usr/bin/xpra';
+        $XPRA_SSH = undef;
+        check('xpra ssh: Cygwin\'s own xpra: plain ssh', _xpra_ssh(), 'ssh');
+    }
+    ($XPRA_BIN, $XPRA_SSH) = ($save_bin, undef);
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;
