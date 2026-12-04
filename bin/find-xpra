@@ -35,11 +35,15 @@ use lib '/usr/local/src/net-mgr/lib';
 use NetMgr::Client;
 
 my $VERSION = '__GIT_VERSION__';
+# The checkout make install ran in (its path, stamped as the version is);
+# run from a checkout: that one.
+my $SRC_DIR = '__SRC_DIR__';
+use File::Basename;
+$SRC_DIR = dirname(dirname($0)) if $SRC_DIR eq '__' . 'SRC_DIR__';
 if ($VERSION eq '__' . 'GIT_VERSION__') {
-    use File::Basename;
-    my $srcdir = dirname(dirname($0));
-    chomp($VERSION = `git -C '$srcdir' describe --always 2>/dev/null` || 'dev');
+    chomp($VERSION = `git -C '$SRC_DIR' describe --always 2>/dev/null` || 'dev');
 }
+my $REPO_URL = 'https://github.com/kev-cam/xpra-tools';
 
 # Snapshot before GetOptions consumes it; needed to re-exec on Rescan.
 my @ORIG_ARGV = @ARGV;
@@ -156,6 +160,7 @@ GetOptions(
     'host=s@'    => \@extra_hosts,
     'h|help'     => \$help,
     'version'    => \$show_version,
+    'check-version' => \my $check_version,
 ) or die usage();
 print(usage()), exit 0 if $help;
 # Same facts as the About dialog: git describe of the source, and the
@@ -164,6 +169,14 @@ if ($show_version) {
     my $built = POSIX::strftime('%Y-%m-%d %H:%M', localtime((stat $0)[9]));
     print "find-xpra $VERSION (built $built)\n";
     exit 0;
+}
+# --check-version: as About's Check version, on standard output; status 0
+# up to date, 1 not, 2 not known.
+if ($check_version) {
+    my ($remote, $checkout) = _version_facts();
+    my ($state, $text) = _version_verdict($VERSION, $remote, $checkout, $SRC_DIR);
+    print "$text\n";
+    exit($state eq 'current' ? 0 : $state eq 'behind' ? 1 : 2);
 }
 
 # --user is a shorthand: ssh as that user AND only show their sessions.
@@ -632,6 +645,9 @@ usage: find-xpra [options]
   --debug               print the probe command for each candidate and
                         leave ssh's stderr attached so failures show why
   --version             print the version and build date, then exit
+  --check-version       compare this version with main on GitHub (git
+                        ls-remote) and say how to update; status 0 up to
+                        date, 1 not, 2 not known (as About's Check version)
   -h, --help            this message
 environment:
   XPRA, XPRA_VIEW       the xpra and xpra-view to run (default: on PATH)
@@ -3286,7 +3302,7 @@ $disp_entry->bind('<FocusIn>', sub {
 });
 my $about_btn = $header_f->Button(-text => 'About', -command => sub {
     my $build_date = POSIX::strftime('%Y-%m-%d %H:%M', localtime((stat $0)[9]));
-    my $url = 'https://github.com/kev-cam/xpra-tools';
+    my $url = $REPO_URL;
     my $top = $mw->Toplevel(-title => 'About find-xpra');
     $top->transient($mw);
     $top->Label(-text => "find-xpra", -font => 'sans-serif 14 bold')
@@ -3296,12 +3312,48 @@ my $about_btn = $header_f->Button(-text => 'About', -command => sub {
                        . "Perl: $^V\n"
                        . $url)
         ->pack(-padx => 20);
-    $top->Button(-text => 'OK', -command => sub { $top->destroy })
-        ->pack(-pady => 10);
+    # Check version: main on GitHub against this, in a child (the window
+    # does not wait on the network).
+    my $check = '';
+    my $check_l = $top->Label(-textvariable => \$check, -justify => 'left')
+        ->pack(-padx => 20, -pady => [8, 0]);
+    my $btns = $top->Frame->pack(-pady => 10);
+    my $check_b;
+    $check_b = $btns->Button(-text => 'Check version', -command => sub {
+        $check = "Asking $url ...";
+        $check_b->configure(-state => 'disabled');
+        pipe(my $rd, my $wr) or do { $check = "pipe: $!"; return };
+        my $pid = fork;
+        if (!defined $pid) { $check = "fork: $!"; return }
+        if (!$pid) {
+            close $rd;
+            my ($state, $text) = _version_verdict($VERSION, _version_facts(), $SRC_DIR);
+            print {$wr} "$state\n$text";
+            close $wr;
+            POSIX::_exit(0);
+        }
+        close $wr;
+        my $buf = '';
+        $mw->fileevent($rd, 'readable', sub {
+            my $n = sysread($rd, my $chunk, 4096);
+            if ($n) { $buf .= $chunk; return }
+            $mw->fileevent($rd, 'readable', '');
+            close $rd;
+            waitpid($pid, 0);
+            my ($state, $text) = split /\n/, $buf, 2;
+            return unless Tk::Exists($top);
+            $check = $text // 'The check gave no answer.';
+            $check_l->configure(-foreground => ($state // '') eq 'behind' ? '#c00000' : 'black');
+            $check_b->configure(-state => 'normal');
+        });
+    })->pack(-side => 'left', -padx => 4);
+    $btns->Button(-text => 'OK', -command => sub { $top->destroy })
+        ->pack(-side => 'left', -padx => 4);
 });
 $about_btn->pack(-side => 'right');
 $BALLOON->attach($about_btn,
-    -balloonmsg => 'Version, build date, and project URL.');
+    -balloonmsg => 'Version, build date, and project URL; Check version '
+                 . 'compares this with main on GitHub.');
 
 my $canvas = $mw->Canvas(-highlightthickness => 0);
 my $scroll = $mw->Scrollbar(-orient => 'vertical', -command => ['yview', $canvas]);
@@ -4478,6 +4530,61 @@ sub _xpra_ssh {
         $XPRA_SSH = $w if length $w && $w !~ /\s/;
     }
     return $XPRA_SSH;
+}
+
+# The newest commit of main on GitHub (git ls-remote, at most $secs
+# seconds), and the commit the checkout make install ran in is at (undef
+# when there is none here): (remote sha or undef, checkout sha or undef).
+sub _version_facts {
+    my ($secs) = @_;
+    $secs //= 15;
+    my ($remote, $checkout);
+    my $pid = open(my $fh, '-|') // return (undef, undef);
+    if (!$pid) {
+        open STDERR, '>', '/dev/null';
+        open STDIN, '<', '/dev/null';
+        $| = 1;                 # (POSIX::_exit flushes nothing)
+        $ENV{GIT_TERMINAL_PROMPT} = 0;
+        $SIG{ALRM} = sub { POSIX::_exit(1) };
+        alarm $secs;
+        my $r = `git ls-remote '$REPO_URL.git' refs/heads/main 2>/dev/null`;
+        print "remote $1\n" if $r =~ /^([0-9a-f]{40})\s/m;
+        if (-e "$SRC_DIR/.git") {
+            my $c = `git -c safe.directory='$SRC_DIR' -C '$SRC_DIR' rev-parse HEAD 2>/dev/null`;
+            print "checkout $1\n" if $c =~ /^([0-9a-f]{40})/;
+        }
+        POSIX::_exit(0);
+    }
+    while (my $l = <$fh>) {
+        $remote   = $1 if $l =~ /^remote (\S+)/;
+        $checkout = $1 if $l =~ /^checkout (\S+)/;
+    }
+    close $fh;
+    return ($remote, $checkout);
+}
+
+# What the version check says: (state, text), state 'current', 'behind' or
+# 'unknown'.  $version is git describe's (a short sha, or TAG-N-gSHA).
+sub _version_verdict {
+    my ($version, $remote, $checkout, $src) = @_;
+    $version //= '';
+    my ($mine) = $version =~ /(?:^|-g)([0-9a-f]{7,40})(?:-dirty)?$/;
+    return ('unknown', "Could not reach $REPO_URL (git ls-remote): "
+                     . "this is $version.") unless defined $remote;
+    my $short = substr($remote, 0, 7);
+    return ('unknown', "This version ($version) is not a commit: main on "
+                     . "GitHub is $short.") unless defined $mine;
+    return ('current', "Up to date: main on GitHub is $short, as this is.")
+        if index($remote, $mine) == 0;
+    my $text = "Newer on GitHub: main is $short, this is $version.";
+    if (defined $checkout && index($checkout, substr($remote, 0, 40)) == 0) {
+        $text .= "\nThe checkout $src has it: make && make install there.";
+    } elsif (defined $checkout) {
+        $text .= "\nUpdate: cd $src && git pull && make && make install";
+    } else {
+        $text .= "\nUpdate: git pull in a checkout of $REPO_URL, then make && make install.";
+    }
+    return ('behind', $text);
 }
 
 # Order two paths by the version numbers in them (7.0.10 after 7.0.9).

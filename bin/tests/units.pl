@@ -27,7 +27,8 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _row_start _relay_running _row_viewers _disconnect_pids
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
               _machine_ip _host_xpra_forced _apply_xpra_setting
-              _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh);
+              _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
+              _version_verdict);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -35,6 +36,7 @@ my @sessions;                   # (the sessions listed)
 our %XPRA_VIEW_HELP;
 our $XPRA_BIN;
 our $XPRA_SSH;
+our $REPO_URL = 'https://github.com/kev-cam/xpra-tools';
 $ENV{XPRA} = 'xpra';            # (what _xpra_bin runs: the stock client)
 sub _dbg { }
 sub _save_settings { }
@@ -783,6 +785,25 @@ for my $c (
         check('xpra ssh: Cygwin\'s own xpra: plain ssh', _xpra_ssh(), 'ssh');
     }
     ($XPRA_BIN, $XPRA_SSH) = ($save_bin, undef);
+}
+
+# --- About's Check version ---------------------------------------------------
+{
+    my $main = '871b6e68d3e847d3f9f487bf2e965658f078a55a';
+    my $old  = 'c3edace0000000000000000000000000000000000';
+    my $V = sub { my ($st, $t) = _version_verdict(@_); "$st: $t" };
+    check('version: up to date', $V->('871b6e6', $main, $main, '/src/xt'),
+          'current: Up to date: main on GitHub is 871b6e6, as this is.');
+    check('version: TAG-N-gSHA, up to date', ($V->('v1-3-g871b6e6', $main, undef, '/s') =~ /^current/) ? 1 : 0, 1);
+    check('version: -dirty, up to date', ($V->('871b6e6-dirty', $main, undef, '/s') =~ /^current/) ? 1 : 0, 1);
+    check('version: behind, the checkout has it', $V->('c3edace', $main, $main, '/src/xt'),
+          "behind: Newer on GitHub: main is 871b6e6, this is c3edace.\nThe checkout /src/xt has it: make && make install there.");
+    check('version: behind, the checkout too', $V->('c3edace', $main, $old, '/src/xt'),
+          "behind: Newer on GitHub: main is 871b6e6, this is c3edace.\nUpdate: cd /src/xt && git pull && make && make install");
+    check('version: behind, no checkout', ($V->('c3edace', $main, undef, '/gone') =~ /^behind: .*\nUpdate: git pull in a checkout of https/s) ? 1 : 0, 1);
+    check('version: GitHub not reached', $V->('871b6e6', undef, $main, '/s'),
+          'unknown: Could not reach https://github.com/kev-cam/xpra-tools (git ls-remote): this is 871b6e6.');
+    check('version: "unknown" is no commit', ($V->('unknown', $main, undef, '/s') =~ /^unknown: This version \(unknown\) is not a commit/) ? 1 : 0, 1);
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;
