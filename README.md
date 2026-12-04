@@ -138,8 +138,9 @@ installer (https://xpra.org/dists/windows/; find-xpra runs
 `C:\Program Files\Xpra\Xpra_cmd.exe`), nmap's, net-mgr. A `make` that
 fails to build xpra-view says the same of what it lacks. They install
 nothing. On Cygwin, xpra-view and find-xpra draw on Cygwin/X
-(`xorg-server`, `startxwin`); files lent by xpra-player are not taken
-there (no FUSE): they are played in the session.
+(`xorg-server`, `startxwin`); a file lent by xpra-player is served to
+the player there by HTTP on 127.0.0.1 (no FUSE for chanfs), and played
+with Windows' VLC if no other player is set.
 
 ## xpra-player
 
@@ -148,7 +149,9 @@ plays a video that is in the session with a player where it is viewed.
 The file is not copied: xpra-player lends the session's files, through the
 Xpra connection (TightVNC's relay passes them on, reading nothing), to the
 viewer's `chanfs`, which mounts them as ordinary files (read-only, read as
-they are played, the whole tree browsable). chanfs and its protocol are in
+they are played, the whole tree browsable); where the viewer has no chanfs
+(Cygwin), xpra-view serves the file to its player by HTTP on 127.0.0.1
+instead (seekable; that file only). chanfs and its protocol are in
 the libfuse fork (kev-cam/libfuse: `chanfs/`, `include/chanfs_proto.h`);
 xpra-player is a chanfs provider in Perl. Anywhere else, or with
 `--local`, it plays the file in the session. `xpra-player.desktop` makes it

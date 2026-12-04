@@ -27,6 +27,7 @@ that lists its applications, or that can reload its relay, is not one).
 """
 
 import fcntl
+import json
 import os
 import pty
 import random
@@ -4251,8 +4252,127 @@ class ChanfsProvider(threading.Thread):
                 self.send(CF_ERROR, req, e.errno, 0)
 
 
+def http_player(ctx):
+    """A player for a file served by HTTP: it asks for what VLC asks for (all of it, a range in the middle,
+    the last bytes, a range past the end, HEAD, the token wrong) and keeps the answers in
+    ctx.dir/http-N.json, then ends when ctx.dir/release exists."""
+    path = os.path.join(ctx.dir, "http-player")
+    with open(path, "w") as f:
+        f.write(r"""#!/usr/bin/env python3
+import json, os, sys, time, urllib.request, urllib.error
+url = sys.argv[-1]
+d = %r
+n = len([x for x in os.listdir(d) if x.startswith("http-") and x.endswith(".json")])
+out = {"url": url, "argv": sys.argv[1:]}
+def get(u, rng=None, method="GET"):
+    rq = urllib.request.Request(u, method=method)
+    if rng:
+        rq.add_header("Range", rng)
+    try:
+        with urllib.request.urlopen(rq, timeout=30) as r:
+            body = r.read()
+            return {"status": r.status, "headers": dict(r.headers), "body": body.hex() if len(body) < 64 else None,
+                    "len": len(body), "data": body}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "headers": dict(e.headers), "len": 0, "data": b""}
+full = get(url)
+open(os.path.join(d, "http-%%d.bin" %% n), "wb").write(full.pop("data"))
+out["full"] = full
+mid = get(url, "bytes=1000000-1999999")
+open(os.path.join(d, "http-%%d.mid" %% n), "wb").write(mid.pop("data"))
+out["mid"] = mid
+tail = get(url, "bytes=-1000")
+open(os.path.join(d, "http-%%d.tail" %% n), "wb").write(tail.pop("data"))
+out["tail"] = tail
+past = get(url, "bytes=99999999-"); past.pop("data"); out["past"] = past
+head = get(url, method="HEAD"); head.pop("data"); out["head"] = head
+bad = get(url.rsplit("/", 2)[0] + "/0000/x.mkv"); bad.pop("data"); out["bad"] = bad
+json.dump(out, open(os.path.join(d, "http-%%d.json" %% n), "w"))
+while not os.path.exists(os.path.join(d, "release")):
+    time.sleep(0.1)
+""" % ctx.dir)
+    os.chmod(path, 0o755)
+    return path
+
+
+def test_files_http(ctx):
+    """files lent, served by HTTP (no chanfs here: as on Cygwin): tightvnc.files in the hello; xpra-view says
+    HELLO, gives the program its NAME and STATs the file; the player gets http://127.0.0.1:PORT/TOKEN/NAME and
+    reads all of it, a range (206, Content-Range), the last bytes, HEAD; a range past the end is 416, the
+    token wrong 404; the program reads in chunks no bigger than 1 MiB; the player's end sends chanfs-close and
+    CLOSE; a tree to browse, a missing file, a path that leaves the tree: the channel closed"""
+    cli = ctx.display()
+    remote = os.path.join(ctx.dir, "remote")
+    os.makedirs(os.path.join(remote, "films"))
+    film = os.urandom((3 << 20) + 12345)
+    with open(os.path.join(remote, "films", "my movie.mkv"), "wb") as f:
+        f.write(film)
+    player = http_player(ctx)
+    fake = FakeServer(hello=dict(TIGHT_HELLO, **{"tightvnc.files": 1}))
+    try:
+        cli.attach(ctx.client, fake.target(), "--no-reconnect", "--player=" + player, "-v",
+                   env={"XPRA_VIEW_CHANFS": os.path.join(ctx.dir, "none")})
+        conn = fake.accept()
+        expect(conn, "the client did not connect: " + cli.client_log()[-300:])
+        expect(conn.packets[0][1].get("tightvnc.files") == 1, "tightvnc.files without chanfs: %r" %
+               conn.packets[0][1].get("tightvnc.files"))
+        conn.send("startup-complete")
+        conn.sync()
+
+        conn.send("chanfs-open", 5, "/films/my movie.mkv")
+        prov = ChanfsProvider(conn, 5, "fakehost", remote)
+        prov.start()
+        res = os.path.join(ctx.dir, "http-0.json")
+        expect(wait_for(lambda: os.path.exists(res), 60), "the player did not finish: " + cli.client_log()[-800:])
+        r = json.load(open(res))
+        expect(re.match(r"^http://127\.0\.0\.1:\d+/[0-9a-f]{24}/my%20movie\.mkv$", r["url"]),
+               "the player was given %r" % r["url"])
+        expect(r["full"]["status"] == 200 and r["full"]["len"] == len(film), "GET: %r" % r["full"])
+        expect(open(os.path.join(ctx.dir, "http-0.bin"), "rb").read() == film, "GET: other bytes")
+        expect(r["full"]["headers"].get("Accept-Ranges") == "bytes"
+               and r["full"]["headers"].get("Content-Type") == "video/x-matroska", "GET headers: %r" %
+               r["full"]["headers"])
+        expect(r["mid"]["status"] == 206 and r["mid"]["headers"].get("Content-Range") ==
+               "bytes 1000000-1999999/%d" % len(film), "a range: %r" % r["mid"])
+        expect(open(os.path.join(ctx.dir, "http-0.mid"), "rb").read() == film[1000000:2000000],
+               "a range: other bytes")
+        expect(r["tail"]["status"] == 206 and open(os.path.join(ctx.dir, "http-0.tail"), "rb").read() ==
+               film[-1000:], "the last bytes: %r" % r["tail"])
+        expect(r["past"]["status"] == 416 and r["past"]["headers"].get("Content-Range") == "bytes */%d" %
+               len(film), "past the end: %r" % r["past"])
+        expect(r["head"]["status"] == 200 and r["head"]["len"] == 0 and
+               r["head"]["headers"].get("Content-Length") == str(len(film)), "HEAD: %r" % r["head"])
+        expect(r["bad"]["status"] == 404, "the token wrong: %r" % r["bad"])
+        expect(prov.names == ["fakehost"], "NAME: %r (seen %r)" % (prov.names, prov.seen[:8]))
+        expect(CF_HELLO in prov.seen and CF_STAT in prov.seen and CF_OPEN in prov.seen,
+               "what the program was told: %r" % prov.seen[:12])
+        expect(prov.reads and max(b for _, _, b in prov.reads) <= 1 << 20, "READs: %r" % prov.reads[:6])
+        expect(all(p == "/films/my movie.mkv" for p, _, _ in prov.reads), "READ paths: %r" % prov.reads[:3])
+        expect(not conn.of_type("chanfs-close"), "closed while the player plays")
+        # its end: CLOSE, then chanfs-close
+        open(os.path.join(ctx.dir, "release"), "w").close()
+        expect(conn.wait("chanfs-close", 10, test=lambda p: p[1] == 5), "no chanfs-close when the player ended")
+        expect(wait_for(lambda: CF_CLOSE in prov.seen, 10), "no CLOSE: %r" % prov.seen[-6:])
+        prov.stop = True
+        os.unlink(os.path.join(ctx.dir, "release"))
+
+        # not by HTTP: a tree to browse, a file that is not there, a path that leaves the tree
+        for chan, path in ((6, ""), (7, "/films/none.mkv"), (8, "/films/../../etc/passwd")):
+            conn.packets[:] = [p for p in conn.packets if p[0] != "chanfs-close"]
+            conn.send("chanfs-open", chan, path)
+            prov = ChanfsProvider(conn, chan, "fakehost", remote)
+            prov.start()
+            expect(conn.wait("chanfs-close", 10, test=lambda p, c=chan: p[1] == c), "%r was taken" % path)
+            prov.stop = True
+        expect(not os.path.exists(os.path.join(ctx.dir, "http-1.json")), "something else was played")
+        expect(cli.client.poll() is None, "xpra-view ended: " + cli.client_log()[-400:])
+    finally:
+        stop(cli.client)
+        fake.close()
+
+
 def test_files_fake(ctx):
-    """files lent: tightvnc.files in the hello only with a chanfs; chanfs-open mounts the program's tree, the
+    """files lent: with --files-via=chanfs, tightvnc.files in the hello only with a chanfs; chanfs-open mounts the program's tree, the
     player gets the path under it and reads the bytes; its end sends chanfs-close; a path that leaves the
     tree, or the server's chanfs-close, ends the channel"""
     chanfs = chanfs_binary()
@@ -4268,10 +4388,11 @@ def test_files_fake(ctx):
     player = fake_player(ctx)
     opts = ("--no-reconnect", "--files-dir=" + files, "--player=" + player)
 
-    # no chanfs: no files
+    # no chanfs, and only chanfs wanted: no files
     fake = FakeServer(hello=TIGHT_HELLO)
     try:
-        cli.attach(ctx.client, fake.target(), *opts, env={"XPRA_VIEW_CHANFS": os.path.join(ctx.dir, "none")})
+        cli.attach(ctx.client, fake.target(), *opts, "--files-via=chanfs",
+                   env={"XPRA_VIEW_CHANFS": os.path.join(ctx.dir, "none")})
         conn = fake.accept()
         expect(conn, "the client did not connect: " + cli.client_log()[-300:])
         expect("tightvnc.files" not in conn.packets[0][1], "tightvnc.files without a chanfs")
@@ -4470,7 +4591,7 @@ SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize,
                 test_upgrade_fake_burst_close, test_upgrade_fake_burst_reset, test_write_fails,
                 test_upgrade_no_reconnect,
                 test_reload, test_reload_choose, test_reload_ssh, test_reload_clipboard,
-                test_files_fake, test_files, test_deps,
+                test_files_fake, test_files_http, test_files, test_deps,
                 test_version, test_install, test_install_tools]
 ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc", test_bad_server: "tightvnc",
         test_jpeg: "stock", test_backlog: "tightvnc", test_version: "tightvnc", test_install: "tightvnc",
@@ -4485,7 +4606,7 @@ ONCE = {test_reconnect: "tightvnc", test_relay: "tightvnc", test_ssh: "tightvnc"
         test_upgrade_fake_burst_reset: "tightvnc", test_write_fails: "tightvnc",
         test_upgrade_no_reconnect: "tightvnc", test_reload: "tightvnc", test_reload_choose: "tightvnc",
         test_reload_ssh: "tightvnc", test_reload_clipboard: "tightvnc",
-        test_files_fake: "tightvnc", test_files: "tightvnc", test_deps: "tightvnc"}
+        test_files_fake: "tightvnc", test_files_http: "tightvnc", test_files: "tightvnc", test_deps: "tightvnc"}
 # Tests run on other kinds of server than SERVERS: an old TightVNC as well,
 # whose applications xpra-view makes itself (the tightvnc kind is then the
 # one that lists them, and those tests say to build it when it does not).

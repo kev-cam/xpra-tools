@@ -185,6 +185,17 @@ Do not share the clipboard (see
 Take no files lent in the session (see
 .BR FILES ).
 .TP
+.BI \-\-files\-via= WAY
+How a file lent in the session is played:
+.B chanfs
+(mounted by chanfs),
+.B http
+(served to the player at http://127.0.0.1), or
+.B auto
+(the default: chanfs where there is one, else http).
+See
+.BR FILES .
+.TP
 .BI \-\-files\-dir= DIR
 Where chanfs mounts the files lent in the session (default:
 .IR $XDG_RUNTIME_DIR/xpra\-view/files ,
@@ -250,14 +261,33 @@ file gone.
 .B xpra\-player \-\-mirror
 lends the tree without playing anything.
 .PP
-Files are taken only where chanfs is
+Where there is no chanfs
 .RB ( XPRA_VIEW_CHANFS ,
 else on the
-.BR PATH ),
-and not with
-.BR \-\-no\-files ;
-otherwise the hello does not offer them, and xpra\-player plays the file in
-the session instead.
+.BR PATH :
+Cygwin has no FUSE), or with
+.BR \-\-files\-via=http ,
+xpra\-view takes chanfs's part itself and serves the one file to play by
+HTTP, on 127.0.0.1 only, at
+.BI http://127.0.0.1: PORT / TOKEN / NAME
+(a random token: other users here can reach 127.0.0.1 too), and the player
+is given that URL.
+Each range the player asks for (a seek) is read from xpra\-player as it
+is asked for, a MiB at a time; one that pauses is not sent the rest of the
+file.
+Nothing is mounted, so the player sees only that file (no subtitles beside
+it, no browsing), and
+.B xpra\-player \-\-mirror
+is refused.
+On Cygwin the default player includes Windows' VLC, where it installs
+.RI ( "C:\eProgram Files\eVideoLAN\eVLC" ).
+.PP
+With
+.B \-\-no\-files
+(or
+.B \-\-files\-via=chanfs
+and no chanfs here) the hello does not offer files, and xpra\-player plays
+the file in the session instead.
 chanfs is started on the first file lent, if it is not running already,
 and stays (an empty directory) after xpra\-view ends, for the next one.
 Started without

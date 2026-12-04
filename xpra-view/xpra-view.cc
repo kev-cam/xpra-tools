@@ -1563,7 +1563,8 @@ void sendHello()
     // same server then sends every window, as to any client.
     if (appModel.active)
         xwKeyBool(b, "tightvnc.apps", 1);
-    // a chanfs here: a TightVNC relay's files can be lent to us (files.cc)
+    // files taken here (chanfs, or by HTTP): a TightVNC relay's can be lent
+    // to us (files.cc)
     if (files.available())
         xwKeyInt(b, "tightvnc.files", 1);
     // A stock server builds its side of the connection from what the hello
@@ -2240,6 +2241,9 @@ void usage()
           "  --show-desktop           show the session's desktop background window too\n"
           "  --no-clipboard           do not share the clipboard (CLIPBOARD, PRIMARY)\n"
           "  --no-files               take no files lent in the session (xpra-player)\n"
+          "  --files-via=WAY          how a file lent is played: chanfs (mounted), http\n"
+          "                           (served to the player on 127.0.0.1), or auto (the\n"
+          "                           default: chanfs where there is one, else http)\n"
           "  --files-dir=DIR          where chanfs mounts files lent in the session\n"
           "                           (default: $XDG_RUNTIME_DIR/xpra-view/files)\n"
           "  --player=COMMAND         what plays a file lent (default: $XPRA_VIEW_PLAYER,\n"
@@ -2258,7 +2262,7 @@ int main(int argc, char **argv)
 {
     std::string target, sshCommand, remoteCommand;
     // files lent in the session (files.cc)
-    std::string filesDir, playerCommand;
+    std::string filesDir, playerCommand, filesVia = "auto";
     bool noFiles = false;
     bool reconnect = true, listOnly = false;
     int listWait = 0;
@@ -2290,6 +2294,8 @@ int main(int argc, char **argv)
             clipboardWanted = false;
         else if (a == "--no-files")
             noFiles = true;
+        else if (a == "--files-via=chanfs" || a == "--files-via=http" || a == "--files-via=auto")
+            filesVia = a.substr(12);
         else if (a.compare(0, 12, "--files-dir=") == 0 && a.size() > 12)
             filesDir = a.substr(12);
         else if (a.compare(0, 9, "--player=") == 0)
@@ -2351,7 +2357,7 @@ int main(int argc, char **argv)
     // applications only when they are to be chosen among.
     appModel.active = !appModel.patterns.empty() || chooseWanted;
     // where chanfs and a player are: files lent in the session are taken
-    files.configure(noFiles, filesDir, playerCommand, verbose);
+    files.configure(noFiles, filesDir, playerCommand, verbose, filesVia);
 
     dpy = XOpenDisplay(nullptr);
     if (!dpy) {

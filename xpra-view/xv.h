@@ -301,11 +301,14 @@ public:
 
     // off: --no-files.  dir: --files-dir ("": $XDG_RUNTIME_DIR/xpra-view/
     // files).  player: --player ("": $XPRA_VIEW_PLAYER, else vlc, mpv or
-    // mplayer, the first there is).  Files are taken only where chanfs is
-    // ($XPRA_VIEW_CHANFS, else on the PATH).
-    void configure(bool off, const std::string &dir, const std::string &player, bool verbose);
+    // mplayer, the first there is; on Cygwin Windows' VLC too).  via:
+    // --files-via, "chanfs" (mounted by chanfs: $XPRA_VIEW_CHANFS, else on
+    // the PATH), "http" (served to the player at http://127.0.0.1, as
+    // chanfs would ask for it), or "auto" (chanfs where there is one).
+    void configure(bool off, const std::string &dir, const std::string &player, bool verbose,
+                   const std::string &via = "auto");
     // "tightvnc.files" goes in the hello
-    bool available() const { return !chanfs.empty(); }
+    bool available() const { return on; }
 
     // A packet of the files' ("chanfs-open", "chanfs", "chanfs-close")?
     // Then it has been handled.
@@ -319,7 +322,17 @@ public:
 
 private:
     struct Chan;
+    struct HttpClient;
     int connectChanfs(std::string &err);
+    // --files-via=http (files.cc, "HTTP"): xpra-view in chanfs's place
+    void sendMsg(Chan &c, uint32_t type, uint64_t req, uint64_t a, uint64_t b, const std::string &payload);
+    void httpIn(Chan &c, const uint8_t *p, size_t n);
+    void httpMsg(Chan &c, uint32_t type, uint64_t req, uint64_t a, uint64_t b, const std::string &payload);
+    bool httpListen(Chan &c, std::string &err);
+    void httpRequest(Chan &c, HttpClient &h);
+    void httpPump(Chan &c, HttpClient &h);
+    bool httpService(Chan &c, const std::vector<struct pollfd> &fds);
+    void httpClose(Chan &c);
     std::map<long long, std::unique_ptr<Chan>>::iterator
     dropChan(std::map<long long, std::unique_ptr<Chan>>::iterator it, bool tell);
     void closeChan(Chan &c, bool tell);
@@ -333,6 +346,8 @@ private:
     Conn &conn;
     std::function<void(const std::string &)> sayFn;
     bool verbose = false;
+    bool on = false;                // files are taken (not --no-files, and a way to)
+    bool viaHttp = false;           // by HTTP, not chanfs
     std::string chanfs, filesDir, player;
     std::map<long long, std::unique_ptr<Chan>> chans;
     std::vector<int> orphans;
