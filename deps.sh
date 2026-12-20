@@ -180,7 +180,7 @@ probe() {       # probe HEADER LIBS
 case $what in
 runtime)
     check 'command -v perl' perl 'Perl interpreter'
-    check 'command -v xpra || for f in "/cygdrive/c/Program Files"*/Xpra/Xpra_cmd.exe "/cygdrive/c/Program Files"*/Xpra-*/Xpra_cmd.exe; do [ -x "$f" ] && exit 0; done; exit 1' \
+    check 'command -v xpra && exit 0; for f in "/cygdrive/c/Program Files"*/Xpra/Xpra_cmd.exe "/cygdrive/c/Program Files"*/Xpra-*/Xpra_cmd.exe; do [ -x "$f" ] && exit 0; done; exit 1' \
           xpra 'xpra (attach/start sessions; on Cygwin the Windows install under Program Files is detected automatically)'
     check 'command -v ssh' openssh-client 'ssh client (remote show-x11 probe)'
     check_opt 'command -v ip || command -v ifconfig || command -v ipconfig' \

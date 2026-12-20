@@ -4575,6 +4575,8 @@ def test_deps(ctx):
         r = subprocess.run(["/bin/sh", deps, "runtime"], env=dict(os.environ, PATH="/usr/bin:/bin"),
                            capture_output=True, text=True, timeout=60)
         expect(r.returncode == 0 or "sudo apt install" in r.stdout, "required missing, no apt line: " + r.stdout)
+        if shutil.which("xpra", path="/usr/bin:/bin"):
+            expect("  ok       xpra " in r.stdout, "xpra is in /usr/bin but deps.sh says: " + r.stdout)
 
 
 SERVER_TESTS = [test_windows, test_pixels, test_typing, test_click, test_resize, test_popup, test_close,
