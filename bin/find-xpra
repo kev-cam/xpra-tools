@@ -56,6 +56,11 @@ my $CONFIG_PATH = "$CONFIG_DIR/config.json";
 my $CACHE_PATH  = "$CONFIG_DIR/cache.json";
 my $SETTINGS    = _load_settings();
 my $CACHE       = _load_cache();
+# Host files: one host each, read at startup (not saved in config.json;
+# delete the file to drop the host).  See _read_host_file.
+my $HOSTS_DIR   = "$CONFIG_DIR/hosts.d";
+our @FILE_HOSTS;        # their entries, as _extra_hosts entries
+our %FILE_SSH_PORT;     # name => ssh port, from the files
 
 # Soft ceiling on display numbers shown.  Xpra shadow/proxy servers use
 # very high synthetic display IDs (e.g. :1000200) the user rarely wants in
@@ -138,6 +143,7 @@ my $debug;
 my $any;
 my $all;
 my @extra_hosts;
+my @host_files;
 my $help;
 my $show_version;
 
@@ -158,6 +164,7 @@ GetOptions(
     'any'        => \$any,
     'a|all'      => \$all,
     'host=s@'    => \@extra_hosts,
+    'host-file=s@' => \@host_files,
     'h|help'     => \$help,
     'version'    => \$show_version,
     'check-version' => \my $check_version,
@@ -410,13 +417,24 @@ sub ssh_target {
     }
     # Per-host SSH port override (from Settings dialog → ~/.config/find-xpra)
     # — needed to reach VMs behind a forwarded host port (Hyper-V, VirtualBox).
-    my $port = $c->{ssh_port}
-            // ($name ? $SETTINGS->{$name}{ssh_port} : undef)
-            // ($ip   ? $SETTINGS->{$ip}{ssh_port}   : undef);
+    my $port = $c->{ssh_port} // _host_ssh_port($name, $ip);
     push @args, '-p', $port if defined $port && $port =~ /^\d+$/ && $port != 22;
     my $user = $c->{ssh_user} // $ssh_user;
     my $login = defined $user ? "$user\@$host" : $host;
     return (@args, $login);
+}
+
+# The ssh port of a host, when not 22: its Settings (by name, then IP), else
+# its host file's.  undef for 22.
+sub _host_ssh_port {
+    my ($name, $ip) = @_;
+    my $p;
+    $p = ($SETTINGS->{$name} || {})->{ssh_port}
+        if defined $name && length $name && ref $SETTINGS->{$name} eq 'HASH';
+    $p //= $FILE_SSH_PORT{$name} if defined $name;
+    $p //= $SETTINGS->{$ip}{ssh_port}
+        if defined $ip && length $ip && ref $SETTINGS->{$ip} eq 'HASH';
+    return defined $p && $p =~ /^\d+$/ && $p != 22 ? $p + 0 : undef;
 }
 
 sub _sess_target {
@@ -437,7 +455,7 @@ sub _extra_entries {
     return grep {
         my $e = $_;
         grep { ($e->{name} // '') eq $_ || ($e->{ip} // '') eq $_ } @k
-    } @{ $SETTINGS->{_extra_hosts} || [] };
+    } @{ $SETTINGS->{_extra_hosts} || [] }, @FILE_HOSTS;
 }
 
 # The entry that speaks for display $dn of host $host: the one pinned to
@@ -638,6 +656,11 @@ usage: find-xpra [options]
   -a, --all             show everything otherwise hidden: displays under
                         :20 (presumed plain X), displays over :1000, and
                         sessions whose only contents are session plumbing
+  --host-file FILE      add the host described in FILE (repeatable): an
+                        Xpra session file (.xpra, as Xpra-Launcher saves)
+                        or find-xpra's own KEY=VALUE form; the files in
+                        ~/.config/find-xpra/hosts.d/ (*.xpra, *.host,
+                        *.conf) are read at every start
   --host HOST           add HOST to the probe list (repeatable); if no
                         sessions are discovered, offers :0 as fallback;
                         a HOST that does not answer (ssh cannot reach it
@@ -929,13 +952,35 @@ for my $h (@extra_hosts) {
     next if grep { ($_->{name} // '') eq $h || ($_->{ip} // '') eq $h } @candidates;
     push @candidates, { name => $h, ip => $h, _extra => 1 };
 }
+# Host files (hosts.d, --host-file): hosts added by hand, but kept in their
+# files.  A bad file in hosts.d is skipped with a warning; one asked for
+# with --host-file ends find-xpra.
+my @hosts_d;
+if (opendir my $dh, $HOSTS_DIR) {
+    @hosts_d = map { "$HOSTS_DIR/$_" } sort grep { /\A[^.].*\.(?:xpra|host|conf)\z/i } readdir $dh;
+    closedir $dh;
+}
+for my $f (@hosts_d, @host_files) {
+    my $asked = grep { $_ eq $f } @host_files;
+    my ($h, $err) = _read_host_file($f);
+    if (!$h) {
+        die "find-xpra: $f: $err\n" if $asked;
+        warn "find-xpra: $f: $err (skipped)\n";
+        next;
+    }
+    push @FILE_HOSTS, $h;
+    $FILE_SSH_PORT{$h->{name}} = $h->{ssh_port} if defined $h->{ssh_port};
+}
 # A host with several entries (one per display, each with its user) is
 # probed once: as the user of its entry with no display, else of its first
 # entry with a user (the probe sees the other users' desktops through ps).
 # Its pinned displays are kept in _pins, each with its own user.
-for my $h (@{ $SETTINGS->{_extra_hosts} // [] }) {
+for my $h (@{ $SETTINGS->{_extra_hosts} // [] }, @FILE_HOSTS) {
     my ($n, $ip) = ($h->{name}, $h->{ip});
-    my ($existing) = grep { ($_->{name} // '') eq $n || ($_->{ip} // '') eq $ip } @candidates;
+    # (a host file's host by its name alone: two hubs may share an address,
+    # each on its own ssh port)
+    my ($existing) = grep { ($_->{name} // '') eq $n
+                            || (!$h->{_file} && ($_->{ip} // '') eq $ip) } @candidates;
     unless ($existing) {
         push @candidates, $existing = { name => $n, ip => $ip };
     }
@@ -2573,6 +2618,7 @@ sub _pack_host_form_fields {
         user       => $defaults->{user}       // '',
         disp       => (defined $defaults->{disp}       ? $defaults->{disp}       : ''),
         inner_disp => (defined $defaults->{inner_disp} ? $defaults->{inner_disp} : ''),
+        ssh_port   => (defined $defaults->{ssh_port}   ? $defaults->{ssh_port}   : ''),
     );
     # IP defaults to blank when it matches the name — common when discovery
     # filled both from the same hostname; keeps the IP field empty so the
@@ -2585,6 +2631,7 @@ sub _pack_host_form_fields {
         [ user       => 'User (optional):' ],
         [ disp       => 'Display (optional, e.g. 0, 2):' ],
         [ inner_disp => 'Inner X display (DISPLAY inside the host, e.g. 0):' ],
+        [ ssh_port   => 'SSH port (optional, default 22):' ],
     );
     for my $row (@spec) {
         my ($key, $label) = @$row;
@@ -2629,9 +2676,22 @@ sub _pack_host_form_fields {
             $v =~ s/^://;
             $out{$k} = $v + 0 if length $v && $v =~ /^\d+$/;
         }
+        unless ($skip->{ssh_port}) {
+            (my $v = $vals{ssh_port}) =~ s/^\s+|\s+$//g;
+            $out{ssh_port} = $v if length $v;     # checked by the caller
+        }
         return \%out;
     };
-    return { entries => \%entries, collect => $collect };
+    # Fill the form (Load file): the fields given are set, the others
+    # cleared.
+    my $fill = sub {
+        my ($h) = @_;
+        for my $k (qw(name ip user disp inner_disp ssh_port)) {
+            $vals{$k} = defined $h->{$k} ? $h->{$k} : '';
+        }
+        $vals{xpra} = $h->{xpra} ? 1 : 0 unless $skip->{xpra};
+    };
+    return { entries => \%entries, collect => $collect, fill => $fill };
 }
 
 sub _ask_host {
@@ -2641,10 +2701,31 @@ sub _ask_host {
     my $dlg = $parent->Toplevel(-title => $title);
     $dlg->transient($parent);
     $dlg->grab;
-    my $fields = _pack_host_form_fields($dlg, $defaults);
+    my $err_msg = '';
+    my $fields;
+    # Load file: fill the form from a host file (an Xpra session file, or
+    # find-xpra's own form: _read_host_file).
+    my $lf = $dlg->Frame->pack(-fill => 'x', -padx => 8, -pady => [8, 0]);
+    $lf->Button(-text => 'Load file...', -command => sub {
+        my $f = $dlg->getOpenFile(
+            -title      => 'Load a host file',
+            -initialdir => (-d $HOSTS_DIR ? $HOSTS_DIR : $ENV{HOME}),
+            -filetypes  => [ [ 'Xpra session files', '.xpra' ],
+                             [ 'Host files', [ '.host', '.conf' ] ],
+                             [ 'All files', '*' ] ]);
+        return unless defined $f && length $f;
+        my ($h, $err) = _read_host_file($f);
+        if (!$h) { $err_msg = "$f: $err"; return }
+        $fields->{fill}->($h);
+        (my $base = $f) =~ s{.*[/\\]}{};
+        $err_msg = '';
+        $dlg->title("$title (from $base)");
+    })->pack(-side => 'left');
+    $lf->Label(-text => 'an Xpra session file, or KEY=VALUE lines',
+               -foreground => '#666666')->pack(-side => 'left', -padx => 6);
+    $fields = _pack_host_form_fields($dlg, $defaults);
     my $e = $fields->{entries};
     $e->{name}->focus;
-    my $err_msg = '';
     my $err_lbl = $dlg->Label(-textvariable => \$err_msg,
                               -foreground => '#c00000');
     $err_lbl->pack(-padx => 8, -pady => [4,0]);
@@ -2652,12 +2733,24 @@ sub _ask_host {
     my $validate = sub {
         my $v = $fields->{collect}->();
         if (defined $v->{ip}) {
-            unless ($v->{ip} =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/
-                    && $1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255) {
+            # (an IPv4 address, or a host name: what a host file gives)
+            my $ok_ip = $v->{ip} =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/
+                ? ($1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255)
+                : $v->{ip} =~ /\A[A-Za-z][A-Za-z0-9.-]*\z/;
+            unless ($ok_ip) {
                 $err_msg = 'Invalid IP address';
                 $e->{ip}->focus;
                 return;
             }
+        }
+        if (defined $v->{ssh_port}) {
+            unless ($v->{ssh_port} =~ /\A\d+\z/ && $v->{ssh_port} > 0
+                    && $v->{ssh_port} < 65536) {
+                $err_msg = 'Invalid SSH port';
+                $e->{ssh_port}->focus;
+                return;
+            }
+            $v->{ssh_port} += 0;
         }
         unless (defined $v->{name} || defined $v->{ip}) {
             $err_msg = 'Hostname or IP required';
@@ -2675,7 +2768,8 @@ sub _ask_host {
     $e->{ip}->bind        ('<Return>', sub { $e->{user}->focus });
     $e->{user}->bind      ('<Return>', sub { $e->{disp}->focus });
     $e->{disp}->bind      ('<Return>', sub { $e->{inner_disp}->focus });
-    $e->{inner_disp}->bind('<Return>', $validate);
+    $e->{inner_disp}->bind('<Return>', sub { $e->{ssh_port}->focus });
+    $e->{ssh_port}->bind  ('<Return>', $validate);
     my $bf = $dlg->Frame->pack(-pady => 8);
     $bf->Button(-text => 'OK',     -command => $validate)
        ->pack(-side => 'left', -padx => 4);
@@ -2776,8 +2870,10 @@ sub _edit_extra_host {
         (defined $sess->{inner_disp}
             ? (inner_disp => $sess->{inner_disp}) : ()),
     };
+    $cur->{ssh_port} //= _host_ssh_port($old_host, $old_ip);
     my $h = _ask_host($mw, $cur);
     return unless defined $h;
+    $h->{_editing} = 1;     # (an SSH port cleared here is cleared)
     # Only this entry goes (the host's others, for its other displays, each
     # with its user, stay), and only this row: the probe puts back what it
     # finds, in place of the rows it finds again.
@@ -2823,6 +2919,12 @@ sub _add_host_probe {
     $entry->{inner_disp} = $host_inner if defined $host_inner;
     $entry->{xpra}       = 1           if $h->{xpra};
     push @$extras, $entry;
+    # The SSH port: kept as Settings keeps it ($SETTINGS->{HOST}{ssh_port}).
+    if (defined $h->{ssh_port} && $h->{ssh_port} != 22) {
+        $SETTINGS->{$host}{ssh_port} = $h->{ssh_port};
+    } elsif ($h->{_editing} || defined $h->{ssh_port}) {
+        delete $SETTINGS->{$host}{ssh_port} if ref $SETTINGS->{$host} eq 'HASH';
+    }
     _save_settings($SETTINGS);
     _keys_ensure();
     # (ps: the whole user name where ps can print it, and the owners of
@@ -4254,7 +4356,7 @@ sub _show_settings {
     my $disp_fields = _pack_host_form_fields($disp_box,
         { disp => $cur_disp, inner_disp => $cur_inner,
           xpra => ($extra_entry && $extra_entry->{xpra}) },
-        skip => { name => 1, ip => 1, user => 1 });
+        skip => { name => 1, ip => 1, user => 1, ssh_port => 1 });
 
     # Hide this session (host+display): hidden sessions show only via the
     # ↕ "show hidden" toggle (or --all).  Defaults on for the local :0.
@@ -4673,6 +4775,9 @@ sub _attach_cmd {
     }
     push @opts, "--ssh=$xssh" if !@opts && $xssh ne 'ssh';
     my $login_user = $s->{_attach_as} // $ssh_user;
+    # (the host's ssh port, when not 22, in the URL: ssh://HOST:PORT/N)
+    my $port = _host_ssh_port($s->{host}, $s->{ip});
+    $name .= ":$port" if defined $port;
     my $url = defined $login_user
         ? "ssh://$login_user\@$name/$disp_n"
         : "ssh://$name/$disp_n";
@@ -4817,9 +4922,8 @@ sub _x11vnc_cmd {
     my @sopts = ssh_opts(interactive => 1);
     # net-vnc --x11vnc invokes ssh @ssh_extra $login — push -p into the
     # opts so a per-host port override carries through to that ssh.
-    my $port = $SETTINGS->{$s->{host}}{ssh_port}
-            // ($s->{ip} ? $SETTINGS->{$s->{ip}}{ssh_port} : undef);
-    push @sopts, '-p', $port if defined $port && $port =~ /^\d+$/ && $port != 22;
+    my $port = _host_ssh_port($s->{host}, $s->{ip});
+    push @sopts, '-p', $port if defined $port;
     # net-vnc --x11vnc tunnels internally and runs the viewer in the
     # foreground, tearing the tunnel down on viewer exit — so it needs a
     # blocking viewer for the same reason as Secure VNC.
@@ -5977,6 +6081,66 @@ sub _launch_xpra_cmd {
 # Uses the `( cmd & )` subshell-background idiom so the launching shell
 # can exit immediately (and ssh with it).  Forces bash because the
 # remote login shell may be csh/tcsh.
+# Read a host file: one host, as KEY=VALUE lines ('#' or ';' starts a
+# comment; '-' and '_' are the same in a key).  Either Xpra's session-file
+# form, as Xpra-Launcher saves and loads it:
+#   mode=ssh  host=ADDRESS  ssh-port=N  username=USER  port=DISPLAY
+# (in ssh mode Xpra's "port" is the display), or find-xpra's own:
+#   name=LABEL  ip=ADDRESS  user=USER  display=N  inner-display=N  xpra=yes
+# A name not given is the file's name without its extension.  Other keys
+# (ssh=, password=, encodings...) are left to Xpra.  Returns (entry) or
+# (undef, error).
+sub _read_host_file {
+    my ($path) = @_;
+    open my $fh, '<', $path or return (undef, "cannot read it: $!");
+    my %kv;
+    while (my $line = <$fh>) {
+        $line =~ s/\r?\n\z//;
+        next if $line =~ /^\s*(?:[#;]|\z)/;
+        my ($k, $v) = $line =~ /^\s*([A-Za-z][\w-]*)\s*=\s*(.*?)\s*\z/ or next;
+        ($k = lc $k) =~ tr/_/-/;
+        $v =~ s/^(["'])(.*)\1\z/$2/;
+        $kv{$k} = $v;
+    }
+    close $fh;
+    my $mode = lc($kv{mode} // 'ssh');
+    return (undef, "mode=$mode: only ssh hosts can be added") unless $mode eq 'ssh';
+    my $addr = $kv{ip} // $kv{host};
+    my $name = $kv{name};
+    unless (defined $name && length $name) {
+        ($name = $path) =~ s{.*[/\\]}{};
+        $name =~ s/\.[^.]*\z//;
+    }
+    return (undef, "no host= (or ip=) in it") unless defined $addr && length $addr;
+    return (undef, "host=$addr is not a host name or address")
+        unless $addr =~ /\A[A-Za-z0-9][A-Za-z0-9.:-]*\z/;
+    return (undef, "name=$name has blanks or odd characters in it")
+        unless $name =~ /\A[\w.-]+\z/;
+    my %e = (name => $name, ip => $addr, _file => $path);
+    my $user = $kv{user} // $kv{username};
+    $e{user} = $user if defined $user && length $user;
+    my $disp = $kv{display} // $kv{disp} // $kv{port};
+    if (defined $disp && length $disp) {
+        $disp =~ s/^://;
+        return (undef, "display=$disp is not a number") unless $disp =~ /\A\d+\z/;
+        $e{disp} = $disp + 0;
+    }
+    my $inner = $kv{'inner-display'} // $kv{'inner-disp'};
+    if (defined $inner && length $inner) {
+        $inner =~ s/^://;
+        return (undef, "inner-display=$inner is not a number") unless $inner =~ /\A\d+\z/;
+        $e{inner_disp} = $inner + 0;
+    }
+    my $port = $kv{'ssh-port'};
+    if (defined $port && length $port) {
+        return (undef, "ssh-port=$port is not a port")
+            unless $port =~ /\A\d+\z/ && $port > 0 && $port < 65536;
+        $e{ssh_port} = $port + 0 if $port != 22;
+    }
+    $e{xpra} = 1 if ($kv{xpra} // '') =~ /\A(?:1|yes|true|on)\z/i;
+    return (\%e);
+}
+
 sub _load_settings {
     return {} unless -f $CONFIG_PATH;
     open my $fh, '<', $CONFIG_PATH or return {};

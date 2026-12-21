@@ -28,7 +28,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
-              _version_verdict);
+              _version_verdict _read_host_file _host_ssh_port _attach_cmd);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -36,6 +36,7 @@ my @sessions;                   # (the sessions listed)
 our %XPRA_VIEW_HELP;
 our $XPRA_BIN;
 our $XPRA_SSH;
+our (@FILE_HOSTS, %FILE_SSH_PORT);   # (hosts from host files)
 our $REPO_URL = 'https://github.com/kev-cam/xpra-tools';
 $ENV{XPRA} = 'xpra';            # (what _xpra_bin runs: the stock client)
 sub _dbg { }
@@ -785,6 +786,47 @@ for my $c (
         check('xpra ssh: Cygwin\'s own xpra: plain ssh', _xpra_ssh(), 'ssh');
     }
     ($XPRA_BIN, $XPRA_SSH) = ($save_bin, undef);
+}
+
+# --- host files: Xpra session files and find-xpra's own form ------------------
+{
+    my $dir = tempdir(CLEANUP => 1);
+    my $put = sub { my ($n, $t) = @_; open my $f, '>', "$dir/$n" or die; print $f $t; close $f; "$dir/$n" };
+    my $H = sub { my ($h, $e) = _read_host_file(@_);
+                  $h ? join(',', map { "$_=$h->{$_}" } grep { $_ ne '_file' } sort keys %$h) : "ERR $e" };
+    check('host file: an Xpra session file',
+          $H->($put->('mailhub-thunderbird.xpra', "# comment\r\nmode=ssh\r\nhost=127.0.0.1\r\nssh-port=2222\r\n"
+                      . "username=tb\r\nssh=C:\\cygwin64\\bin\\ssh.exe\r\nautoconnect=no\r\n")),
+          'ip=127.0.0.1,name=mailhub-thunderbird,ssh_port=2222,user=tb');
+    check('host file: Xpra\'s port is the display in ssh mode, _ in keys',
+          $H->($put->('x.xpra', "mode=ssh\nhost=nas3\nssh_port=22\nport=4\n")), 'disp=4,ip=nas3,name=x');
+    check('host file: find-xpra\'s own keys',
+          $H->($put->('h.host', "name = lenny\nip=192.168.15.9\nuser='kc'\ndisplay=:4\ninner-display=0\nxpra=yes\n")),
+          'disp=4,inner_disp=0,ip=192.168.15.9,name=lenny,user=kc,xpra=1');
+    check('host file: not ssh', $H->($put->('t.xpra', "mode=tcp\nhost=a\n")), 'ERR mode=tcp: only ssh hosts can be added');
+    check('host file: no host', $H->($put->('n.xpra', "mode=ssh\nusername=x\n")), 'ERR no host= (or ip=) in it');
+    check('host file: bad port', $H->($put->('p.xpra', "host=a\nssh-port=70000\n")), 'ERR ssh-port=70000 is not a port');
+    check('host file: bad host', $H->($put->('b.xpra', "host=a;rm -rf\n")), 'ERR host=a;rm -rf is not a host name or address');
+    check('host file: missing', ($H->("$dir/none.xpra") =~ /^ERR cannot read it/) ? 1 : 0, 1);
+
+    # its ssh port: in ssh's -p and in Xpra's URL; Settings win over the file
+    my $save = $SETTINGS;
+    $SETTINGS = {};
+    %FILE_SSH_PORT = ('mailhub' => 2222);
+    @FILE_HOSTS = ({ name => 'mailhub', ip => '127.0.0.1', user => 'tb', ssh_port => 2222, _file => 'x' });
+    check('host file: port', _host_ssh_port('mailhub', '127.0.0.1'), 2222);
+    check('host file: no port for another name at the address', _host_ssh_port('other', '127.0.0.1') // 'undef', 'undef');
+    check('host file: ssh -p', join(' ', ssh_target({ name => 'mailhub', ip => '127.0.0.1', _extra => 1, ssh_user => 'tb' })),
+          '-p 2222 tb@127.0.0.1');
+    check('host file: its user', _host_login_user('mailhub', '127.0.0.1', 100), 'tb');
+    my @a = _attach_cmd({ host => 'mailhub', ip => '127.0.0.1', disp => ':100', _extra => 1, _attach_as => 'tb' });
+    check('host file: Xpra attach URL with the port', $a[-1], 'ssh://tb@127.0.0.1:2222/100');
+    $SETTINGS = { mailhub => { ssh_port => 2223 } };
+    check('host file: Settings\' port wins', _host_ssh_port('mailhub', '127.0.0.1'), 2223);
+    $SETTINGS = { nas3 => { ssh_port => 22 } };
+    @a = _attach_cmd({ host => 'nas3', ip => 'nas3', disp => ':2', _extra => 1, _attach_as => 'wdkc' });
+    check('attach: port 22 is left out', $a[-1], 'ssh://wdkc@nas3/2');
+    ($SETTINGS, @FILE_HOSTS, %FILE_SSH_PORT) = ($save);
 }
 
 # --- About's Check version ---------------------------------------------------
