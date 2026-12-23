@@ -3594,6 +3594,7 @@ sub _render_row {
             Settings        => sub { _show_settings($sess) },
             Apps            => sub { _show_procs($sess) },
             Edit            => sub { _edit_extra_host($sess) },
+            Export          => sub { _export_session($sess) },
             # Reversible: hide this row now; reveal via the ↕ toggle and
             # un-hide in Settings.  (Remove, by contrast, is permanent and
             # deferred behind ▶.)
@@ -3759,6 +3760,10 @@ sub _render_row {
                 _edit_extra_host($sess);
                 return;
             }
+            elsif ($picked eq 'Export') {
+                _export_session($sess);
+                return;
+            }
             elsif ($picked eq 'Remove') {
                 _remove_session($sess);
                 return;
@@ -3823,7 +3828,7 @@ sub _render_row {
     $go_btn   ->grid(-row => $r, -column => 1, -padx => 6, -pady => 1, -sticky => 'ew');
     $BALLOON->attach($action_mb,
         -balloonmsg => 'Pick an action for this session, then press ▶ to '
-                     . 'run it. Settings/Apps/Edit open immediately.');
+                     . 'run it. Settings/Apps/Edit/Export open immediately.');
     $BALLOON->attach($go_btn,
         -balloonmsg => 'Run the selected action on this session.');
     $sess->{_widgets} = \@widgets;
@@ -3892,12 +3897,13 @@ sub _row_actions {
     # Hide (soft, reversible) sits beside Remove (hard, permanent).  Hide
     # is on every row; Remove only on manually-added (_extra) hosts — a
     # discovered host would just reappear on the next scan.
+    # Export, beside Edit: the row as a host file, to copy to another machine.
     if ($s->{_extra}) {
-        push @det, '---', 'Edit', 'Hide', 'Remove';
-        push @att, '---', 'Edit', 'Hide', 'Remove';
+        push @det, '---', 'Edit', 'Export', 'Hide', 'Remove';
+        push @att, '---', 'Edit', 'Export', 'Hide', 'Remove';
     } else {
-        push @det, '---', 'Edit', 'Hide';
-        push @att, '---', 'Edit', 'Hide';
+        push @det, '---', 'Edit', 'Export', 'Hide';
+        push @att, '---', 'Edit', 'Export', 'Hide';
     }
     # "Probe" + "Show last log" on every row: Probe dumps what's actually
     # running on the host into the log; Show last log re-opens that output.
@@ -4606,6 +4612,88 @@ sub _show_last_log {
         my $txt = $out_txt->get('1.0', 'end');
         $top->clipboardClear;
         $top->clipboardAppend($txt);
+    })->pack(-side => 'left', -padx => 4);
+    $btns->Button(-text => 'Close', -command => sub { $top->destroy })
+         ->pack(-side => 'left', -padx => 4);
+}
+
+# Session row $s as a host file (_read_host_file's form, which Xpra-Launcher
+# loads too), for another machine: name, address, ssh port, login, display.
+# An address of this machine's own (a local row, 127.x, localhost) is given
+# as this machine's name, $here (default: its host name).
+sub _export_text {
+    my ($s, $here) = @_;
+    unless (defined $here && length $here) {
+        require Sys::Hostname;
+        $here = Sys::Hostname::hostname();
+    }
+    (my $dn = $s->{disp} // '') =~ s/^://;
+    $dn = '' unless $dn =~ /\A\d+\z/;
+    my $addr = $s->{ip};
+    $addr = $s->{host} unless defined $addr && length $addr;
+    my $was;
+    if ($s->{local} || !defined $addr || !length $addr
+            || $addr =~ /\A(?:127\.[\d.]+|::1|localhost)\z/i) {
+        $was = $addr;
+        $addr = $here;
+    }
+    my $name = $s->{host};
+    $name = $addr if !defined $name || !length $name
+                  || $name =~ /\A(?:localhost|127\.[\d.]+|::1)\z/i;
+    $name =~ s/[^\w.-]+/-/g;
+    my $user = $s->{_attach_as};
+    $user //= $s->{local} ? ($s->{user} // $ENV{USER})
+                          : _host_login_user($s->{host}, $s->{ip}, length $dn ? $dn : undef)
+                            // $s->{ssh_user} // $ssh_user // $s->{xpra_user} // $s->{user};
+    $user = undef unless defined $user && $user =~ /\A[\w.-]+\z/;
+    my $port = _host_ssh_port($s->{host}, $s->{ip});
+    my @t = (sprintf('# find-xpra host "%s", exported from %s on %s.', $name, $here,
+                     scalar localtime),
+             '# On the other machine: find-xpra, Add host, "Load file...", or save it',
+             "# as ~/.config/find-xpra/hosts.d/$name.xpra (Xpra-Launcher loads it too).");
+    push @t, "# It is on $here itself (" . ($was // 'local') . ' here): from elsewhere it is'
+           . ' reached only if its ssh listens on the network.' if defined $was || $s->{local};
+    push @t, "name=$name", 'mode=ssh', "host=$addr";
+    push @t, "ssh-port=$port" if defined $port;
+    push @t, "username=$user" if defined $user;
+    push @t, "port=$dn" if length $dn;
+    return join("\n", @t) . "\n";
+}
+
+# Export (beside Edit in a row's menu): the row as a host file, to copy
+# (or save) and load on another machine.
+sub _export_session {
+    my ($s) = @_;
+    my $text = _export_text($s);
+    my ($name) = $text =~ /^name=(.*)$/m;
+    my $top = $mw->Toplevel(-title => "find-xpra: export — $name");
+    $top->transient($mw);
+    $top->Label(-text => "$name as a host file: copy it to the other machine and "
+                       . 'load it there (Add host, "Load file..."), or put it in '
+                       . 'its ~/.config/find-xpra/hosts.d/.',
+                -wraplength => 560, -justify => 'left')
+        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 4]);
+    my $txt = $top->Scrolled('Text', -scrollbars => 'oe', -width => 80,
+                             -height => 10, -font => 'monospace 9', -wrap => 'none')
+        ->pack(-fill => 'both', -expand => 1, -padx => 12, -pady => 2);
+    $txt->insert('end', $text);
+    my $btns = $top->Frame->pack(-pady => 8);
+    $btns->Button(-text => 'Copy', -command => sub {
+        $top->clipboardClear;
+        $top->clipboardAppend($txt->get('1.0', 'end - 1 chars'));
+    })->pack(-side => 'left', -padx => 4);
+    $btns->Button(-text => 'Save as...', -command => sub {
+        my $f = $top->getSaveFile(-initialfile => "$name.xpra", -defaultextension => '.xpra',
+                                  -filetypes => [['Host files', ['.xpra', '.host', '.conf']],
+                                                 ['All files', '*']]);
+        return unless defined $f && length $f;
+        if (open my $fh, '>', $f) {
+            print $fh $txt->get('1.0', 'end - 1 chars');
+            close $fh;
+        } else {
+            $top->messageBox(-icon => 'error', -type => 'OK', -title => 'find-xpra',
+                             -message => "Cannot write $f: $!");
+        }
     })->pack(-side => 'left', -padx => 4);
     $btns->Button(-text => 'Close', -command => sub { $top->destroy })
          ->pack(-side => 'left', -padx => 4);

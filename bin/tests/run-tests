@@ -1187,7 +1187,7 @@ def test_dialog(workdir, procs):
     d = open_dialog()
     scr.named(d, "@3")
     aside(d)
-    choose(1, 9)                             # Hide, on b's row
+    choose(1, 10)                            # Hide, on b's row (after Export)
     rows(1)
     flag("ignore-term", True)
     relays = count("relay")
@@ -1202,7 +1202,7 @@ def test_dialog(workdir, procs):
     scr.named(d, "@3")
     relays = count("relay")
     scr.click(scr.named(d, "Relay"))
-    choose(0, 12, n=1)                       # Hide, on this row (attached menu)
+    choose(0, 13, n=1)                       # Hide, on this row (attached menu, after Export)
     replacing = wait_new("relay", relays, "Relay over a relay that outlives TERMs")
     expect(replacing[2:] == ["--app=@3", ":%d" % a], "relay: %s" % replacing)    # (no --choose: step 8)
     expect(gone(int(stubborn[1])) and gone(stubborn_kid),

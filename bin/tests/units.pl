@@ -28,7 +28,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
-              _version_verdict _read_host_file _host_ssh_port _attach_cmd);
+              _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -470,22 +470,22 @@ for my $c (
     my $m = $menu->(kind => 'vnc', xpra_sock => 1, host => 'localhost', disp_n => 731);
     check('menu: vnc+xpra, detached', $m->[0],
           'Attach, Xpra attach, Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, ---, '
-          . 'SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+          . 'SSH, Apps, Settings, ---, Edit, Export, Hide, Probe, Show last log');
     check('menu: vnc+xpra, attached', $m->[1],
           'Disconnect, Force kill, KILL, Relay apps..., Secure VNC, Insecure VNC, X11-VNC, '
-          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Export, Hide, Probe, Show last log');
     check('menu: vnc+xpra, attached default', $m->[2], 'Disconnect');
     $m = $menu->(kind => 'vnc', host => 'localhost', disp_n => 5);
     check('menu: vnc, detached', $m->[0],
           'Attach, Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, ---, '
-          . 'SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+          . 'SSH, Apps, Settings, ---, Edit, Export, Hide, Probe, Show last log');
     check('menu: vnc, attached', $m->[1],
           'Disconnect, Force kill, KILL, Secure VNC, Insecure VNC, X11-VNC, '
-          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Hide, Probe, Show last log');
+          . 'Kill x11vnc, ---, SSH, Apps, Settings, ---, Edit, Export, Hide, Probe, Show last log');
     $m = $menu->(kind => 'vnc', xpra_sock => 1, _remmina => 1, _extra => 1, host => 'h');
     check('menu: remmina, added host', join(' | ', @$m[1, 2]),
           'Force kill, KILL, Relay apps..., Secure VNC, Insecure VNC, X11-VNC, Kill x11vnc, '
-          . '---, SSH, Apps, Settings, ---, Edit, Hide, Remove, Probe, Show last log | Secure VNC');
+          . '---, SSH, Apps, Settings, ---, Edit, Export, Hide, Remove, Probe, Show last log | Secure VNC');
     $m = $menu->(kind => 'xpra', xpra_sock => 1, host => 'h');
     check('menu: xpra (no Xpra attach, no Relay apps)',
           (grep { /Xpra attach|Relay apps/ } split /, /, "$m->[0], $m->[1]") ? 'has' : 'none', 'none');
@@ -826,6 +826,28 @@ for my $c (
     $SETTINGS = { nas3 => { ssh_port => 22 } };
     @a = _attach_cmd({ host => 'nas3', ip => 'nas3', disp => ':2', _extra => 1, _attach_as => 'wdkc' });
     check('attach: port 22 is left out', $a[-1], 'ssh://wdkc@nas3/2');
+
+    # Export: a row as a host file, which reads back as the same host
+    $SETTINGS = {};
+    %FILE_SSH_PORT = ('zmc2' => 2222);
+    @FILE_HOSTS = ({ name => 'zmc2', ip => '192.168.223.201', user => 'tb', ssh_port => 2222, _file => 'x' });
+    my $E = sub { my ($t) = @_; my @l = grep { !/^#/ } split /\n/, $t; join(' ', @l) };
+    my $t = _export_text({ host => 'zmc2', ip => '192.168.223.201', disp => ':100', _extra => 1 }, 'here');
+    check('export: an added host', $E->($t),
+          'name=zmc2 mode=ssh host=192.168.223.201 ssh-port=2222 username=tb port=100');
+    check('export: says how to load it', ($t =~ /^# .*Load file.*\n# as ~\/\.config\/find-xpra\/hosts\.d\/zmc2\.xpra/m) ? 1 : 0, 1);
+    check('export: reads back', $H->($put->('zmc2.xpra', $t)),
+          'disp=100,ip=192.168.223.201,name=zmc2,ssh_port=2222,user=tb');
+    @FILE_HOSTS = (); %FILE_SSH_PORT = ();
+    $t = _export_text({ host => 'localhost', ip => undef, disp => ':7', local => 1, user => 'kc' }, 'p620a');
+    check('export: a local row is this machine by name', $E->($t), 'name=p620a mode=ssh host=p620a username=kc port=7');
+    check('export: and says so', ($t =~ /^# It is on p620a itself/m) ? 1 : 0, 1);
+    $ssh_user = 'claude';
+    $t = _export_text({ host => 'nas3', ip => '192.168.15.3', disp => ':4' }, 'here');
+    check('export: a found host, the login used here', $E->($t), 'name=nas3 mode=ssh host=192.168.15.3 username=claude port=4');
+    $ssh_user = undef;
+    $t = _export_text({ host => 'odd name', ip => '10.0.0.5', disp => 'x', xpra_user => 'bob;x' }, 'here');
+    check('export: no odd name, user or display', $E->($t), 'name=odd-name mode=ssh host=10.0.0.5');
     ($SETTINGS, @FILE_HOSTS, %FILE_SSH_PORT) = ($save);
 }
 
