@@ -77,6 +77,10 @@ attach"; "Relay apps...").
              client on an Xvnc -xpra; a program's window on the desktop
              appears on the Xvfb; Disconnect ends the client and the window
              goes; a find-xpra started again adopts a running client
+    fallback the stand-ins in fallback/ for ip, ifconfig and nmap, which
+             Cygwin lacks (fallback/tests/run-tests): as on Windows, on
+             what Windows' tools print; what find-xpra reads from them;
+             nmap against this machine's loopback
 
 --find-xpra=PATH tests another find-xpra (a modified copy, say) with this
 suite's stand-ins; by default the one beside bin/tests.
@@ -122,6 +126,7 @@ FAKE_XPRA_VIEW = os.path.join(HERE, "fake-xpra-view")
 FAKE_XPRA = os.path.join(HERE, "fake-xpra")
 FAKE_NET_VNC = os.path.join(HERE, "fake-net-vnc")
 UNITS = os.path.join(HERE, "units.pl")
+FALLBACK_TESTS = os.path.join(os.path.dirname(os.path.dirname(HERE)), "fallback", "tests", "run-tests")
 OUT = os.path.join(HERE, "out")
 FONT_DIRS = ["/usr/share/fonts/X11/misc", "/usr/share/fonts/X11/75dpi", "/usr/share/fonts/X11/100dpi"]
 DEVNULL = subprocess.DEVNULL
@@ -537,6 +542,16 @@ def test_units(workdir, procs):
         f.write(r.stdout + r.stderr)
     say(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
     expect(r.returncode == 0, "units.pl:\n" + r.stdout + r.stderr)
+
+
+def test_fallback(workdir, procs):
+    r = subprocess.run(["perl", FALLBACK_TESTS], capture_output=True, text=True)
+    with open(os.path.join(workdir, "fallback.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    say(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
+    expect(r.returncode == 0, "fallback/tests/run-tests:\n" + "".join(
+        line + "\n" for line in (r.stdout + r.stderr).splitlines()
+        if not line.startswith("ok ")))
 
 
 def test_probe(workdir, procs):
@@ -1495,7 +1510,7 @@ def test_attach(workdir, procs):
 
 
 TESTS = [("syntax", test_syntax), ("units", test_units), ("probe", test_probe), ("hosts", test_hosts), ("dialog", test_dialog),
-         ("attach", test_attach)]
+         ("attach", test_attach), ("fallback", test_fallback)]
 
 
 def main():

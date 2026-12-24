@@ -135,12 +135,41 @@ Debian/Ubuntu, `sudo dnf install ...` on Fedora, and on Cygwin
 `setup-x86_64.exe -q -P ...` with Cygwin's package names (in Cygwin's and
 in Windows' form), plus what is not a package there: xpra's Windows
 installer (https://xpra.org/dists/windows/; find-xpra runs
-`C:\Program Files\Xpra\Xpra_cmd.exe`), nmap's, net-mgr. A `make` that
+`C:\Program Files\Xpra\Xpra_cmd.exe`), nmap's (or fallback/'s stand-in,
+below), net-mgr. A `make` that
 fails to build xpra-view says the same of what it lacks. They install
 nothing. On Cygwin, xpra-view and find-xpra draw on Cygwin/X
 (`xorg-server`, `startxwin`); a file lent by xpra-player is served to
 the player there by HTTP on 127.0.0.1 (no FUSE for chanfs), and played
 with Windows' VLC if no other player is set.
+
+## fallback/: ip, ifconfig and nmap where there are none
+
+Cygwin has none of the three, which find-xpra (and net-mgr) ask for this
+machine's addresses and networks, the address its subnet scan starts from,
+and that scan (`nmap -p 7531` of the /24). `fallback/` has stand-ins for
+them, in Perl with its core modules only: put it at the END of PATH
+(`PATH=$PATH:/path/to/xpra-tools/fallback`), so that a real tool, where
+there is one, comes first.
+
+- `ip` shows what Windows' `ipconfig /all`, `route print` and `arp -a`
+  say, in ip's forms: `ip [-4|-6] [-o] [-br] addr`, `ip link`,
+  `ip route [default] [dev NAME]`, `ip route get ADDRESS`, `ip neigh`.
+  Interfaces have Windows' names, with blanks as `_` (`Ethernet_2`); lo is
+  there too. Not on Windows, it runs the real ip (from /sbin and /usr/sbin
+  too).
+- `ifconfig [-a] [NAME]` shows what ip says (the real ip, or fallback/'s on
+  Windows) as ifconfig does; where there is a real ifconfig, that is run.
+- `nmap` makes TCP connect scans of addresses, names, networks of up to a
+  /16 and ranges (192.168.1.10-20), with `-p`, `-sn`, `-Pn`, `--open`,
+  `-T0`..`-T5`, `-iL` and normal or grepable output (`-oN`, `-oG`); on
+  Windows, an nmap installed but not on PATH is run in its place.
+
+They change nothing and do nothing more: anything else fails, saying what
+does it (netsh, route, arp, the real nmap). `fallback/tests/run-tests`
+tests them, as on Windows on Windows' outputs held there (in English,
+German and a language they know no word of), and against this machine's
+loopback; `bin/tests/run-tests fallback` runs it.
 
 ## xpra-player
 

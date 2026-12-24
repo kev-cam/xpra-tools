@@ -1,0 +1,202 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# ifconfig - xpra-tools' stand-in for net-tools' ifconfig, for looking
+# only, where there is none.  fallback/ goes at the END of PATH, so that a
+# real ifconfig comes first.
+#
+#   ifconfig [-a] [NAME]
+#
+# The interfaces that are up, with -a all of them, or NAME, as ifconfig
+# shows them, from what `ip addr show` says: on Windows (Cygwin, MSYS2)
+# the ip beside this (fallback/ip, from Windows' own tools); elsewhere a
+# real ifconfig in /sbin, /usr/sbin, /bin or /usr/bin is run if there is
+# one, else the real ip's interfaces are shown so.  Not shown: statistics,
+# txqueuelen, and what ip does not say (on Windows, the mtu); the
+# interfaces come in ip's order, not by name.  It changes nothing: an
+# address, up, down, netmask and the like fail, saying what does it.
+
+package FallbackIfconfig;
+
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+
+my $WHO = "ifconfig (xpra-tools' stand-in, fallback/ifconfig)";
+
+sub fail {
+    my ($status, @msg) = @_;
+    print STDERR "$WHO: ", @msg, "\n";
+    exit $status;
+}
+
+sub on_windows {
+    return 1 if defined $ENV{FALLBACK_TEST_WINDOWS};
+    return $^O eq 'cygwin' || $^O eq 'msys' || $^O eq 'MSWin32';
+}
+
+sub is_stand_in {
+    my ($path) = @_;
+    open my $f, '<', $path or return 0;
+    read $f, my $head, 1024;
+    return (($head // '') =~ /xpra-tools' stand-in/) ? 1 : 0;
+}
+
+sub real_tool {
+    my ($name) = @_;
+    for my $d (split(/:/, $ENV{PATH} // ''), qw(/sbin /usr/sbin /bin /usr/bin)) {
+        next unless length $d;
+        my $p = "$d/$name";
+        return $p if -f $p && -x _ && !is_stand_in($p);
+    }
+    return undef;
+}
+
+# `ip addr show` (iproute2's, or fallback/ip's) -> interfaces:
+#   { name, flags => {UP => 1, ...}, mtu, link, mac,
+#     v4 => [{ ip, len, brd, peer }], v6 => [{ ip, len, scope }] }
+sub parse_ip_addr_show {
+    my ($text) = @_;
+    my (@ifs, $cur);
+    for my $line (split /\r?\n/, $text // '') {
+        if ($line =~ /^\d+:\s+([^\s:@]+)(?:@[^\s:]+)?:\s+<([^>]*)>(.*)$/) {
+            my ($name, $flags, $rest) = ($1, $2, $3);
+            $cur = { name => $name, flags => { map { $_ => 1 } split /,/, $flags }, v4 => [], v6 => [] };
+            $cur->{mtu} = $1 if $rest =~ /\bmtu\s+(\d+)/;
+            push @ifs, $cur;
+        } elsif (!$cur) {
+            next;
+        } elsif ($line =~ m{^\s+link/(\S+)(?:\s+([0-9a-f]{2}(?::[0-9a-f]{2})+))?}i) {
+            ($cur->{link}, $cur->{mac}) = ($1, $2);
+        } elsif ($line =~ m{^\s+inet\s+([\d.]+)(?:/(\d+))?(.*)$}) {
+            my %a = (ip => $1, len => $2 // 32);
+            my $rest = $3;
+            $a{brd}  = $1 if $rest =~ /\bbrd\s+([\d.]+)/;
+            $a{peer} = $1 if $rest =~ /\bpeer\s+([\d.]+)/;
+            push @{ $cur->{v4} }, \%a;
+        } elsif ($line =~ m{^\s+inet6\s+([0-9a-f:.]+)(?:/(\d+))?.*?\bscope\s+(\w+)}i) {
+            push @{ $cur->{v6} }, { ip => $1, len => $2 // 128, scope => $3 };
+        }
+    }
+    return @ifs;
+}
+
+# ifconfig's flags, from ip's: its names and their value, in its order.
+my @FLAGS = ([UP => 0x1], [BROADCAST => 0x2], [LOOPBACK => 0x8], [POINTOPOINT => 0x10],
+             [RUNNING => 0x40], [NOARP => 0x80], [PROMISC => 0x100], [ALLMULTI => 0x200],
+             [MULTICAST => 0x1000]);
+my %SCOPEID = (global => '0x0<global>', host => '0x10<host>', link => '0x20<link>', site => '0x40<site>');
+
+sub len2mask {
+    my ($len) = @_;
+    my $n = $len ? (0xffffffff << (32 - $len)) & 0xffffffff : 0;
+    return join '.', map { ($n >> $_) & 255 } 24, 16, 8, 0;
+}
+
+sub format_ifconfig {
+    my ($if) = @_;
+    my %f = %{ $if->{flags} };
+    $f{RUNNING} = 1 if delete $f{LOWER_UP};
+    my @on = grep { $f{ $_->[0] } } @FLAGS;
+    my $n = 0;
+    $n |= $_->[1] for @on;
+    my $s = sprintf "%s: flags=%d<%s>", $if->{name}, $n, join(',', map { $_->[0] } @on);
+    $s .= "  mtu $if->{mtu}" if defined $if->{mtu};
+    $s .= "\n";
+    for my $v (@{ $if->{v4} }) {
+        $s .= "        inet $v->{ip}  netmask " . len2mask($v->{len});
+        if ($f{POINTOPOINT}) {          # (its other end, not a broadcast)
+            $s .= '  destination ' . ($v->{peer} // $v->{ip});
+        } elsif (defined $v->{brd}) {
+            $s .= "  broadcast $v->{brd}";
+        }
+        $s .= "\n";
+    }
+    for my $v (@{ $if->{v6} }) {
+        $s .= "        inet6 $v->{ip}  prefixlen $v->{len}  scopeid "
+            . ($SCOPEID{ $v->{scope} } // "0x0<$v->{scope}>") . "\n";
+    }
+    my $link = $if->{link} // '';
+    if ($link eq 'loopback') {
+        $s .= "        loop  (Local Loopback)\n";
+    } elsif ($link eq 'ether' && $if->{mac}) {
+        $s .= "        ether $if->{mac}  (Ethernet)\n";
+    } elsif ($link eq 'none') {
+        $s .= '        unspec ' . join('-', ('00') x 16) . "  (UNSPEC)\n";
+    }
+    return "$s\n";
+}
+
+# What `ip addr show` says here: the ip beside this on Windows, else the
+# real one.
+sub ip_addr_text {
+    my @cmd;
+    if (on_windows()) {
+        (my $dir = abs_path($0) // $0) =~ s{/[^/]*$}{};
+        @cmd = ($^X, "$dir/ip", 'addr', 'show');
+    } else {
+        my $ip = real_tool('ip')
+            or fail(127, 'there is neither ifconfig nor ip here: install net-tools or iproute2 '
+                       . '(Debian, Ubuntu: apt install net-tools; Fedora: dnf install net-tools)');
+        @cmd = ($ip, 'addr', 'show');
+    }
+    open(my $h, '-|', @cmd) or fail(1, "$cmd[-3] could not be run: $!");
+    local $/;
+    my $text = <$h>;
+    close $h;
+    fail(1, '`ip addr show` failed') if $?;
+    return $text;
+}
+
+my $USAGE = <<'EOF';
+usage: ifconfig [-a] [NAME]
+xpra-tools' stand-in for net-tools' ifconfig: it shows the interfaces
+`ip addr show` lists (up ones; -a: all; NAME: that one), and changes nothing.
+EOF
+
+sub main {
+    my @a = @_;
+    unless (on_windows()) {
+        my $real = real_tool('ifconfig');
+        exec { $real } $real, @a if $real;
+    }
+    my ($all, $name, @more);
+    for my $x (@a) {
+        if    ($x eq '-a')                 { $all = 1 }
+        elsif ($x eq '-v')                 { }
+        elsif ($x =~ /^--?h(?:elp)?$/)     { print $USAGE; return 0 }
+        elsif ($x eq '-s') {
+            fail(1, '-s (statistics) is not in this stand-in. '
+                  . (on_windows() ? 'On Windows: netstat -e' : 'ip -s link has them'));
+        }
+        elsif ($x =~ /^-/)                 { fail(1, "the option $x is not in this stand-in, which knows -a") }
+        elsif (!defined $name)             { $name = $x }
+        else                               { push @more, $x }
+    }
+    if (@more) {
+        fail(1, 'this stand-in shows interfaces, and changes none. '
+              . (on_windows()
+                 ? "On Windows, in an Administrator prompt: netsh interface ipv4 set address name=\"$name\" "
+                   . "static ADDRESS MASK [GATEWAY], netsh interface set interface \"$name\" admin=disabled "
+                   . '(down) or admin=enabled (up)'
+                 : "As root: ip addr add ADDRESS/LEN dev $name, ip link set $name up (or down)"));
+    }
+    my @ifs = parse_ip_addr_show(ip_addr_text());
+    if (defined $name) {
+        (my $want = $name) =~ s/\s+/_/g;
+        my ($if) = grep { $_->{name} eq $want } @ifs;
+        ($if) = grep { lc $_->{name} eq lc $want } @ifs unless $if || !on_windows();
+        unless ($if) {
+            print STDERR "$name: error fetching interface information: Device not found\n";
+            return 1;
+        }
+        print format_ifconfig($if);
+        return 0;
+    }
+    print map { format_ifconfig($_) } grep { $all || $_->{flags}{UP} } @ifs;
+    return 0;
+}
+
+exit(main(@ARGV)) unless caller;
+1;

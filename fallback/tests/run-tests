@@ -1,0 +1,713 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# fallback/tests/run-tests - the stand-ins in fallback/ (ip, ifconfig,
+# nmap), run here:
+#   - ip and ifconfig as on Windows, on what Windows' ipconfig /all, route
+#     print -4 and arp -a print (held below: English; German; and a
+#     language whose words they do not know), with CRLF as Cygwin hands
+#     them over; their refusals; and, not on Windows, the real ip run;
+#   - ifconfig's form beside the real ifconfig's, where both it and a real
+#     ip are here;
+#   - what find-xpra (its own subs, taken from bin/find-xpra) and net-mgr
+#     (NetMgr::LocalNet, if it is here: NETMGR_LIB, else
+#     /usr/local/src/net-mgr/lib) make of their output;
+#   - nmap against ports of this machine's loopback (open, closed, a
+#     network of them, -sn, the outputs, the refusals).
+# Prints "ok"/"FAIL" per check (-v: what was run, too); exits 1 on a FAIL.
+#
+#   fallback/tests/run-tests [-v]
+#   fallback/tests/run-tests --fixtures DIR   write the Windows outputs to
+#                                             DIR/en, DIR/de, DIR/xx, for
+#                                             FALLBACK_TEST_WINDOWS=DIR/en ...
+
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Temp qw(tempdir);
+use IO::Socket::INET;
+use Time::HiRes ();
+
+my $FALLBACK = abs_path((__FILE__ =~ s{/?[^/]*$}{}r || '.') . '/..');
+my $REPO = abs_path("$FALLBACK/..");
+my $VERBOSE = 0;
+
+# --- what Windows' tools print -------------------------------------------------
+
+my %FIXTURE;
+
+$FIXTURE{en}{ipconfig} = <<'EOF';
+
+Windows IP Configuration
+
+   Host Name . . . . . . . . . . . . : lenny
+   Primary Dns Suffix  . . . . . . . :
+   Node Type . . . . . . . . . . . . : Hybrid
+   IP Routing Enabled. . . . . . . . : No
+   WINS Proxy Enabled. . . . . . . . : No
+   DNS Suffix Search List. . . . . . : lan
+
+Ethernet adapter Ethernet:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : Realtek PCIe GbE Family Controller
+   Physical Address. . . . . . . . . : 3C-7C-3F-11-22-33
+   DHCP Enabled. . . . . . . . . . . : Yes
+   Autoconfiguration Enabled . . . . : Yes
+
+Wireless LAN adapter Wi-Fi:
+
+   Connection-specific DNS Suffix  . : lan
+   Description . . . . . . . . . . . : Intel(R) Wi-Fi 6 AX201 160MHz
+   Physical Address. . . . . . . . . : 04-6C-59-AA-BB-CC
+   DHCP Enabled. . . . . . . . . . . : Yes
+   Autoconfiguration Enabled . . . . : Yes
+   IPv6 Address. . . . . . . . . . . : fd17:625c:f037:2::1b5(Preferred)
+   Temporary IPv6 Address. . . . . . : fd17:625c:f037:2:9d2e:1a4b:3c5d:6e7f(Preferred)
+   Link-local IPv6 Address . . . . . : fe80::5d1c:2b3a:4c5d:6e7f%12(Preferred)
+   IPv4 Address. . . . . . . . . . . : 192.168.15.237(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Lease Obtained. . . . . . . . . . : Thursday, December 24, 2026 8:01:12 AM
+   Lease Expires . . . . . . . . . . : Friday, December 25, 2026 8:01:12 AM
+   Default Gateway . . . . . . . . . : fe80::1%12
+                                       192.168.15.1
+   DHCP Server . . . . . . . . . . . : 192.168.15.1
+   DHCPv6 IAID . . . . . . . . . . . : 117730393
+   DHCPv6 Client DUID. . . . . . . . : 00-01-00-01-2A-BB-CC-DD-04-6C-59-AA-BB-CC
+   DNS Servers . . . . . . . . . . . : 192.168.15.1
+                                       fd17:625c:f037:2::1
+   NetBIOS over Tcpip. . . . . . . . : Enabled
+
+Ethernet adapter vEthernet (WSL):
+
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : Hyper-V Virtual Ethernet Adapter
+   Physical Address. . . . . . . . . : 00-15-5D-01-02-03
+   DHCP Enabled. . . . . . . . . . . : No
+   Autoconfiguration Enabled . . . . : Yes
+   Link-local IPv6 Address . . . . . : fe80::a1b2:c3d4:e5f6:1234%27(Preferred)
+   IPv4 Address. . . . . . . . . . . : 172.20.112.1(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.240.0
+   Default Gateway . . . . . . . . . :
+   DHCPv6 IAID . . . . . . . . . . . : 452990301
+   DNS Servers . . . . . . . . . . . : fec0:0:0:ffff::1%1
+                                       fec0:0:0:ffff::2%1
+                                       fec0:0:0:ffff::3%1
+   NetBIOS over Tcpip. . . . . . . . : Enabled
+
+Ethernet adapter Ethernet 2:
+
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : TAP-Windows Adapter V9
+   Physical Address. . . . . . . . . : 00-FF-12-34-56-78
+   DHCP Enabled. . . . . . . . . . . : Yes
+   Autoconfiguration Enabled . . . . : Yes
+   Link-local IPv6 Address . . . . . : fe80::9c1:2d3e:4f5a:6b7c%18(Preferred)
+   IPv4 Address. . . . . . . . . . . : 10.8.0.6(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Lease Obtained. . . . . . . . . . : Thursday, December 24, 2026 9:15:40 AM
+   Lease Expires . . . . . . . . . . : Friday, December 24, 2027 9:15:40 AM
+   Default Gateway . . . . . . . . . :
+   DHCP Server . . . . . . . . . . . : 10.8.0.254
+   DNS Servers . . . . . . . . . . . : 10.8.0.1
+   NetBIOS over Tcpip. . . . . . . . : Enabled
+
+Tunnel adapter Teredo Tunneling Pseudo-Interface:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : Teredo Tunneling Pseudo-Interface
+   Physical Address. . . . . . . . . : 00-00-00-00-00-00-00-E0
+   DHCP Enabled. . . . . . . . . . . : No
+   Autoconfiguration Enabled . . . . : Yes
+EOF
+
+$FIXTURE{en}{route} = <<'EOF';
+===========================================================================
+Interface List
+ 18...00 ff 12 34 56 78 ......TAP-Windows Adapter V9
+ 27...00 15 5d 01 02 03 ......Hyper-V Virtual Ethernet Adapter
+ 12...04 6c 59 aa bb cc ......Intel(R) Wi-Fi 6 AX201 160MHz
+  9...3c 7c 3f 11 22 33 ......Realtek PCIe GbE Family Controller
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0     192.168.15.1   192.168.15.237     35
+         10.8.0.0    255.255.255.0         On-link          10.8.0.6    257
+         10.8.0.6  255.255.255.255         On-link          10.8.0.6    257
+       10.8.0.255  255.255.255.255         On-link          10.8.0.6    257
+        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
+        127.0.0.1  255.255.255.255         On-link         127.0.0.1    331
+  127.255.255.255  255.255.255.255         On-link         127.0.0.1    331
+     172.20.112.0    255.255.240.0         On-link      172.20.112.1   5256
+     172.20.112.1  255.255.255.255         On-link      172.20.112.1   5256
+   172.20.127.255  255.255.255.255         On-link      172.20.112.1   5256
+     192.168.15.0    255.255.255.0         On-link    192.168.15.237    291
+   192.168.15.237  255.255.255.255         On-link    192.168.15.237    291
+   192.168.15.255  255.255.255.255         On-link    192.168.15.237    291
+     192.168.20.0    255.255.255.0         10.8.0.1          10.8.0.6    257
+     203.0.113.10  255.255.255.255     192.168.15.1   192.168.15.237     36
+        224.0.0.0        240.0.0.0         On-link         127.0.0.1    331
+        224.0.0.0        240.0.0.0         On-link    192.168.15.237    291
+        224.0.0.0        240.0.0.0         On-link      172.20.112.1   5256
+        224.0.0.0        240.0.0.0         On-link          10.8.0.6    257
+  255.255.255.255  255.255.255.255         On-link         127.0.0.1    331
+  255.255.255.255  255.255.255.255         On-link    192.168.15.237    291
+  255.255.255.255  255.255.255.255         On-link      172.20.112.1   5256
+  255.255.255.255  255.255.255.255         On-link          10.8.0.6    257
+===========================================================================
+Persistent Routes:
+  Network Address          Netmask  Gateway Address  Metric
+     192.168.20.0    255.255.255.0         10.8.0.1       1
+===========================================================================
+EOF
+
+$FIXTURE{en}{arp} = <<'EOF';
+
+Interface: 192.168.15.237 --- 0xc
+  Internet Address      Physical Address      Type
+  192.168.15.1          a0-b1-c2-d3-e4-f5     dynamic
+  192.168.15.20         00-11-32-aa-bb-cc     dynamic
+  192.168.15.30         00-11-22-33-44-55     static
+  192.168.15.255        ff-ff-ff-ff-ff-ff     static
+  224.0.0.22            01-00-5e-00-00-16     static
+  224.0.0.251           01-00-5e-00-00-fb     static
+  239.255.255.250       01-00-5e-7f-ff-fa     static
+  255.255.255.255       ff-ff-ff-ff-ff-ff     static
+
+Interface: 172.20.112.1 --- 0x1b
+  Internet Address      Physical Address      Type
+  172.20.120.5          00-15-5d-aa-00-01     dynamic
+  172.20.127.255        ff-ff-ff-ff-ff-ff     static
+  224.0.0.22            01-00-5e-00-00-16     static
+EOF
+
+$FIXTURE{de}{ipconfig} = <<'EOF';
+
+Windows-IP-Konfiguration
+
+   Hostname  . . . . . . . . . . . . : lenny
+   Primäres DNS-Suffix . . . . . . . :
+   Knotentyp . . . . . . . . . . . . : Hybrid
+   IP-Routing aktiviert  . . . . . . : Nein
+
+Ethernet-Adapter Ethernet:
+
+   Verbindungsspezifisches DNS-Suffix: fritz.box
+   Beschreibung. . . . . . . . . . . : Intel(R) Ethernet Connection (7) I219-V
+   Physische Adresse . . . . . . . . : 3C-7C-3F-44-55-66
+   DHCP aktiviert. . . . . . . . . . : Ja
+   Autokonfiguration aktiviert . . . : Ja
+   IPv6-Adresse. . . . . . . . . . . : 2a02:8108:1234:5600::7(Bevorzugt)
+   Verbindungslokale IPv6-Adresse  . : fe80::1234:5678:9abc:def0%7(Bevorzugt)
+   IPv4-Adresse  . . . . . . . . . . : 192.168.178.20(Bevorzugt)
+   Subnetzmaske  . . . . . . . . . . : 255.255.255.0
+   Lease erhalten. . . . . . . . . . : Donnerstag, 24. Dezember 2026 08:01:12
+   Standardgateway . . . . . . . . . : 192.168.178.1
+   DNS-Server  . . . . . . . . . . . : 192.168.178.1
+   NetBIOS über TCP/IP . . . . . . . : Aktiviert
+
+Drahtlos-LAN-Adapter WLAN:
+
+   Medienstatus. . . . . . . . . . . : Medium getrennt
+   Verbindungsspezifisches DNS-Suffix:
+   Beschreibung. . . . . . . . . . . : Intel(R) Wireless-AC 9560
+   Physische Adresse . . . . . . . . : 04-6C-59-77-88-99
+   DHCP aktiviert. . . . . . . . . . : Ja
+EOF
+
+# German, and no default route: Windows' word for on-link is its own.
+$FIXTURE{de}{route} = <<'EOF';
+===========================================================================
+Schnittstellenliste
+  7...3c 7c 3f 44 55 66 ......Intel(R) Ethernet Connection (7) I219-V
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4-Routentabelle
+===========================================================================
+Aktive Routen:
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+        127.0.0.0        255.0.0.0   Auf Verbindung         127.0.0.1    331
+        127.0.0.1  255.255.255.255   Auf Verbindung         127.0.0.1    331
+    192.168.178.0    255.255.255.0   Auf Verbindung    192.168.178.20    281
+   192.168.178.20  255.255.255.255   Auf Verbindung    192.168.178.20    281
+  192.168.178.255  255.255.255.255   Auf Verbindung    192.168.178.20    281
+        224.0.0.0        240.0.0.0   Auf Verbindung         127.0.0.1    331
+  255.255.255.255  255.255.255.255   Auf Verbindung         127.0.0.1    331
+===========================================================================
+Ständige Routen:
+  Keine
+EOF
+
+# A language whose words the stand-in knows none of (Japanese, as UTF-8
+# here; the console's code page in life): the mask by its place, a down
+# adapter by having no address, the header kept whole.
+$FIXTURE{xx}{ipconfig} = <<'EOF';
+
+Windows IP 構成
+
+   ホスト名. . . . . . . . . . . . . . . .: lenny
+
+イーサネット アダプター イーサネット:
+
+   接続固有の DNS サフィックス . . . . .:
+   説明. . . . . . . . . . . . . . . . . : Realtek PCIe GbE Family Controller
+   物理アドレス. . . . . . . . . . . . . : 3C-7C-3F-11-22-33
+   IPv4 アドレス . . . . . . . . . . . . : 192.168.1.20(優先)
+   サブネット マスク . . . . . . . . . . : 255.255.255.0
+   デフォルト ゲートウェイ . . . . . . . : 192.168.1.1
+
+Wireless LAN adapter Wi-Fi:
+
+   メディアの状態. . . . . . . . . . . . : メディアは接続されていません
+   物理アドレス. . . . . . . . . . . . . : 04-6C-59-AA-BB-CC
+EOF
+
+sub write_fixtures {
+    my ($dir) = @_;
+    for my $lang (sort keys %FIXTURE) {
+        mkdir "$dir/$lang";
+        for my $tool (sort keys %{ $FIXTURE{$lang} }) {
+            open my $f, '>:raw', "$dir/$lang/$tool.txt" or die "$dir/$lang/$tool.txt: $!\n";
+            print $f $FIXTURE{$lang}{$tool} =~ s/\n/\r\n/gr;       # as Windows prints it
+            close $f;
+        }
+    }
+}
+
+if (@ARGV == 2 && $ARGV[0] eq '--fixtures') {
+    write_fixtures($ARGV[1]);
+    exit 0;
+}
+
+for my $x (@ARGV) {
+    if ($x eq '-v') { $VERBOSE = 1 }
+    else { print STDERR "usage: run-tests [-v] | --fixtures DIR\n"; exit 2 }
+}
+
+my $TMP = tempdir('fallback-tests-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+write_fixtures($TMP);
+mkdir "$TMP/none";
+
+my ($PASS, $FAIL, $SKIP) = (0, 0, 0);
+
+sub check {
+    my ($name, $ok, $detail) = @_;
+    if ($ok) {
+        $PASS++;
+        print "ok    $name\n";
+    } else {
+        $FAIL++;
+        print "FAIL  $name\n";
+        print map { "      | $_\n" } split /\n/, $detail // '';
+    }
+}
+
+sub skip { my ($name, $why) = @_; $SKIP++; print "skip  $name: $why\n" }
+
+# Run CMD with ENV's changes (undef: unset); its status, output, errors.
+sub run {
+    my ($env, @cmd) = @_;
+    print "      \$ @cmd\n" if $VERBOSE;
+    my $errf = "$TMP/stderr";
+    my $pid = open(my $out, '-|') // die "fork: $!\n";
+    unless ($pid) {
+        for my $k (keys %$env) {
+            if (defined $env->{$k}) { $ENV{$k} = $env->{$k} } else { delete $ENV{$k} }
+        }
+        open STDERR, '>', $errf or die "$errf: $!\n";
+        exec { $cmd[0] } @cmd or print STDERR "exec $cmd[0]: $!\n";
+        require POSIX;
+        POSIX::_exit(127);
+    }
+    local $/;
+    my $o = <$out> // '';
+    close $out;
+    my $status = $? >> 8;
+    open my $e, '<', $errf or die "$errf: $!\n";
+    my $err = <$e> // '';
+    return ($status, $o, $err);
+}
+
+# The same, of one of the stand-ins, as on Windows with LANG's outputs.
+sub win {
+    my ($lang, $tool, @args) = @_;
+    return run({ FALLBACK_TEST_WINDOWS => "$TMP/$lang" }, $^X, "$FALLBACK/$tool", @args);
+}
+
+# Is GOT EXPECTED?  The check, with both when not.
+sub same {
+    my ($name, $got, $want) = @_;
+    check($name, $got eq $want, "expected:\n$want\ngot:\n$got");
+}
+
+sub expect_text {
+    my ($name, $lang, $tool, $args, $want) = @_;
+    my ($st, $out, $err) = win($lang, $tool, @$args);
+    check($name, $st == 0 && $out eq $want, "status $st\nexpected:\n${want}got:\n$out$err");
+}
+
+sub expect_refusal {
+    my ($name, $lang, $tool, $args, $status, $rx) = @_;
+    my ($st, $out, $err) = win($lang, $tool, @$args);
+    check($name, $st == $status && $err =~ $rx && $out eq '',
+          "status $st (expected $status)\nstderr: $err\nstdout: $out");
+}
+
+# --- ip, as on Windows -----------------------------------------------------------
+
+print "ip, from Windows' tools (English):\n";
+expect_text('ip -o addr show: lo, then the adapters with addresses, numbered as ipconfig lists them',
+            en => 'ip', ['-o', 'addr', 'show'], <<'EOF');
+1: lo    inet 127.0.0.1/8 scope host lo
+1: lo    inet6 ::1/128 scope host
+3: Wi-Fi    inet 192.168.15.237/24 brd 192.168.15.255 scope global Wi-Fi
+3: Wi-Fi    inet6 fd17:625c:f037:2::1b5/64 scope global
+3: Wi-Fi    inet6 fd17:625c:f037:2:9d2e:1a4b:3c5d:6e7f/64 scope global temporary
+3: Wi-Fi    inet6 fe80::5d1c:2b3a:4c5d:6e7f/64 scope link
+4: vEthernet_(WSL)    inet 172.20.112.1/20 brd 172.20.127.255 scope global vEthernet_(WSL)
+4: vEthernet_(WSL)    inet6 fe80::a1b2:c3d4:e5f6:1234/64 scope link
+5: Ethernet_2    inet 10.8.0.6/24 brd 10.8.0.255 scope global Ethernet_2
+5: Ethernet_2    inet6 fe80::9c1:2d3e:4f5a:6b7c/64 scope link
+EOF
+expect_text('ip -o -4 addr show (find-xpra, net-mgr)', en => 'ip', ['-o', '-4', 'addr', 'show'], <<'EOF');
+1: lo    inet 127.0.0.1/8 scope host lo
+3: Wi-Fi    inet 192.168.15.237/24 brd 192.168.15.255 scope global Wi-Fi
+4: vEthernet_(WSL)    inet 172.20.112.1/20 brd 172.20.127.255 scope global vEthernet_(WSL)
+5: Ethernet_2    inet 10.8.0.6/24 brd 10.8.0.255 scope global Ethernet_2
+EOF
+expect_text('ip addr show dev Wi-Fi: link, flags, every address', en => 'ip', [qw(addr show dev Wi-Fi)], <<'EOF');
+3: Wi-Fi: <BROADCAST,MULTICAST,UP,LOWER_UP> state UP
+    link/ether 04:6c:59:aa:bb:cc brd ff:ff:ff:ff:ff:ff
+    inet 192.168.15.237/24 brd 192.168.15.255 scope global Wi-Fi
+    inet6 fd17:625c:f037:2::1b5/64 scope global
+    inet6 fd17:625c:f037:2:9d2e:1a4b:3c5d:6e7f/64 scope global temporary
+    inet6 fe80::5d1c:2b3a:4c5d:6e7f/64 scope link
+EOF
+expect_text('ip -br -4 addr', en => 'ip', [qw(-br -4 addr)], <<'EOF');
+lo               UNKNOWN        127.0.0.1/8 
+Wi-Fi            UP             192.168.15.237/24 
+vEthernet_(WSL)  UP             172.20.112.1/20 
+Ethernet_2       UP             10.8.0.6/24 
+EOF
+expect_text('ip link: a disconnected adapter is NO-CARRIER, a tunnel has no link address',
+            en => 'ip', ['link'], <<'EOF');
+1: lo: <LOOPBACK,UP,LOWER_UP> state UNKNOWN
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+2: Ethernet: <NO-CARRIER,BROADCAST,MULTICAST,UP> state DOWN
+    link/ether 3c:7c:3f:11:22:33 brd ff:ff:ff:ff:ff:ff
+3: Wi-Fi: <BROADCAST,MULTICAST,UP,LOWER_UP> state UP
+    link/ether 04:6c:59:aa:bb:cc brd ff:ff:ff:ff:ff:ff
+4: vEthernet_(WSL): <BROADCAST,MULTICAST,UP,LOWER_UP> state UP
+    link/ether 00:15:5d:01:02:03 brd ff:ff:ff:ff:ff:ff
+5: Ethernet_2: <BROADCAST,MULTICAST,UP,LOWER_UP> state UP
+    link/ether 00:ff:12:34:56:78 brd ff:ff:ff:ff:ff:ff
+6: Teredo_Tunneling_Pseudo-Interface: <POINTOPOINT,NOARP> state DOWN
+    link/none
+EOF
+expect_text('ip -o link show up', en => 'ip', [qw(-o link show up)], <<'EOF');
+1: lo: <LOOPBACK,UP,LOWER_UP> state UNKNOWN\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+3: Wi-Fi: <BROADCAST,MULTICAST,UP,LOWER_UP> state UP\    link/ether 04:6c:59:aa:bb:cc brd ff:ff:ff:ff:ff:ff
+4: vEthernet_(WSL): <BROADCAST,MULTICAST,UP,LOWER_UP> state UP\    link/ether 00:15:5d:01:02:03 brd ff:ff:ff:ff:ff:ff
+5: Ethernet_2: <BROADCAST,MULTICAST,UP,LOWER_UP> state UP\    link/ether 00:ff:12:34:56:78 brd ff:ff:ff:ff:ff:ff
+EOF
+expect_text('ip route: the default first; not lo\'s, own addresses, broadcasts or multicast',
+            en => 'ip', ['route'], <<'EOF');
+default via 192.168.15.1 dev Wi-Fi metric 35
+10.8.0.0/24 dev Ethernet_2 proto kernel scope link src 10.8.0.6 metric 257
+172.20.112.0/20 dev vEthernet_(WSL) proto kernel scope link src 172.20.112.1 metric 5256
+192.168.15.0/24 dev Wi-Fi proto kernel scope link src 192.168.15.237 metric 291
+192.168.20.0/24 via 10.8.0.1 dev Ethernet_2 metric 257
+203.0.113.10 via 192.168.15.1 dev Wi-Fi metric 36
+EOF
+expect_text('ip -o -4 route show default (net-mgr)', en => 'ip', [qw(-o -4 route show default)],
+            "default via 192.168.15.1 dev Wi-Fi metric 35\n");
+expect_text('ip route show dev Ethernet_2', en => 'ip', [qw(route show dev Ethernet_2)], <<'EOF');
+10.8.0.0/24 dev Ethernet_2 proto kernel scope link src 10.8.0.6 metric 257
+192.168.20.0/24 via 10.8.0.1 dev Ethernet_2 metric 257
+EOF
+for my $case (['1.1.1.1',        "1.1.1.1 via 192.168.15.1 dev Wi-Fi src 192.168.15.237 \n    cache \n"],
+              ['192.168.20.5',   "192.168.20.5 via 10.8.0.1 dev Ethernet_2 src 10.8.0.6 \n    cache \n"],
+              ['192.168.15.50',  "192.168.15.50 dev Wi-Fi src 192.168.15.237 \n    cache \n"],
+              ['203.0.113.10',   "203.0.113.10 via 192.168.15.1 dev Wi-Fi src 192.168.15.237 \n    cache \n"],
+              ['192.168.15.237', "local 192.168.15.237 dev lo table local src 192.168.15.237 \n    cache <local> \n"],
+              ['127.0.0.1',      "local 127.0.0.1 dev lo table local src 127.0.0.1 \n    cache <local> \n"]) {
+    expect_text("ip route get $case->[0]", en => 'ip', ['route', 'get', $case->[0]], $case->[1]);
+}
+expect_text('ip neigh: arp -a without broadcasts and multicast; static is PERMANENT', en => 'ip', ['neigh'], <<'EOF');
+192.168.15.1 dev Wi-Fi lladdr a0:b1:c2:d3:e4:f5 STALE
+192.168.15.20 dev Wi-Fi lladdr 00:11:32:aa:bb:cc STALE
+192.168.15.30 dev Wi-Fi lladdr 00:11:22:33:44:55 PERMANENT
+172.20.120.5 dev vEthernet_(WSL) lladdr 00:15:5d:aa:00:01 STALE
+EOF
+expect_text('ip neigh show dev vEthernet_(WSL)', en => 'ip', [qw(neigh show dev vEthernet_(WSL))],
+            "172.20.120.5 dev vEthernet_(WSL) lladdr 00:15:5d:aa:00:01 STALE\n");
+expect_text('dev with Windows\' name, blank and all', en => 'ip', ['-o', '-4', 'addr', 'show', 'dev', 'vEthernet (WSL)'],
+            "4: vEthernet_(WSL)    inet 172.20.112.1/20 brd 172.20.127.255 scope global vEthernet_(WSL)\n");
+expect_text('a name without dev, in any case', en => 'ip', [qw(-o -4 addr show ethernet_2)],
+            "5: Ethernet_2    inet 10.8.0.6/24 brd 10.8.0.255 scope global Ethernet_2\n");
+expect_refusal('a device that is not there', en => 'ip', [qw(addr show dev nosuch)], 1,
+               qr/^Device "nosuch" does not exist\.$/m);
+
+print "ip's refusals:\n";
+expect_refusal('ip route add: what does it on Windows', en => 'ip', [qw(route add 10.0.0.0/8 via 10.8.0.1)], 1,
+               qr/"ip route add" changes the network.*route add NETWORK mask MASK GATEWAY/);
+expect_refusal('ip addr add', en => 'ip', [qw(addr add 10.0.0.5/24 dev Wi-Fi)], 1,
+               qr/netsh interface ipv4 add address/);
+expect_refusal('ip link set', en => 'ip', [qw(link set Wi-Fi down)], 1, qr/netsh interface set interface/);
+expect_refusal('ip neigh flush', en => 'ip', [qw(neigh flush all)], 1, qr/arp -d ADDRESS/);
+expect_refusal('ip rule: another object', en => 'ip', ['rule'], 1, qr/shows addr, link, route and neigh/);
+expect_refusal('ip -j: another option', en => 'ip', [qw(-j addr)], 1, qr/the option -j is not in this stand-in/);
+expect_refusal('ip -6 route', en => 'ip', [qw(-6 route)], 1, qr/route print -6/);
+expect_refusal('a selector it does not take', en => 'ip', [qw(addr show scope global)], 1,
+               qr/"scope" is not a selector/);
+expect_refusal('ip route get NAME', en => 'ip', [qw(route get example.com)], 1,
+               qr/any valid address is expected rather than "example\.com"/);
+expect_refusal('no ipconfig', none => 'ip', ['addr'], 1, qr/ipconfig \/all could not be run/);
+
+print "ip, in other languages:\n";
+expect_text('German: IPv4-Adresse, Subnetzmaske, Ethernet-Adapter', de => 'ip', [qw(-o addr)], <<'EOF');
+1: lo    inet 127.0.0.1/8 scope host lo
+1: lo    inet6 ::1/128 scope host
+2: Ethernet    inet 192.168.178.20/24 brd 192.168.178.255 scope global Ethernet
+2: Ethernet    inet6 2a02:8108:1234:5600::7/64 scope global
+2: Ethernet    inet6 fe80::1234:5678:9abc:def0/64 scope link
+EOF
+expect_text('German: Medium getrennt is down', de => 'ip', [qw(-br link)], <<'EOF');
+lo               UNKNOWN        00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP> 
+Ethernet         UP             3c:7c:3f:44:55:66 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+WLAN             DOWN           04:6c:59:77:88:99 <NO-CARRIER,BROADCAST,MULTICAST,UP> 
+EOF
+expect_text('German: "Auf Verbindung" is on-link', de => 'ip', ['route'],
+            "192.168.178.0/24 dev Ethernet proto kernel scope link src 192.168.178.20 metric 281\n");
+expect_refusal('no route: unreachable, status 2 (as ip)', de => 'ip', [qw(route get 8.8.8.8)], 2,
+               qr/^RTNETLINK answers: Network is unreachable$/m);
+{
+    my ($st, $out) = win(xx => 'ip', qw(-o -4 addr));
+    check('words it does not know: the mask by its place', $st == 0 && $out =~ m{inet 192\.168\.1\.20/24 brd 192\.168\.1\.255 }, $out);
+    ($st, $out) = win(xx => 'ip', qw(-br link));
+    check('... an adapter with no address is down', $out =~ /^Wi-Fi\s+DOWN\s/m, $out);
+}
+
+print "ip, not on Windows:\n";
+my $REAL_IP = (grep { -x $_ } map { "$_/ip" } split(/:/, $ENV{PATH}), qw(/sbin /usr/sbin /bin /usr/bin))[0];
+if ($^O eq 'cygwin' || $^O eq 'msys') {
+    skip('the real ip run', 'this is Windows');
+} elsif (!$REAL_IP) {
+    skip('the real ip run', 'there is no ip here');
+} else {
+    my (undef, $real) = run({}, $REAL_IP, qw(-o -4 addr show));
+    my ($st, $out) = run({ FALLBACK_TEST_WINDOWS => undef }, $^X, "$FALLBACK/ip", qw(-o -4 addr show));
+    same('the real ip is run', $out, $real);
+    # another copy of the stand-in first on PATH is passed over, not run (it would send it back)
+    mkdir "$TMP/other";
+    system('cp', "$FALLBACK/ip", "$TMP/other/ip") == 0 or die;
+    ($st, $out) = run({ FALLBACK_TEST_WINDOWS => undef, PATH => "$TMP/other:$ENV{PATH}" },
+                      $^X, "$FALLBACK/ip", qw(-o -4 addr show));
+    same('... and not a stand-in ahead of it on PATH', $out, $real);
+}
+
+# --- ifconfig --------------------------------------------------------------------
+
+print "ifconfig, from fallback/ip (English):\n";
+expect_text('ifconfig: the interfaces that are up (a disconnected adapter is, as on Linux)', en => 'ifconfig', [], <<'EOF');
+lo: flags=73<UP,LOOPBACK,RUNNING>
+        inet 127.0.0.1  netmask 255.0.0.0
+        inet6 ::1  prefixlen 128  scopeid 0x10<host>
+        loop  (Local Loopback)
+
+Ethernet: flags=4099<UP,BROADCAST,MULTICAST>
+        ether 3c:7c:3f:11:22:33  (Ethernet)
+
+Wi-Fi: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>
+        inet 192.168.15.237  netmask 255.255.255.0  broadcast 192.168.15.255
+        inet6 fd17:625c:f037:2::1b5  prefixlen 64  scopeid 0x0<global>
+        inet6 fd17:625c:f037:2:9d2e:1a4b:3c5d:6e7f  prefixlen 64  scopeid 0x0<global>
+        inet6 fe80::5d1c:2b3a:4c5d:6e7f  prefixlen 64  scopeid 0x20<link>
+        ether 04:6c:59:aa:bb:cc  (Ethernet)
+
+vEthernet_(WSL): flags=4163<UP,BROADCAST,RUNNING,MULTICAST>
+        inet 172.20.112.1  netmask 255.255.240.0  broadcast 172.20.127.255
+        inet6 fe80::a1b2:c3d4:e5f6:1234  prefixlen 64  scopeid 0x20<link>
+        ether 00:15:5d:01:02:03  (Ethernet)
+
+Ethernet_2: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>
+        inet 10.8.0.6  netmask 255.255.255.0  broadcast 10.8.0.255
+        inet6 fe80::9c1:2d3e:4f5a:6b7c  prefixlen 64  scopeid 0x20<link>
+        ether 00:ff:12:34:56:78  (Ethernet)
+
+EOF
+{
+    my ($st, $out) = win(en => 'ifconfig', '-a');
+    check('ifconfig -a: the tunnel, which is down, too',
+          $out =~ /^Teredo_Tunneling_Pseudo-Interface: flags=144<POINTOPOINT,NOARP>\n        unspec 00(?:-00){15}  \(UNSPEC\)\n\n\z/m,
+          $out);
+}
+expect_text('ifconfig "Ethernet 2": Windows\' name', en => 'ifconfig', ['Ethernet 2'], <<'EOF');
+Ethernet_2: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>
+        inet 10.8.0.6  netmask 255.255.255.0  broadcast 10.8.0.255
+        inet6 fe80::9c1:2d3e:4f5a:6b7c  prefixlen 64  scopeid 0x20<link>
+        ether 00:ff:12:34:56:78  (Ethernet)
+
+EOF
+expect_refusal('a device that is not there', en => 'ifconfig', ['nosuch'], 1,
+               qr/^nosuch: error fetching interface information: Device not found$/m);
+expect_refusal('a change: what does it on Windows', en => 'ifconfig', [qw(Wi-Fi 10.0.0.5 netmask 255.0.0.0)], 1,
+               qr/changes none\. On Windows.*netsh interface ipv4 set address name="Wi-Fi"/);
+expect_refusal('-s', en => 'ifconfig', ['-s'], 1, qr/netstat -e/);
+
+my $REAL_IFCONFIG = (grep { -x $_ && !-l $_ } map { "$_/ifconfig" } split(/:/, $ENV{PATH}), qw(/sbin /usr/sbin))[0];
+if ($^O eq 'cygwin' || $^O eq 'msys' || !$REAL_IP || !$REAL_IFCONFIG) {
+    skip("ifconfig's form beside the real one", 'there are not both a real ip and a real ifconfig here');
+} else {
+    package FallbackIfconfig;
+    do "$FALLBACK/ifconfig" or die $@ || $!;
+    package main;
+    my (undef, $ipt) = run({}, $REAL_IP, qw(addr show));
+    my $mine = join '', map { FallbackIfconfig::format_ifconfig($_) } FallbackIfconfig::parse_ip_addr_show($ipt);
+    my (undef, $real) = run({}, $REAL_IFCONFIG, '-a');
+    $real =~ s/^\s+(?:RX|TX|device) .*\n//mg;          # (statistics: not shown)
+    $real =~ s/  txqueuelen \d+//g;
+    # each interface's lines, in any order (ifconfig sorts by name; ip, inet6 too, as it will)
+    my $norm = sub { join "\n", sort map { my @l = split /\n/; join "\n", shift(@l), sort @l } split /\n\n+/, $_[0] };
+    same("ifconfig's form, from the real ip here, is the real ifconfig's", $norm->($mine), $norm->($real));
+}
+
+# --- what find-xpra and net-mgr make of them -------------------------------------
+
+print "what find-xpra and net-mgr read from them (as on Windows, English):\n";
+{
+    local $ENV{FALLBACK_TEST_WINDOWS} = "$TMP/en";
+    local $ENV{PATH} = "$FALLBACK:$ENV{PATH}";           # (first: this machine has a real ip)
+    open my $fh, '<', "$REPO/bin/find-xpra" or die "$REPO/bin/find-xpra: $!\n";
+    my $src = do { local $/; <$fh> };
+    {
+        package FindXpra;
+        for my $s (qw(_local_ips_set _ip4_int _parse_nets _local_nets _default_src_ip)) {
+            my ($code) = $src =~ /^(sub \Q$s\E \{.*?^\})/ms or die "find-xpra has no sub $s\n";
+            eval $code;
+            die $@ if $@;
+        }
+    }
+    same('find-xpra: its addresses (ip -o addr show)', join(' ', sort keys %{ FindXpra::_local_ips_set() }),
+         '10.8.0.6 127.0.0.1 172.20.112.1 192.168.15.237 ::1 fd17:625c:f037:2:9d2e:1a4b:3c5d:6e7f '
+         . 'fd17:625c:f037:2::1b5 fe80::5d1c:2b3a:4c5d:6e7f fe80::9c1:2d3e:4f5a:6b7c fe80::a1b2:c3d4:e5f6:1234');
+    same('find-xpra: its networks (ip -o -4 addr show)',
+         join(' ', map { sprintf '%08x/%08x', @$_ } @{ FindXpra::_local_nets() }),
+         'c0a80f00/ffffff00 ac147000/fffff000 0a080000/ffffff00');
+    same('find-xpra: the address it scans from (ip route get 1.1.1.1)', FindXpra::_default_src_ip() // 'undef',
+         '192.168.15.237');
+
+    my ($lib) = grep { defined && -f "$_/NetMgr/LocalNet.pm" } $ENV{NETMGR_LIB}, '/usr/local/src/net-mgr/lib';
+    if (!$lib) {
+        skip("net-mgr's NetMgr::LocalNet", 'it is not here (NETMGR_LIB)');
+    } else {
+        unshift @INC, $lib;
+        require NetMgr::LocalNet;
+        my (undef, $addr)  = win(en => 'ip', qw(-o -4 addr show));
+        my (undef, $route) = win(en => 'ip', qw(-o -4 route show default));
+        my (undef, $ifc)   = win(en => 'ifconfig', '-a');
+        my $show = sub { join ' ', map { "$_->{cidr}" . ($_->{has_gw} ? '+gw' : '') } @_ };
+        same('net-mgr: the networks from ip, the gateway one first', $show->(NetMgr::LocalNet::parse_ip_addr($addr, $route)),
+             '192.168.15.0/24+gw 10.8.0.0/24 172.20.112.0/20');
+        same('net-mgr: the networks from ifconfig', join(' ', map { $_->{cidr} } NetMgr::LocalNet::parse_ifconfig($ifc)),
+             '192.168.15.0/24 10.8.0.0/24 172.20.112.0/20');
+        my %fromipconfig = map { $_->{cidr} => 1 } NetMgr::LocalNet::parse_ipconfig($FIXTURE{en}{ipconfig} =~ s/\n/\r\n/gr);
+        same('net-mgr: ... the networks its own ipconfig reading finds', join(' ', sort keys %fromipconfig),
+             join(' ', sort map { $_->{cidr} } NetMgr::LocalNet::parse_ip_addr($addr)));
+    }
+}
+
+# --- nmap ------------------------------------------------------------------------
+
+print "nmap, on this machine's loopback:\n";
+sub listener {
+    my ($addr) = @_;
+    return IO::Socket::INET->new(LocalAddr => $addr, LocalPort => 0, Listen => 256, ReuseAddr => 1, Proto => 'tcp');
+}
+# a port nothing listens on: one that was just listened on, and closed
+sub closed_port {
+    my $s = listener('127.0.0.1') or die "listen: $!\n";
+    my $p = $s->sockport;
+    close $s;
+    return $p;
+}
+my $l1 = listener('127.0.0.1') or die "listen on 127.0.0.1: $!\n";
+my $open = $l1->sockport;
+my $closed = closed_port();
+sub nmap { return run({}, $^X, "$FALLBACK/nmap", @_) }
+{
+    my ($st, $out, $err) = nmap('-Pn', '-n', '-p', "$open,$closed", '127.0.0.1');
+    check('an open port and a closed one',
+          $st == 0 && $out =~ /^Nmap scan report for 127\.0\.0\.1\nHost is up \(\d+\.\d+s latency\)\.\n\nPORT +STATE +SERVICE\n/m
+          && $out =~ m{^$open/tcp +open +\S+$}m && $out =~ m{^$closed/tcp +closed +\S+$}m
+          && $out =~ /^Nmap done: 1 IP address \(1 host up\) scanned in \d+\.\d\d seconds$/m, "$out$err");
+    ($st, $out, $err) = nmap('-Pn', '-n', '--open', '-p', "$open,$closed", '127.0.0.1');
+    check('--open: the closed one not shown', $out =~ m{^$open/tcp +open}m && $out !~ m{^$closed/tcp}m
+          && $out =~ /^Not shown: 1 closed tcp port \(conn-refused\)$/m, $out);
+    my ($lo, $hi) = ($closed > 40 ? $closed - 30 : 1, $closed > 40 ? $closed : 31);
+    ($st, $out, $err) = nmap('-Pn', '-n', '-p', "$lo-$hi,$open", '127.0.0.1');
+    check('more than 25 closed: not shown', $out =~ /^Not shown: \d+ closed tcp ports \(conn-refused\)$/m
+          && $out =~ m{^$open/tcp +open}m && $out !~ m{^$closed/tcp}m, $out);
+    ($st, $out, $err) = nmap('-sn', '-n', '127.0.0.1');
+    check('-sn: up, no ports', $out =~ /^Host is up \(\d/m && $out !~ /^PORT/m, $out);
+    ($st, $out, $err) = nmap('-n', '-T5', '-p', '9', '192.0.2.1');
+    check('a host that answers nothing is down (without -Pn)', $out =~ /\(0 hosts up\)/, "$out$err");
+    ($st, $out, $err) = nmap('-p', $open, 'no-such-host.invalid', '127.0.0.1');
+    check('a name that does not resolve is said so; the rest is scanned',
+          $err =~ /^Failed to resolve "no-such-host\.invalid"\.$/m && $out =~ m{^$open/tcp +open}m, "$out$err");
+    ($st, $out, $err) = nmap('-Pn', '-p', $open, 'localhost');
+    check('a name: scanned at its address', $out =~ /^Nmap scan report for localhost \(127\.0\.0\.1\)$/m, $out);
+}
+{
+    my $l3 = listener('127.0.0.3');
+    if (!$l3) {
+        skip('a network of hosts', "127.0.0.3 cannot be listened on here: $!");
+    } else {
+        my $p = $l3->sockport;
+        my $t0 = Time::HiRes::time();
+        my ($st, $out, $err) = nmap('-Pn', '-T4', '-n', '-p', $p, '--open', '-oG', '-', '127.0.0.0/24');
+        my $secs = Time::HiRes::time() - $t0;
+        # find-xpra's scan_net_mgr reads it so
+        my @hosts = map { /^Host:\s+(\S+).*$p\/open/ ? $1 : () } split /\n/, $out;
+        check('-oG - of a /24 --open: find-xpra finds the one host listening', "@hosts" eq '127.0.0.3'
+              && $out =~ /^# Nmap done at .* -- 256 IP addresses \(256 hosts up\)/m && $out !~ /^Starting/m,
+              "$out$err");
+        check('... asked at once (a /24 in under 5 s)', $secs < 5, sprintf '%.1f s', $secs);
+        ($st, $out) = nmap('-sn', '-n', '-oG', '-', '127.0.0.1-3,9');
+        check('ranges of an address\'s parts', ($out =~ tr/\n//) == 6 && $out =~ /^Host: 127\.0\.0\.9 \(\)\tStatus: Up$/m, $out);
+    }
+}
+{
+    my ($nf, $gf) = ("$TMP/out.nmap", "$TMP/out.gnmap");
+    my ($st, $out) = nmap('-Pn', '-n', '-p', $open, '-oN', $nf, '-oG', $gf, '127.0.0.1');
+    my $read = sub { open my $f, '<', $_[0] or return ''; local $/; <$f> };
+    my ($n, $g) = ($read->($nf), $read->($gf));
+    check('-oN FILE -oG FILE: normal output too', $out =~ /^Starting nmap/m && $out =~ m{^$open/tcp +open}m, $out);
+    check('... the normal file', $n =~ /\A# nmap .* scan initiated .* as: nmap -Pn/ && $n =~ m{^$open/tcp +open}m
+          && $n =~ /^# Nmap done at /m, $n);
+    check('... the grepable file', $g =~ m{^Host: 127\.0\.0\.1 \(\)\tPorts: $open/open/tcp//[^/]*///$}m, $g);
+}
+print "nmap's refusals:\n";
+for my $case ([['-sS', '127.0.0.1'], 2, qr/-sS \(a SYN scan\) is not in this stand-in.*nmap\.org/],
+              [['-sU', '127.0.0.1'], 2, qr/UDP scan/],
+              [['-oX', '-', '127.0.0.1'], 2, qr/-oX/],
+              [['-O', '127.0.0.1'], 2, qr/OS detection/],
+              [['--script', 'vuln', '127.0.0.1'], 2, qr/--script/],
+              [['10.0.0.0/8'], 1, qr/more than 65536 addresses/],
+              [['-p', '70000', '127.0.0.1'], 1, qr/70000 is not a port/],
+              [['-T9', '127.0.0.1'], 1, qr/timings are 0 to 5/]) {
+    my ($args, $status, $rx) = @$case;
+    my ($st, $out, $err) = nmap(@$args);
+    check("nmap @$args", $st == $status && $err =~ $rx && $out eq '', "status $st\n$err$out");
+}
+
+printf "%d passed, %d failed, %d skipped\n", $PASS, $FAIL, $SKIP;
+exit($FAIL ? 1 : 0);

@@ -1,0 +1,465 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# nmap - xpra-tools' stand-in for nmap where there is none: TCP connect
+# scans, in nmap's normal and grepable output.  fallback/ goes at the END
+# of PATH, so that a real nmap comes first; on Windows (Cygwin, MSYS2) one
+# installed (C:\Program Files (x86)\Nmap\nmap.exe) but not on PATH is run
+# in its place.
+#
+#   nmap [-sT|-sn] [-Pn] [-n] [-p PORTS|-F] [-T0..5] [--open] [-6]
+#        [-oN FILE] [-oG FILE] [-iL FILE] [--max-parallelism N] TARGET...
+#
+# TARGET: an address, a name, a network (192.168.1.0/24, of 65536
+# addresses at most) or ranges in an IPv4 address's parts (192.168.1.10-20,
+# 10.0.0-3.*, 192.168.1.1,5,9).  PORTS: 22, 22,80,443, 1-1024, ssh, or -
+# (all of them); with neither -p nor -F, a short list of common ports (not
+# nmap's thousand).  A port is open (it connected), closed (refused) or
+# filtered (no answer in time, or unreachable).  A host is up when
+# anything answered, a connection or a refusal: from its ports or, unless
+# -Pn, from 80 and 443, as nmap without privileges does; -sn asks only
+# those.  With -Pn every host is up.  FILE - is standard output, which
+# then has that output only, as with nmap.  The names of the hosts that
+# are up are looked up, unless -n.  -T sets how long a port is waited for
+# (T3, the default: 2.5 s; T4: 1.25 s; T5: 0.75 s) and how many are asked
+# at once.  Anything else (SYN, UDP, version or OS scans, scripts, XML)
+# fails, saying so and where nmap is to be had.
+
+package FallbackNmap;
+
+use strict;
+use warnings;
+use Socket qw(:addrinfo SOCK_STREAM IPPROTO_TCP SOL_SOCKET SO_ERROR AF_INET AF_INET6
+              inet_aton inet_pton pack_sockaddr_in pack_sockaddr_in6);
+use Errno qw(ECONNREFUSED);
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
+use POSIX ();
+use Time::HiRes ();
+
+my $WHO = "nmap (xpra-tools' stand-in, fallback/nmap)";
+my $NMAP_URL = 'https://nmap.org/download.html';
+
+# The ports asked with neither -p nor -F (and with -F): common ones, and
+# those of xpra-tools (Xpra, VNC, X, net-mgr).
+my @COMMON = qw(21 22 23 25 53 80 110 111 135 139 143 389 443 445 548 587 631 993 995
+                1433 2049 3000 3306 3389 5000 5432 5900 5901 5902 6000 6001 6002 7531
+                8000 8080 8443 9000 9100 10000 14500);
+my @DISCOVERY = (80, 443);
+
+# -T: [how long a port is waited for (s), how many are asked at once]
+my %TIMING = (0 => [5, 1], 1 => [5, 4], 2 => [3, 16], 3 => [2.5, 256], 4 => [1.25, 256], 5 => [0.75, 256]);
+my %TIMING_NAME = (paranoid => 0, sneaky => 1, polite => 2, normal => 3, aggressive => 4, insane => 5);
+
+sub fail {
+    my ($status, @msg) = @_;
+    print STDERR "$WHO: ", @msg, "\n";
+    exit $status;
+}
+
+sub unsupported {
+    my ($what) = @_;
+    fail(2, "$what is not in this stand-in, which makes TCP connections (-sT) and nothing else. "
+          . "For that, install nmap ($NMAP_URL; on Windows, its installer, with Npcap): "
+          . 'it comes before fallback/ on PATH.');
+}
+
+# nmap installed on Windows but not on PATH.
+sub windows_nmap {
+    return undef unless $^O eq 'cygwin' || $^O eq 'msys';
+    my @dirs;
+    for my $v (grep { defined } @ENV{ 'ProgramFiles(x86)', 'ProgramFiles', 'PROGRAMFILES', 'ProgramW6432' }) {
+        push @dirs, defined &Cygwin::win_to_posix_path ? Cygwin::win_to_posix_path($v) : $v;
+    }
+    push @dirs, map { ("/cygdrive/c/$_", "/c/$_") } 'Program Files (x86)', 'Program Files';
+    my ($exe) = grep { -f $_ } map { "$_/Nmap/nmap.exe" } @dirs;
+    return $exe;
+}
+
+# --- what to ask -------------------------------------------------------------
+
+sub parse_ports {
+    my ($spec) = @_;
+    unsupported('a UDP port (U:)') if $spec =~ /\bU:/i;
+    (my $s = $spec) =~ s/\bT://gi;
+    my (%seen, @p);
+    for my $part ($s eq '-' ? ('1-65535') : split /,/, $s) {
+        if ($part =~ /^(\d*)-(\d*)$/) {
+            my ($lo, $hi) = (length $1 ? $1 : 1, length $2 ? $2 : 65535);
+            fail(1, "-p $spec: $part is not a range of ports (1-65535)")
+                unless $lo >= 1 && $lo <= $hi && $hi <= 65535;
+            push @p, grep { !$seen{$_}++ } $lo .. $hi;
+        } elsif ($part =~ /^\d+$/) {
+            fail(1, "-p $spec: $part is not a port (1-65535)") unless $part >= 1 && $part <= 65535;
+            push @p, $part + 0 unless $seen{ $part + 0 }++;
+        } elsif ($part =~ /^[a-z][\w-]*$/i && defined(my $n = getservbyname($part, 'tcp'))) {
+            push @p, $n unless $seen{$n}++;
+        } else {
+            fail(1, "-p $spec: ports are numbers (22), ranges (1-1024, -) or names (ssh), "
+                  . 'separated by commas');
+        }
+    }
+    fail(1, "-p $spec: no port") unless @p;
+    return [ sort { $a <=> $b } @p ];
+}
+
+sub ip2int {
+    my ($ip) = @_;
+    return undef unless defined $ip && $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
+    return undef if grep { $_ > 255 } $1, $2, $3, $4;
+    return ($1 << 24) | ($2 << 16) | ($3 << 8) | $4;
+}
+
+sub int2ip { my ($n) = @_; return join '.', map { ($n >> $_) & 255 } 24, 16, 8, 0 }
+
+# One part of an IPv4 range (5, 1-20, 1,5,9, *) -> its numbers, or undef.
+sub octets {
+    my ($spec) = @_;
+    my @n;
+    for my $part (split /,/, $spec, -1) {
+        my ($lo, $hi) = $part eq '*'                ? (0, 255)
+                      : $part =~ /^(\d*)-(\d*)$/    ? (length $1 ? $1 : 0, length $2 ? $2 : 255)
+                      : $part =~ /^\d+$/            ? ($part, $part)
+                      :                               return undef;
+        return undef unless $lo <= $hi && $hi <= 255;
+        push @n, $lo .. $hi;
+    }
+    return @n ? \@n : undef;
+}
+
+my $MAX_HOSTS = 65536;
+
+# A target -> its hosts, [ADDRESS, NAME (as given, for a name), FAMILY].
+# Names that do not resolve are said so on standard error and skipped.
+sub expand_target {
+    my ($t, $v6) = @_;
+    if ($t =~ m{^(\d+\.\d+\.\d+\.\d+)/(\d+)$}) {
+        my ($ip, $len) = ($1, $2);
+        my $n = ip2int($ip);
+        fail(1, "$t is not a network (ADDRESS/0-32)") unless defined $n && $len <= 32;
+        fail(1, "$t has more than $MAX_HOSTS addresses: give a /16 or less") if $len < 16;
+        my $base = $n & ($len ? (0xffffffff << (32 - $len)) & 0xffffffff : 0);
+        return map { [ int2ip($base + $_), undef, AF_INET ] } 0 .. 2**(32 - $len) - 1;
+    }
+    if ($t =~ /^[\d,*-]+(?:\.[\d,*-]+){3}$/ && $t =~ /[,*-]/) {
+        my @o = map { octets($_) } split /\./, $t;
+        fail(1, "$t is not a range of addresses (192.168.1.1-20, 10.0.0-3.*)") if grep { !defined } @o;
+        my $count = 1;
+        $count *= @$_ for @o;
+        fail(1, "$t has more than $MAX_HOSTS addresses") if $count > $MAX_HOSTS;
+        my @h;
+        for my $p1 (@{ $o[0] }) { for my $p2 (@{ $o[1] }) { for my $p3 (@{ $o[2] }) { for my $p4 (@{ $o[3] }) {
+            push @h, [ "$p1.$p2.$p3.$p4", undef, AF_INET ];
+        } } } }
+        return @h;
+    }
+    return ([ $t, undef, AF_INET ]) if defined ip2int($t);
+    return ([ $t, undef, AF_INET6 ]) if $t =~ /:/ && inet_pton(AF_INET6, $t);
+    my ($err, @res) = getaddrinfo($t, undef, { family => $v6 ? AF_INET6 : AF_INET, socktype => SOCK_STREAM });
+    unless (!$err && @res) {
+        print STDERR qq{Failed to resolve "$t".\n};
+        return ();
+    }
+    my ($e2, $addr) = getnameinfo($res[0]{addr}, NI_NUMERICHOST, NIx_NOSERV);
+    return $e2 ? () : ([ $addr, $t, $res[0]{family} ]);
+}
+
+# --- asking ------------------------------------------------------------------
+
+sub sockaddr_of {
+    my ($ip, $family, $port) = @_;
+    return $family == AF_INET6 ? pack_sockaddr_in6($port, inet_pton(AF_INET6, $ip))
+                               : pack_sockaddr_in($port, inet_aton($ip));
+}
+
+# How many sockets may be open at once here, a few kept back.
+sub fd_room {
+    my $max = eval { POSIX::sysconf(POSIX::_SC_OPEN_MAX()) } || 256;
+    return $max > 64 ? $max - 32 : 16;
+}
+
+# Ask every [HOST, PORT] of @$probes, PAR at a time, waiting WAIT seconds
+# for each: $host->{state}{PORT} becomes open, closed or filtered, and
+# $host->{rtt} the time of the first answer from it (a connection or a
+# refusal).
+sub scan {
+    my ($probes, $wait, $par) = @_;
+    my @queue = @$probes;
+    my %live;           # fileno -> { sock, host, port, t0 }
+    my $answered = sub {
+        my ($c, $state, $now) = @_;
+        $c->{host}{state}{ $c->{port} } = $state;
+        $c->{host}{rtt} //= $now - $c->{t0} if $state ne 'filtered';
+    };
+    while (@queue || %live) {
+        while (@queue && keys(%live) < $par) {
+            my ($host, $port) = @{ $queue[0] };
+            my $sock;
+            unless (socket($sock, $host->{family}, SOCK_STREAM, IPPROTO_TCP)) {
+                last if %live;                         # (no room: when some have finished)
+                shift @queue;
+                $host->{state}{$port} = 'filtered';
+                next;
+            }
+            shift @queue;
+            my $fl = fcntl($sock, F_GETFL, 0) // 0;
+            fcntl($sock, F_SETFL, $fl | O_NONBLOCK);
+            my $c = { sock => $sock, host => $host, port => $port, t0 => Time::HiRes::time() };
+            if (connect($sock, sockaddr_of($host->{ip}, $host->{family}, $port))) {
+                $answered->($c, 'open', Time::HiRes::time());
+            } elsif ($!{EINPROGRESS} || $!{EWOULDBLOCK} || $!{EAGAIN} || $!{EALREADY} || $!{EINTR}) {
+                $live{ fileno $sock } = $c;
+                next;
+            } elsif ($!{ECONNREFUSED}) {
+                $answered->($c, 'closed', Time::HiRes::time());
+            } else {
+                $answered->($c, 'filtered', undef);    # (unreachable, refused by this machine)
+            }
+            close $sock;
+        }
+        last unless %live;
+        my $now = Time::HiRes::time();
+        my ($soonest) = sort { $a <=> $b } map { $_->{t0} + $wait } values %live;
+        my $left = $soonest - $now;
+        $left = 0 if $left < 0;
+        my $w = '';
+        vec($w, $_, 1) = 1 for keys %live;
+        my ($wout, $eout) = ($w, $w);
+        my $n = select(undef, $wout, $eout, $left);
+        if ($n < 0) {
+            next if $!{EINTR};
+            # (rather than every port "filtered", which would say nothing is open)
+            fail(1, "select() of " . keys(%live) . " connections failed: $! "
+                  . '(--max-parallelism 32 asks fewer at once)');
+        }
+        $now = Time::HiRes::time();
+        for my $fd (keys %live) {
+            my $c = $live{$fd};
+            if ($n > 0 && (vec($wout, $fd, 1) || vec($eout, $fd, 1))) {
+                my $e = getsockopt($c->{sock}, SOL_SOCKET, SO_ERROR);
+                my $err = defined $e ? unpack('i', $e) : 0;
+                $answered->($c, $err == 0 ? 'open' : $err == ECONNREFUSED ? 'closed' : 'filtered', $now);
+            } elsif ($now >= $c->{t0} + $wait) {
+                $answered->($c, 'filtered', undef);
+            } else {
+                next;
+            }
+            close $c->{sock};
+            delete $live{$fd};
+        }
+    }
+}
+
+# --- saying what it found ----------------------------------------------------
+
+# The service a port is for (/etc/services), or undef.
+sub service {
+    my ($port) = @_;
+    return scalar getservbyport($port, 'tcp');
+}
+
+my %REASON = (closed => 'conn-refused', filtered => 'no-response');
+
+sub plural { my ($n, $one, $many) = @_; return "$n " . ($n == 1 ? $one : $many) }
+
+# Seconds to two figures, never as 7.8e-05 (0.000078, 0.0022, 1.5).
+sub seconds {
+    my ($t) = @_;
+    my $places = $t > 0 ? 1 - POSIX::floor(log($t) / log(10)) : 2;
+    $places = 0 if $places < 0;
+    $places = 9 if $places > 9;
+    return sprintf '%.*f', $places, $t;
+}
+
+sub report_name {
+    my ($h) = @_;
+    return defined $h->{name} ? "$h->{name} ($h->{ip})" : $h->{ip};
+}
+
+# A host's ports to show, and those not shown: with --open only the open
+# ones are shown; otherwise a state of more than 25 ports is not.
+sub split_ports {
+    my ($h, $ports, $open_only) = @_;
+    my %count;
+    $count{ $h->{state}{$_} // 'filtered' }++ for @$ports;
+    my %hide = map { $_ => 1 } grep { $_ ne 'open' && ($open_only || $count{$_} > 25) } keys %count;
+    my @shown = grep { !$hide{ $h->{state}{$_} // 'filtered' } } @$ports;
+    return (\@shown, { map { $_ => $count{$_} } keys %hide });
+}
+
+sub normal_host {
+    my ($h, $o) = @_;
+    my $s = 'Nmap scan report for ' . report_name($h) . "\n";
+    $s .= defined $h->{rtt} ? "Host is up (" . seconds($h->{rtt}) . "s latency).\n" : "Host is up.\n";
+    return $s if $o->{ping};
+    my ($shown, $hidden) = split_ports($h, $o->{ports}, $o->{open});
+    my $not = join ', ', map { plural($hidden->{$_}, "$_ tcp port", "$_ tcp ports") . " ($REASON{$_})" }
+                         sort keys %$hidden;
+    if (!@$shown) {
+        $s .= 'All ' . plural(scalar @{ $o->{ports} }, 'scanned port', 'scanned ports')
+            . ' on ' . report_name($h) . " are in ignored states.\n";
+        $s .= "Not shown: $not\n";
+        return "$s\n";
+    }
+    $s .= length $not ? "Not shown: $not\n" : "\n";
+    my $pw = 4;
+    my $sw = 5;
+    for my $p (@$shown) {
+        $pw = length("$p/tcp") if length("$p/tcp") > $pw;
+        $sw = length($h->{state}{$p}) if length($h->{state}{$p}) > $sw;
+    }
+    $s .= sprintf "%-*s %-*s %s\n", $pw, 'PORT', $sw, 'STATE', 'SERVICE';
+    $s .= sprintf "%-*s %-*s %s\n", $pw, "$_/tcp", $sw, $h->{state}{$_}, service($_) // 'unknown' for @$shown;
+    return "$s\n";
+}
+
+sub grepable_host {
+    my ($h, $o) = @_;
+    my $id = "Host: $h->{ip} (" . ($h->{rname} // $h->{name} // '') . ')';
+    my $s = "$id\tStatus: Up\n";
+    return $s if $o->{ping};
+    my ($shown, $hidden) = split_ports($h, $o->{ports}, $o->{open});
+    $s .= "$id\tPorts: " . join(', ', map { "$_/$h->{state}{$_}/tcp//" . (service($_) // '') . '///' } @$shown);
+    $s .= "\tIgnored State: " . join(', ', map { "$_ ($hidden->{$_})" } sort keys %$hidden) if %$hidden;
+    return "$s\n";
+}
+
+# --- the command line --------------------------------------------------------
+
+my $USAGE = <<'EOF';
+usage: nmap [-sT|-sn] [-Pn] [-n] [-p PORTS|-F] [-T0..5] [--open] [-6]
+            [-oN FILE] [-oG FILE] [-iL FILE] [--max-parallelism N] TARGET...
+xpra-tools' stand-in for nmap: TCP connect scans only.
+  TARGET  192.168.1.5, a name, 192.168.1.0/24, 192.168.1.10-20
+  -p      22 | 22,80 | 1-1024 | ssh | - (all); default: a short common list
+  -sn     only whether hosts are up (TCP to 80 and 443)
+  -Pn     every host is up: scan its ports whatever answers
+  --open  show the open ports only
+  -oN/-oG normal or grepable output to FILE (- for standard output)
+For anything more: the real nmap, https://nmap.org/download.html
+EOF
+
+sub parse_args {
+    my @a = @_;
+    my %o = (timing => 3, out => [], targets => [], n => 0);
+    while (@a) {
+        my $x = shift @a;
+        my $value = sub {
+            my ($inline) = @_;
+            return $inline if defined $inline && length $inline;
+            fail(1, "$x needs a value") unless @a;
+            return shift @a;
+        };
+        if ($x !~ /^-/)                          { push @{ $o{targets} }, $x }
+        elsif ($x eq '-sT')                      { }
+        elsif ($x eq '-sn' || $x eq '-sP')       { $o{ping} = 1 }
+        elsif ($x =~ /^-(?:Pn|PN|P0)$/)          { $o{pn} = 1 }
+        elsif ($x eq '-n')                       { $o{n} = 1 }
+        elsif ($x eq '-R')                       { $o{n} = 0 }
+        elsif ($x eq '-6')                       { $o{v6} = 1 }
+        elsif ($x eq '-F')                       { $o{ports} = [ sort { $a <=> $b } @COMMON ] }
+        elsif ($x eq '-r' || $x eq '--reason')   { }
+        elsif ($x =~ /^-(?:v+|d+|v\d|d\d)$/)     { }
+        elsif ($x eq '--open')                   { $o{open} = 1 }
+        elsif ($x =~ /^-p(.*)$/s)                { $o{ports} = parse_ports($value->($1)) }
+        elsif ($x =~ /^-T(.*)$/s) {
+            my $t = lc $value->($1);
+            $t = $TIMING_NAME{$t} if exists $TIMING_NAME{$t};
+            fail(1, "-T$t: the timings are 0 to 5 (or paranoid ... insane)") unless $t =~ /^[0-5]$/;
+            $o{timing} = $t;
+        }
+        elsif ($x =~ /^-o([NG])(.*)$/s)          { push @{ $o{out} }, [ $1, $value->($2) ] }
+        elsif ($x =~ /^-iL(.*)$/s) {
+            my $f = $value->($1);
+            my $fh;
+            if ($f eq '-') { $fh = \*STDIN } else { open $fh, '<', $f or fail(1, "-iL $f: $!") }
+            while (my $line = <$fh>) {
+                $line =~ s/#.*//;
+                push @{ $o{targets} }, split ' ', $line;
+            }
+        }
+        elsif ($x =~ /^--max-parallelism(?:=(.*))?$/s) {
+            my $n = $value->($1);
+            fail(1, "--max-parallelism $n: a number of at least 1") unless $n =~ /^\d+$/ && $n >= 1;
+            $o{par} = $n;
+        }
+        elsif ($x eq '-h' || $x eq '--help')     { $o{help} = 1 }
+        elsif ($x eq '-V' || $x eq '--version')  { $o{version} = 1 }
+        elsif ($x =~ /^-s([SUAWMNFXYZOICVL])/)   { unsupported("-s$1 (" . ({ S => 'a SYN scan', U => 'a UDP scan',
+                                                       V => 'version detection', C => 'scripts' }->{$1} // 'that scan') . ')') }
+        elsif ($x =~ /^-o([XAS])/)               { unsupported("-o$1 (output other than normal or grepable)") }
+        elsif ($x eq '-O' || $x eq '-A')         { unsupported("$x (OS detection)") }
+        elsif ($x =~ /^-P[SAUYEPMOR]/)           { unsupported("$x (that host discovery)") }
+        else                                     { unsupported("the option $x") }
+    }
+    return \%o;
+}
+
+sub main {
+    my @argv = @_;
+    if (my $exe = windows_nmap()) {
+        exec { $exe } $exe, @argv;
+    }
+    my $o = parse_args(@argv);
+    if ($o->{help} || (!@argv)) { print $USAGE; return 0 }
+    if ($o->{version}) { print "nmap: xpra-tools' stand-in (TCP connect scans only), not Nmap\n"; return 0 }
+    $o->{ports} //= [ sort { $a <=> $b } @COMMON ];
+    my ($wait, $par) = @{ $TIMING{ $o->{timing} } };
+    $par = $o->{par} if $o->{par};
+    my $room = fd_room();
+    $par = $room if $par > $room;
+
+    # where the output goes: interactive (standard output) unless a file is -
+    my (%out, $to_stdout);
+    for my $f (@{ $o->{out} }) {
+        my ($kind, $file) = @$f;
+        if ($file eq '-') { $out{$kind} = \*STDOUT; $to_stdout = 1; next }
+        open(my $fh, '>', $file) or fail(1, "-o$kind $file: $!");
+        $out{$kind} = $fh;
+    }
+    my @hosts = map { +{ ip => $_->[0], name => $_->[1], family => $_->[2] } }
+                map { expand_target($_, $o->{v6}) } @{ $o->{targets} };
+    my $interactive = $to_stdout ? undef : \*STDOUT;
+    my $t0 = Time::HiRes::time();
+    my @lt = localtime $t0;
+    my $cmd = join ' ', 'nmap', @argv;
+    print { $interactive } POSIX::strftime("\nStarting nmap, xpra-tools' stand-in (TCP connect scans only), at %Y-%m-%d %H:%M %Z\n", @lt)
+        if $interactive;
+    print { $out{N} } POSIX::strftime("# nmap (xpra-tools' stand-in) scan initiated %a %b %e %H:%M:%S %Y as: ", @lt), "$cmd\n"
+        if $out{N};
+    print { $out{G} } POSIX::strftime("# nmap (xpra-tools' stand-in) scan initiated %a %b %e %H:%M:%S %Y as: ", @lt), "$cmd\n"
+        if $out{G};
+
+    print STDERR "WARNING: No targets were specified, so 0 hosts scanned.\n" unless @hosts;
+    my @ask = $o->{ping} ? @DISCOVERY
+            : $o->{pn}   ? @{ $o->{ports} }
+            : do { my %p = map { $_ => 1 } @{ $o->{ports} }; (@{ $o->{ports} }, grep { !$p{$_} } @DISCOVERY) };
+    scan([ map { my $h = $_; map { [ $h, $_ ] } @ask } @hosts ], $wait, $par);
+
+    my $up = 0;
+    for my $h (@hosts) {
+        next unless $o->{pn} || defined $h->{rtt};
+        $up++;
+        next if $o->{open} && !$o->{ping} && !grep { ($h->{state}{$_} // '') eq 'open' } @{ $o->{ports} };
+        if (!$o->{n} && !defined $h->{name}) {
+            my ($err, $name) = getnameinfo(sockaddr_of($h->{ip}, $h->{family}, 0), NI_NAMEREQD, NIx_NOSERV);
+            $h->{rname} = $name unless $err;
+        }
+        local $h->{name} = $h->{name} // $h->{rname};
+        print { $interactive } normal_host($h, $o) if $interactive;
+        print { $out{N} } normal_host($h, $o) if $out{N};
+        print { $out{G} } grepable_host($h, $o) if $out{G};
+    }
+    my $secs = Time::HiRes::time() - $t0;
+    my $done = sprintf '%s (%s) scanned in %.2f seconds',
+        plural(scalar @hosts, 'IP address', 'IP addresses'), plural($up, 'host up', 'hosts up'), $secs;
+    print { $interactive } "Nmap done: $done\n" if $interactive;
+    my $end = POSIX::strftime('# Nmap done at %a %b %e %H:%M:%S %Y', localtime(Time::HiRes::time())) . " -- $done\n";
+    print { $out{N} } $end if $out{N};
+    print { $out{G} } $end if $out{G};
+    close $_ for grep { $_ != \*STDOUT } values %out;
+    return 0;
+}
+
+exit(main(@ARGV)) unless caller;
+1;

@@ -1,0 +1,562 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+#
+# ip - xpra-tools' stand-in for iproute2's ip, for looking only, where
+# there is none: on Windows (Cygwin, MSYS2), from what Windows' own
+# ipconfig /all, route print and arp -a say, in ip's formats.  fallback/
+# goes at the END of PATH, so that a real ip comes first.
+#
+#   ip [-4|-6] [-o] [-br] addr [show] [[dev] NAME] [up]
+#   ip [-o] [-br] link [show] [[dev] NAME] [up]
+#   ip [-4] route [show] [default] [dev NAME]
+#   ip route get ADDRESS
+#   ip neigh [show] [dev NAME]
+#
+# An interface is called what Windows calls it (Wi-Fi, "Ethernet 2"), with
+# its blanks as "_" (Ethernet_2), so that the name is one word, as the
+# programs that read ip expect; after dev either is taken.  lo (127.0.0.1)
+# is shown, as on Linux, though ipconfig does not list it.  Not shown:
+# mtu, lifetimes, statistics; an IPv6 address's prefix is given as /64
+# (ipconfig does not say it); a neighbour Windows has (arp -a: dynamic) is
+# STALE, as Windows does not say whether it was confirmed lately.  Anything
+# that changes the network, and any other object or option, fails, saying
+# what does it on Windows.
+#
+# Not on Windows, it runs the real ip, from PATH or from /sbin, /usr/sbin,
+# /bin or /usr/bin (a PATH without the sbin directories), else it says to
+# install iproute2.
+#
+# FALLBACK_TEST_WINDOWS=DIR (for the tests) does as on Windows, with what
+# the Windows tools printed read from DIR: ipconfig.txt (ipconfig /all),
+# route.txt (route print -4) and arp.txt (arp -a).
+
+package FallbackIp;
+
+use strict;
+use warnings;
+
+my $WHO = "ip (xpra-tools' stand-in, fallback/ip)";
+my $QUAD = qr/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/;
+
+sub fail {              # fail STATUS, MESSAGE...: says it, and exits
+    my ($status, @msg) = @_;
+    print STDERR "$WHO: ", @msg, "\n";
+    exit $status;
+}
+
+sub on_windows {
+    return 1 if defined $ENV{FALLBACK_TEST_WINDOWS};
+    return $^O eq 'cygwin' || $^O eq 'msys' || $^O eq 'MSWin32';
+}
+
+# Is the program at PATH one of these stand-ins (this one, or another
+# checkout's)?  They all say so near their start.
+sub is_stand_in {
+    my ($path) = @_;
+    open my $f, '<', $path or return 0;
+    read $f, my $head, 1024;
+    return (($head // '') =~ /xpra-tools' stand-in/) ? 1 : 0;
+}
+
+# The real NAME: on PATH or in the directories a non-root PATH lacks; not a
+# stand-in, which would only come back here.
+sub real_tool {
+    my ($name) = @_;
+    for my $d (split(/:/, $ENV{PATH} // ''), qw(/sbin /usr/sbin /bin /usr/bin)) {
+        next unless length $d;
+        my $p = "$d/$name";
+        return $p if -f $p && -x _ && !is_stand_in($p);
+    }
+    return undef;
+}
+
+# What one of Windows' own tools prints (System32's: Cygwin's packages may
+# have one of the same name), or undef when it cannot be run.
+sub windows_out {
+    my ($name, @args) = @_;
+    if (defined(my $dir = $ENV{FALLBACK_TEST_WINDOWS})) {
+        open my $f, '<', "$dir/$name.txt" or return undef;
+        local $/;
+        return scalar <$f>;
+    }
+    my @dirs;
+    for my $r (grep { defined } @ENV{qw(SYSTEMROOT SystemRoot WINDIR)}) {
+        my $root = defined &Cygwin::win_to_posix_path ? Cygwin::win_to_posix_path($r) : $r;
+        push @dirs, "$root/System32";
+    }
+    push @dirs, '/cygdrive/c/Windows/System32', '/c/Windows/System32';
+    my ($exe) = grep { -f $_ } map { "$_/$name.exe" } @dirs;
+    open(my $h, '-|', $exe // $name, @args) or return undef;
+    local $/;
+    my $out = <$h>;
+    close $h;
+    return $out;
+}
+
+# --- addresses ---------------------------------------------------------------
+
+sub ip2int {
+    my ($ip) = @_;
+    return undef unless defined $ip && $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
+    return undef if grep { $_ > 255 } $1, $2, $3, $4;
+    return ($1 << 24) | ($2 << 16) | ($3 << 8) | $4;
+}
+
+sub int2ip { my ($n) = @_; return join '.', map { ($n >> $_) & 255 } 24, 16, 8, 0 }
+
+sub len2mask { my ($len) = @_; return $len ? (0xffffffff << (32 - $len)) & 0xffffffff : 0 }
+
+# A dotted netmask's prefix length, or undef when its bits are not one run.
+sub mask_len {
+    my ($m) = @_;
+    my $n = ip2int($m);
+    return undef unless defined $n;
+    my $len = 0;
+    $len++ while $len < 32 && ($n & (1 << (31 - $len)));
+    return $n == len2mask($len) ? $len : undef;
+}
+
+sub broadcast {
+    my ($ip, $len) = @_;
+    return int2ip((ip2int($ip) & len2mask($len)) | (~len2mask($len) & 0xffffffff));
+}
+
+# --- what ipconfig /all says -------------------------------------------------
+
+# ipconfig /all -> its adapters, in its order:
+#   { name, mac (aa:bb:cc:dd:ee:ff; none for a tunnel's 8 bytes), up,
+#     v4 => [[ADDRESS, LEN]], v6 => [[ADDRESS, LEN, TEMPORARY]] }
+# What Cygwin hands over is the console's bytes (CRLF, its code page), and
+# ipconfig speaks the language of Windows, so as little as can be hangs on
+# the words, as in net-mgr's NetMgr::LocalNet: an address's label has
+# "IPv4" or "IPv6" in every language; a value is read by its start, so
+# that "(Preferred)" in any language does not matter; a netmask (255.x,
+# one run of bits) right after an address that has none is its mask, what
+# its label says; the physical address is known by its form; and an
+# adapter with no address at all is down, whatever its media line says.
+sub parse_ipconfig {
+    my ($text) = @_;
+    my (@ad, $cur, $key);
+    for my $raw (split /\n/, $text // '') {
+        (my $line = $raw) =~ s/\r$//;
+        next if $line =~ /^\s*$/;
+        if ($line =~ /^(\S.*?)\s*:\s*$/) {                  # an adapter's header
+            $cur = { header => $1, v4 => [], v6 => [] };
+            push @ad, $cur;
+            $key = 'other';
+            next;
+        }
+        next unless $cur;
+        my $val;
+        # "   Label . . . . : value": the label ends in dots or blanks; a
+        # line of a field's further values ("   fec0:0:0:ffff::1%1",
+        # under DNS Servers) has none before its colons.
+        if ($line =~ /^\s+(\S.*?)[\s.]+:(?:\s+(.*?))?\s*$/) {
+            my $label = $1;
+            $val = $2 // '';
+            $key = $label =~ /IPv4|^IP[- ]?Ad/i                             ? 'v4'
+                 : $label =~ /IPv6/i                                        ? ($label =~ /temp/i ? 'v6t' : 'v6')
+                 : $label =~ /mask|maske|masque|m.{1,2}scara|maschera/i     ? 'mask'
+                 : $label =~ /^(?:media|medien|m.{1,2}dia)/i                ? 'media'
+                 :                                                            'other';
+            my ($q) = $val =~ /^$QUAD/;
+            $key = 'mask'
+                if $key eq 'other' && defined $q && $q =~ /^255\./
+                   && defined mask_len($q) && grep { !defined $_->[1] } @{ $cur->{v4} };
+            if ($val =~ /^([0-9a-f]{2}(?:-[0-9a-f]{2}){5}(?:(?:-[0-9a-f]{2}){2})?)$/i) {
+                $cur->{phys} //= $1;
+                next;
+            }
+        } elsif ($line =~ /^\s+(\S+)\s*$/) {                 # more of the field above
+            $val = $1;
+        } else {
+            next;
+        }
+        if ($key eq 'v4' && $val =~ /^$QUAD/) {
+            push @{ $cur->{v4} }, [ $1, undef ] if defined ip2int($1);
+        } elsif ($key eq 'mask' && $val =~ /^$QUAD/) {
+            my $len = mask_len($1);
+            my ($last) = grep { !defined $_->[1] } @{ $cur->{v4} };
+            $last->[1] = $len if $last && defined $len;
+        } elsif ($key =~ /^v6/ && $val =~ /^([0-9a-f]*:[0-9a-f:]*[0-9a-f])/i) {
+            push @{ $cur->{v6} }, [ lc $1, 64, $key eq 'v6t' ? 1 : 0 ];
+        } elsif ($key eq 'media' && $val =~ /disconn|getrennt|d.{1,2}connect|desconect|scollegat/i) {
+            $cur->{media_down} = 1;
+        }
+    }
+    my @out;
+    for my $ad (@ad) {
+        # (the first block, "Windows IP Configuration", is none)
+        next unless $ad->{header} =~ /\badapter\b/i || $ad->{phys} || @{ $ad->{v4} } || @{ $ad->{v6} };
+        (my $name = $ad->{header}) =~ s/^.*?\badapter\s+//i;    # "Wireless LAN adapter Wi-Fi"
+        $_->[1] //= 32 for @{ $ad->{v4} };
+        my $mac;
+        $mac = lc($ad->{phys} =~ tr/-/:/r) if $ad->{phys} && length($ad->{phys}) == 17;
+        push @out, { name => $name, mac => $mac, v4 => $ad->{v4}, v6 => $ad->{v6},
+                     up => (!$ad->{media_down} && (@{ $ad->{v4} } || @{ $ad->{v6} })) ? 1 : 0 };
+    }
+    return @out;
+}
+
+# This machine's interfaces: lo, then ipconfig's adapters, numbered so.
+sub interfaces {
+    my $text = windows_out('ipconfig', '/all');
+    fail(1, "ipconfig /all could not be run (Windows' System32\\ipconfig.exe)") unless defined $text;
+    my @ifs = ({ name => 'lo', loopback => 1, up => 1, v4 => [[ '127.0.0.1', 8 ]], v6 => [[ '::1', 128, 0 ]] },
+               parse_ipconfig($text));
+    my $i = 0;
+    $_->{idx} = ++$i for @ifs;
+    return @ifs;
+}
+
+sub dev_name { my ($if) = @_; return $if->{name} =~ s/\s+/_/gr }
+
+# The interface called NAME (blanks or "_", any case), or undef.
+sub find_dev {
+    my ($ifs, $name) = @_;
+    (my $want = lc $name) =~ s/\s+/_/g;
+    for my $if (@$ifs) {
+        return $if if lc(dev_name($if)) eq $want;
+    }
+    return undef;
+}
+
+sub no_dev { my ($name) = @_; print STDERR qq{Device "$name" does not exist.\n}; exit 1 }
+
+# --- ip addr, ip link --------------------------------------------------------
+
+sub flags_state {
+    my ($if) = @_;
+    return ('LOOPBACK,UP,LOWER_UP', 'UNKNOWN') if $if->{loopback};
+    if ($if->{mac}) {
+        return $if->{up} ? ('BROADCAST,MULTICAST,UP,LOWER_UP', 'UP')
+                         : ('NO-CARRIER,BROADCAST,MULTICAST,UP', 'DOWN');
+    }
+    return $if->{up} ? ('POINTOPOINT,NOARP,UP,LOWER_UP', 'UNKNOWN') : ('POINTOPOINT,NOARP', 'DOWN');
+}
+
+sub link_text {
+    my ($if) = @_;
+    return 'link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00' if $if->{loopback};
+    return "link/ether $if->{mac} brd ff:ff:ff:ff:ff:ff" if $if->{mac};
+    return 'link/none';
+}
+
+# An interface's addresses as ip shows them, of family 0 (both), 4 or 6.
+sub addr_texts {
+    my ($if, $family) = @_;
+    my @t;
+    if ($family != 6) {
+        for my $v (@{ $if->{v4} }) {
+            my ($ip, $len) = @$v;
+            my $s = "inet $ip/$len";
+            $s .= ' brd ' . broadcast($ip, $len) if !$if->{loopback} && $len <= 30;
+            $s .= $if->{loopback}        ? ' scope host'
+                : $ip =~ /^169\.254\./   ? ' scope link'
+                :                          ' scope global';
+            push @t, $s . ' ' . dev_name($if);
+        }
+    }
+    if ($family != 4) {
+        for my $v (@{ $if->{v6} }) {
+            my ($ip, $len, $temp) = @$v;
+            push @t, "inet6 $ip/$len scope " . ($if->{loopback}  ? 'host'
+                                              : $ip =~ /^fe[89ab]/ ? 'link'
+                                              : $temp             ? 'global temporary'
+                                              :                     'global');
+        }
+    }
+    return @t;
+}
+
+sub show_addr {
+    my ($o, $ifs) = @_;
+    for my $if (@$ifs) {
+        my @t = addr_texts($if, $o->{family});
+        next if $o->{family} && !@t;                # (ip -4 addr: those with an IPv4 address)
+        my ($flags, $state) = flags_state($if);
+        my $n = dev_name($if);
+        if ($o->{brief}) {
+            printf "%-16s %-14s %s\n", $n, $state,
+                join('', map { (split ' ', $_)[1] . ' ' } @t);
+        } elsif ($o->{oneline}) {
+            print "$if->{idx}: $n    $_\n" for @t;
+        } else {
+            print "$if->{idx}: $n: <$flags> state $state\n    ", link_text($if), "\n";
+            print "    $_\n" for @t;
+        }
+    }
+}
+
+sub show_link {
+    my ($o, $ifs) = @_;
+    for my $if (@$ifs) {
+        my ($flags, $state) = flags_state($if);
+        my $n = dev_name($if);
+        if ($o->{brief}) {
+            my $mac = $if->{loopback} ? '00:00:00:00:00:00 ' : $if->{mac} ? "$if->{mac} " : '';
+            printf "%-16s %-14s %s<%s> \n", $n, $state, $mac, $flags;
+        } else {
+            print "$if->{idx}: $n: <$flags> state $state", ($o->{oneline} ? '\\' : "\n"),
+                  '    ', link_text($if), "\n";
+        }
+    }
+}
+
+# --- ip route ----------------------------------------------------------------
+
+# route print -4 -> its IPv4 routes, { dest, len, gw (undef: on-link),
+# ifaddr, metric }.  The rows are figures, but for the word for "on-link"
+# (in Windows' language); the persistent routes after them, which have
+# three addresses, are not rows of this.
+sub parse_route_print {
+    my ($text) = @_;
+    my @r;
+    for my $line (split /\r?\n/, $text // '') {
+        next unless $line =~ /^\s*$QUAD\s+$QUAD\s+(\S.*?)\s+$QUAD\s+(\d+)\s*$/;
+        my ($dest, $mask, $gw, $ifaddr, $metric) = ($1, $2, $3, $4, $5);
+        my $len = mask_len($mask);
+        next unless defined $len && defined ip2int($dest) && defined ip2int($ifaddr);
+        push @r, { dest => $dest, len => $len, gw => ($gw =~ /^$QUAD$/ ? $1 : undef),
+                   ifaddr => $ifaddr, metric => $metric };
+    }
+    return @r;
+}
+
+sub routes {
+    my $text = windows_out('route', 'print', '-4');
+    fail(1, "route print could not be run (Windows' System32\\route.exe)") unless defined $text;
+    return parse_route_print($text);
+}
+
+# The interface that has IPv4 ADDRESS (127.x: lo).
+sub if_of_addr {
+    my ($ifs, $addr) = @_;
+    return $ifs->[0] if $addr =~ /^127\./;
+    for my $if (@$ifs) {
+        return $if if grep { $_->[0] eq $addr } @{ $if->{v4} };
+    }
+    return undef;
+}
+
+# The routes as ip route shows Linux's main table: without what Linux has
+# in its local table (lo's, this machine's own addresses, broadcasts) and
+# without the multicast route Windows gives every interface.
+sub route_lines {
+    my ($ifs, $rows, $only_default, $dev) = @_;
+    my (%own, %bcast);
+    for my $if (@$ifs) {
+        for my $v (@{ $if->{v4} }) {
+            $own{ $v->[0] } = 1;
+            $bcast{ broadcast(@$v) } = 1 if $v->[1] <= 30;
+        }
+    }
+    my @l;
+    for my $r (@$rows) {
+        my ($d, $len) = ($r->{dest}, $r->{len});
+        my ($first) = $d =~ /^(\d+)/;
+        next if $first == 127 || $first >= 224;
+        next if $len == 32 && ($own{$d} || $bcast{$d});
+        next if $only_default && $len != 0;
+        my $if = if_of_addr($ifs, $r->{ifaddr});
+        next if $dev && !($if && $if == $dev);
+        my $s = $len == 0 ? 'default' : $len == 32 ? $d : "$d/$len";
+        $s .= " via $r->{gw}" if defined $r->{gw};
+        $s .= ' dev ' . dev_name($if) if $if;
+        $s .= $len == 0 ? ' scope link' : " proto kernel scope link src $r->{ifaddr}"
+            unless defined $r->{gw};
+        push @l, [ $len == 0 ? 0 : 1, $r->{metric}, "$s metric $r->{metric}" ];
+    }
+    # the default routes first, the best first; the rest in Windows' order
+    my $i = 0;
+    return map { $_->[2] }
+           sort { $a->[0] <=> $b->[0] || ($a->[0] ? $a->[3] <=> $b->[3] : $a->[1] <=> $b->[1]) }
+           map { [ @$_, $i++ ] } @l;
+}
+
+# ip route get ADDRESS: the route Windows takes (the longest prefix, then
+# the lowest metric: route print's metric is the whole of it), as ip says
+# it; undef when there is none.
+sub route_get {
+    my ($ifs, $rows, $dst) = @_;
+    my $di = ip2int($dst);
+    for my $if (@$ifs) {
+        return "local $dst dev lo table local src $dst \n    cache <local> \n"
+            if grep { $_->[0] eq $dst } @{ $if->{v4} };
+    }
+    return "local $dst dev lo table local src 127.0.0.1 \n    cache <local> \n" if $dst =~ /^127\./;
+    my $best;
+    for my $r (@$rows) {
+        my $m = len2mask($r->{len});
+        next unless ($di & $m) == (ip2int($r->{dest}) & $m);
+        $best = $r if !$best || $r->{len} > $best->{len}
+                      || ($r->{len} == $best->{len} && $r->{metric} < $best->{metric});
+    }
+    return undef unless $best;
+    my $if = if_of_addr($ifs, $best->{ifaddr});
+    my $s = $dst;
+    $s .= " via $best->{gw}" if defined $best->{gw};
+    $s .= ' dev ' . dev_name($if) if $if;
+    return "$s src $best->{ifaddr} \n    cache \n";
+}
+
+# --- ip neigh ----------------------------------------------------------------
+
+# arp -a -> { ip, mac, static, ifaddr }: under each "Interface: ADDRESS ---
+# 0xN" (the word in Windows' language), its rows.
+sub parse_arp {
+    my ($text) = @_;
+    my (@n, $ifaddr);
+    for my $line (split /\r?\n/, $text // '') {
+        if ($line =~ /^\S.*?:\s*$QUAD\s+---\s+0x[0-9a-f]+/i) {
+            $ifaddr = $1;
+        } elsif (defined $ifaddr && $line =~ /^\s+$QUAD\s+([0-9a-f]{2}(?:-[0-9a-f]{2}){5})\s+(\S+)/i) {
+            my ($ip, $mac, $type) = ($1, $2, $3);
+            push @n, { ip => $ip, mac => lc($mac =~ tr/-/:/r), ifaddr => $ifaddr,
+                       static => ($type =~ /^(?:stati|est.{1,2}tic)/i ? 1 : 0) };
+        }
+    }
+    return @n;
+}
+
+sub neigh_lines {
+    my ($ifs, $neigh, $dev) = @_;
+    my %bcast;
+    for my $if (@$ifs) {
+        $bcast{ broadcast(@$_) } = 1 for grep { $_->[1] <= 30 } @{ $if->{v4} };
+    }
+    my @l;
+    for my $n (@$neigh) {
+        my ($first) = $n->{ip} =~ /^(\d+)/;
+        next if $first >= 224 || $bcast{ $n->{ip} } || $n->{mac} eq 'ff:ff:ff:ff:ff:ff';
+        my $if = if_of_addr($ifs, $n->{ifaddr});
+        next if $dev && !($if && $if == $dev);
+        push @l, "$n->{ip}" . ($if ? ' dev ' . dev_name($if) : '')
+               . " lladdr $n->{mac} " . ($n->{static} ? 'PERMANENT' : 'STALE');
+    }
+    return @l;
+}
+
+# --- the command line --------------------------------------------------------
+
+my $USAGE = <<'EOF';
+usage: ip [-4|-6] [-o] [-br] addr [show] [[dev] NAME] [up]
+       ip [-o] [-br] link [show] [[dev] NAME] [up]
+       ip [-4] route [show] [default] [dev NAME]
+       ip route get ADDRESS
+       ip neigh [show] [dev NAME]
+xpra-tools' stand-in for iproute2's ip, on Windows: it shows what
+ipconfig /all, route print and arp -a say, and changes nothing.
+EOF
+
+# What changes OBJECT on Windows, for the refusal.
+my %HOW = (
+    addr  => 'netsh interface ipv4 add address "NAME" ADDRESS MASK (and delete address), in an Administrator prompt',
+    link  => 'netsh interface set interface "NAME" admin=enabled|disabled, or netsh interface ipv4 set subinterface "NAME" mtu=N, in an Administrator prompt',
+    route => 'route add NETWORK mask MASK GATEWAY [metric N] (-p to keep it), route delete NETWORK, in an Administrator prompt',
+    neigh => 'arp -s ADDRESS MAC, arp -d ADDRESS, in an Administrator prompt',
+);
+
+my %CHANGE = map { $_ => 1 } qw(add del delete change replace set flush append prepend
+                                save restore monitor test);
+
+my %OBJECT = (map({ $_ => 'addr' } qw(a ad add addr addre addres address)),
+              map({ $_ => 'link' } qw(l li lin link)),
+              map({ $_ => 'route' } qw(r ro rou rout route)),
+              map({ $_ => 'neigh' } qw(n ne nei neig neigh neighbor neighbour)));
+
+sub main {
+    my @a = @_;
+    unless (on_windows()) {
+        my $real = real_tool('ip');
+        exec { $real } $real, @a if $real;
+        fail(127, 'there is no ip here: install iproute2 (Debian, Ubuntu: apt install iproute2; '
+                . 'Fedora: dnf install iproute)');
+    }
+    my %o = (family => 0);
+    while (@a && $a[0] =~ /^-/) {
+        my $f = shift @a;
+        if    ($f eq '-4')                         { $o{family} = 4 }
+        elsif ($f eq '-6')                         { $o{family} = 6 }
+        elsif ($f =~ /^-o(?:neline)?$/)            { $o{oneline} = 1 }
+        elsif ($f =~ /^-br(?:ief)?$/)              { $o{brief} = 1 }
+        elsif ($f =~ /^-(?:c|colou?r)(?:=.*)?$/)   { }            # (no colour anyway)
+        elsif ($f =~ /^-h(?:uman(?:-readable)?)?$/) { }
+        elsif ($f =~ /^-V(?:ersion)?$/)            { print "ip: xpra-tools' stand-in for Windows, not iproute2\n"; return 0 }
+        elsif ($f =~ /^--?help$/)                  { print $USAGE; return 0 }
+        else {
+            fail(1, "the option $f is not in this stand-in, which knows -4, -6, -o and -br. On Windows: "
+                  . 'ipconfig /all, route print, arp -a, netsh interface ...');
+        }
+    }
+    unless (@a) { print STDERR $USAGE; return 1 }
+    my $word = shift @a;
+    if ($word eq 'help') { print $USAGE; return 0 }
+    my $obj = $OBJECT{$word}
+        or fail(1, qq{"ip $word" is not in this stand-in, which shows addr, link, route and neigh }
+                 . '(and changes nothing). On Windows: ipconfig /all, route print, arp -a, netsh interface ...');
+    my $verb = 'show';
+    if (@a && $a[0] =~ /^(?:show|sh|list|lst|ls|get|help)$/) {
+        $verb = shift @a;
+        $verb = 'show' unless $verb eq 'get' || $verb eq 'help';
+    } elsif (@a && $CHANGE{ $a[0] }) {
+        fail(1, qq{"ip $word $a[0]" changes the network, which this stand-in does not do. On Windows: $HOW{$obj}});
+    }
+    if ($verb eq 'help') { print $USAGE; return 0 }
+    fail(1, '"ip get" is for routes: ip route get ADDRESS') if $verb eq 'get' && $obj ne 'route';
+    fail(1, 'IPv6 routes and neighbours are not in this stand-in. On Windows: route print -6, '
+          . 'netsh interface ipv6 show neighbors')
+        if $o{family} == 6 && ($obj eq 'route' || $obj eq 'neigh');
+
+    my @ifs = interfaces();
+    if ($verb eq 'get') {
+        my $dst = shift @a;
+        fail(1, 'usage: ip route get ADDRESS (an IPv4 address; nothing more)')
+            unless defined $dst && !@a && $dst !~ /:/;
+        unless (defined ip2int($dst)) {
+            print STDERR qq{Error: any valid address is expected rather than "$dst".\n};
+            return 1;
+        }
+        my $r = route_get(\@ifs, [ routes() ], $dst);
+        unless (defined $r) { print STDERR "RTNETLINK answers: Network is unreachable\n"; return 2 }
+        print $r;
+        return 0;
+    }
+
+    # the selectors: [dev] NAME, up, default (routes)
+    my ($dev, $up, $default);
+    while (@a) {
+        my $s = shift @a;
+        if ($s eq 'dev') {
+            @a or fail(1, 'dev needs a NAME');
+            $s = shift @a;
+            $dev = find_dev(\@ifs, $s) // no_dev($s);
+        } elsif ($s eq 'up' && ($obj eq 'addr' || $obj eq 'link')) {
+            $up = 1;
+        } elsif ($s eq 'default' && $obj eq 'route') {
+            $default = 1;
+        } elsif (($obj eq 'addr' || $obj eq 'link') && !$dev && $s !~ /^(?:scope|label|to|type|group|master|vrf)$/) {
+            $dev = find_dev(\@ifs, $s) // no_dev($s);
+        } else {
+            fail(1, qq{"$s" is not a selector of this stand-in's ip $obj, which takes }
+                  . ($obj eq 'route' ? 'default and dev NAME' : $obj eq 'neigh' ? 'dev NAME' : '[dev] NAME and up'));
+        }
+    }
+    my @sel = grep { (!$dev || $_ == $dev) && (!$up || $_->{up}) } @ifs;
+    if ($obj eq 'addr') {
+        show_addr(\%o, \@sel);
+    } elsif ($obj eq 'link') {
+        show_link(\%o, \@sel);
+    } elsif ($obj eq 'route') {
+        print "$_\n" for route_lines(\@ifs, [ routes() ], $default, $dev);
+    } else {
+        my $text = windows_out('arp', '-a');
+        fail(1, "arp -a could not be run (Windows' System32\\arp.exe)") unless defined $text;
+        print "$_\n" for neigh_lines(\@ifs, [ parse_arp($text) ], $dev);
+    }
+    return 0;
+}
+
+exit(main(@ARGV)) unless caller;
+1;

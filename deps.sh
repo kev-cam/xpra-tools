@@ -109,7 +109,7 @@ note() {
         else
             echo "xpra: not a package here; xpra.org's repository: see https://github.com/Xpra-org/xpra/wiki/Download"
         fi ;;
-    nmap) echo "nmap: the Windows installer from https://nmap.org/download.html" ;;
+    nmap) echo "nmap: the Windows installer from https://nmap.org/download.html, or fallback/nmap here (a stand-in: TCP connect scans), with fallback/ at the end of PATH" ;;
     net-mgr) echo "net-mgr: make install in its checkout (/usr/local/src/net-mgr), so that NetMgr/Client.pm is under $netmgr" ;;
     chanfs) echo "chanfs: from the libfuse fork (github.com/kev-cam/libfuse, master): build it (meson, ninja), then install build/chanfs/chanfs in /usr/local/bin" ;;
     sudo-cat) echo "sudo-cat: a local helper, no package (show-x11 reads other users' /proc/PID/cmdline with it; DONT_SUDO=1 does without)" ;;
@@ -184,7 +184,7 @@ runtime)
           xpra 'xpra (attach/start sessions; on Cygwin the Windows install under Program Files is detected automatically)'
     check 'command -v ssh' openssh-client 'ssh client (remote show-x11 probe)'
     check_opt 'command -v ip || command -v ifconfig || command -v ipconfig' \
-          iproute2 'ip / ifconfig / ipconfig (local-IP detection + nmap-scan source IP; any one is fine)'
+          iproute2 'ip / ifconfig / ipconfig (local-IP detection + nmap-scan source IP; any one is fine; fallback/ip on Cygwin)'
     check "perl -MNetMgr::Client -I'$netmgr' -e 1" net-mgr "NetMgr::Client at $netmgr (install net-mgr)"
     check 'perl -MTk -e 1' libtk-perl 'Perl/Tk (find-xpra chooser window)'
     check '[ -x /usr/bin/ssh-askpass ] || [ -x /usr/libexec/gnome-ssh-askpass ]' ssh-askpass-gnome \
