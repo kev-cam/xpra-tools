@@ -1289,7 +1289,7 @@ sub pick_host {
         my $add_btn = $bottom_f->Button(
             -text => 'Add user',
             -command => sub {
-                my $top = $mw->Toplevel(-title => 'find-xpra: add user');
+                my $top = _toplevel($mw, -title => 'find-xpra: add user');
                 $top->Label(-text => 'New username for the dropdowns:',
                             -padx => 12, -pady => 8)->pack(-anchor => 'w');
                 my $name = '';
@@ -1319,7 +1319,7 @@ sub pick_host {
         my $keys_btn = $bottom_f->Button(
             -text => 'Keys',
             -command => sub {
-                my $top = $mw->Toplevel(-title => 'find-xpra: ssh keys');
+                my $top = _toplevel($mw, -title => 'find-xpra: ssh keys');
                 $top->Label(-text => 'Per-user ssh key files (used when '
                                    . '--ssh-key isn\'t given):',
                             -padx => 12, -pady => 8)->pack(-anchor => 'w');
@@ -1427,6 +1427,39 @@ sub _tk_mw {
     # what triggers the segfault on this Tk build.
     _dbg("[debug] _tk_mw: ready");
     return $TK_MW;
+}
+
+# A popup of $parent's window (a Toplevel, made with @args), put on that
+# window: 40 pixels in from its top left corner, and pulled back onto the
+# screen if it would stick out.  A Toplevel says nothing of where it goes;
+# a window manager then finds it a place, but with none, or one that takes
+# "no position" as 0,0 (the X server of Cygwin/X in multiwindow mode), it
+# comes up in the top left corner of the screen (of the leftmost monitor),
+# however far from find-xpra's window that is.
+sub _toplevel {
+    my ($parent, @args) = @_;
+    my $top  = $parent->Toplevel(@args);
+    my $over = $parent->toplevel;
+    return $top unless $over->viewable;
+    my ($x, $y) = ($over->rootx + 40, $over->rooty + 40);
+    # (position only: the size stays what the contents ask for; "+-5+10" is
+    # how a negative one is written)
+    $top->geometry(sprintf '+%d+%d', $x, $y);
+    # Its size is known once the caller has filled it: at the next idle.
+    $top->afterIdle(sub {
+        return unless Tk::Exists($top);
+        $top->idletasks;               # (the packer's turn first: it sets the size)
+        return unless Tk::Exists($top);
+        my ($w, $h)   = ($top->reqwidth, $top->reqheight);
+        my ($sw, $sh) = ($top->screenwidth, $top->screenheight);
+        my ($nx, $ny) = ($x, $y);
+        $nx = $sw - $w - 16 if $nx + $w + 16 > $sw;   # (room for a border,
+        $ny = $sh - $h - 48 if $ny + $h + 48 > $sh;   #  and a title bar)
+        $nx = 0 if $nx < 0;
+        $ny = 0 if $ny < 0;
+        $top->geometry(sprintf '+%d+%d', $nx, $ny) if $nx != $x || $ny != $y;
+    });
+    return $top;
 }
 
 # The 6th field of a __psvnc__ record: 1 when the VNC server process is a
@@ -2698,7 +2731,7 @@ sub _ask_host {
     my ($parent, $defaults) = @_;
     $defaults //= {};
     my $title = defined $defaults->{name} ? 'Edit host' : 'Add host';
-    my $dlg = $parent->Toplevel(-title => $title);
+    my $dlg = _toplevel($parent, -title => $title);
     $dlg->transient($parent);
     $dlg->grab;
     my $err_msg = '';
@@ -3405,7 +3438,7 @@ $disp_entry->bind('<FocusIn>', sub {
 my $about_btn = $header_f->Button(-text => 'About', -command => sub {
     my $build_date = POSIX::strftime('%Y-%m-%d %H:%M', localtime((stat $0)[9]));
     my $url = $REPO_URL;
-    my $top = $mw->Toplevel(-title => 'About find-xpra');
+    my $top = _toplevel($mw, -title => 'About find-xpra');
     $top->transient($mw);
     $top->Label(-text => "find-xpra", -font => 'sans-serif 14 bold')
         ->pack(-pady => [10,4]);
@@ -4092,7 +4125,7 @@ sub _copy_sessions_to_clipboard {
 # offers an immediate Rescan so the new value takes effect on the list.
 sub _show_app_settings {
     my ($parent) = @_;
-    my $top = $parent->Toplevel(-title => 'find-xpra: settings');
+    my $top = _toplevel($parent, -title => 'find-xpra: settings');
     $top->transient($parent);
 
     $top->Label(-text => 'Maximum display number to show:',
@@ -4241,7 +4274,7 @@ sub _show_app_settings {
 sub _show_settings {
     my ($s) = @_;
     my $host = $s->{host};
-    my $top  = $mw->Toplevel(-title => "find-xpra: settings for $host");
+    my $top  = _toplevel($mw, -title => "find-xpra: settings for $host");
 
     # Locate any existing _extra_hosts entry for this host once, so the
     # display-overrides section can seed defaults and the Save handler can
@@ -4446,7 +4479,7 @@ sub _show_settings {
 # when the picked "main app" doesn't represent what's really running.
 sub _show_procs {
     my ($s) = @_;
-    my $top = $mw->Toplevel(-title => "$s->{host} $s->{disp} — all processes");
+    my $top = _toplevel($mw, -title => "$s->{host} $s->{disp} — all processes");
     my $txt = $top->Scrolled('Text',
                              -scrollbars => 'osoe',
                              -width      => 110,
@@ -4484,7 +4517,7 @@ sub _show_attach_diag {
         # can reopen it via "Show last log".  Replaced on next command.
     }
     $log = "(no output captured)\n" unless length $log;
-    my $top = $mw->Toplevel(-title =>
+    my $top = _toplevel($mw, -title =>
         "find-xpra: connection failed — $s->{host} $s->{disp}");
     $top->transient($mw);
     $top->Label(-text => "Connection to $s->{host} $s->{disp} failed",
@@ -4533,7 +4566,7 @@ sub _show_last_log {
     my ($s) = @_;
     my $ll = $s->{_last_log};
     unless ($ll) {
-        my $top = $mw->Toplevel(-title => "find-xpra: last log — $s->{host}");
+        my $top = _toplevel($mw, -title => "find-xpra: last log — $s->{host}");
         $top->transient($mw);
         $top->Label(-text => "No logged command has been run from "
                            . "$s->{host} $s->{disp} yet.",
@@ -4554,7 +4587,7 @@ sub _show_last_log {
     $log = "(no output captured — command may still be running)\n"
         unless length $log;
     my $title = $ll->{label} // 'command';
-    my $top = $mw->Toplevel(-title =>
+    my $top = _toplevel($mw, -title =>
         "find-xpra: $title log — $s->{host} $s->{disp}");
     $top->transient($mw);
     $top->Label(-text => "$title on $s->{host} $s->{disp}"
@@ -4666,7 +4699,7 @@ sub _export_session {
     my ($s) = @_;
     my $text = _export_text($s);
     my ($name) = $text =~ /^name=(.*)$/m;
-    my $top = $mw->Toplevel(-title => "find-xpra: export — $name");
+    my $top = _toplevel($mw, -title => "find-xpra: export — $name");
     $top->transient($mw);
     $top->Label(-text => "$name as a host file: copy it to the other machine and "
                        . 'load it there (Add host, "Load file..."), or put it in '
@@ -5123,7 +5156,7 @@ sub _kill_x11vnc_cmd {
 sub _kill_session_dialog {
     my ($s) = @_;
     my $choice;        # stays undef on cancel / window close
-    my $dlg = $mw->Toplevel(-title => 'find-xpra: kill session');
+    my $dlg = _toplevel($mw, -title => 'find-xpra: kill session');
     $dlg->transient($mw);
     # Grab BEFORE building/mapping the widgets — matches the working
     # _ask_host dialog.  Grabbing an already-mapped toplevel misbehaves on
@@ -5747,7 +5780,7 @@ sub _relay_refusal {
     my ($s, $why, $what, $title) = @_;
     $what  //= 'relay the applications of';
     $title //= "find-xpra: relay apps of $s->{host} $s->{disp}";
-    my $top = $mw->Toplevel(-title => $title);
+    my $top = _toplevel($mw, -title => $title);
     $top->transient($mw);
     my $lbl = $top->Label(-text => "Cannot $what $s->{host} $s->{disp}: $why.",
                           -justify => 'left', -wraplength => 520,
@@ -5800,7 +5833,7 @@ sub _relay_apps_dialog {
         _keys_ensure() if defined $tgt->{ssh};
     }
     my $where = "$sess->{host} $sess->{disp}";
-    my $top = $mw->Toplevel(-title => "find-xpra: relay apps of $where");
+    my $top = _toplevel($mw, -title => "find-xpra: relay apps of $where");
     $top->transient($mw);
     $sess->{_relay_dialog} = $top;
     $top->Label(-text => "Relay applications of $where",
