@@ -353,6 +353,46 @@ sub _keys_wait_ready {
     return 0;
 }
 
+# The key files of the Keys button (config.json's _key_files), kept wherever
+# the user keeps them: a USB drive, a secure folder.  Those there now, a
+# leading ~ made $HOME: one that is not (the drive is out, the folder not
+# mounted) is passed over, so ssh does not warn of it on every call.
+sub _key_files {
+    my $l = $SETTINGS->{_key_files};
+    return () unless ref $l eq 'ARRAY';
+    my @f;
+    for my $p (@$l) {
+        next unless defined $p && length $p;
+        (my $x = $p) =~ s{\A~(?=/|\z)}{$ENV{HOME} // '~'}e;
+        if (-f $x) { push @f, $x } else { _dbg("[debug] key file not there: $x") }
+    }
+    return @f;
+}
+
+# ssh's -i options, which ssh tries in turn.  Logging in as a given user
+# ($o{key_user}: Relay apps, the Xvnc's owner): that user's key from
+# --pick's Keys dialog, then --ssh-key; else --ssh-key, or failing that the
+# ssh user's key.  Then the key files of the Keys button, for any login.
+sub _key_opts {
+    my (%o) = @_;
+    my @keys;
+    if (defined $o{key_user}) {
+        my $ukeys = $SETTINGS->{_user_keys};
+        my $ukey  = $ukeys ? $ukeys->{$o{key_user}} : undef;
+        push @keys, $ukey if defined $ukey && length $ukey;
+        push @keys, $ssh_key if defined $ssh_key && length $ssh_key;
+    } else {
+        my $key = $ssh_key;
+        if (!defined $key && defined $ssh_user) {
+            $key = $SETTINGS->{_user_keys}{$ssh_user};
+        }
+        push @keys, $key if defined $key && length $key;
+    }
+    push @keys, _key_files();
+    my %seen;
+    return map { ('-i', $_) } grep { !$seen{$_}++ } @keys;
+}
+
 sub ssh_opts {
     my (%o) = @_;
     my @opts = (
@@ -361,24 +401,7 @@ sub ssh_opts {
         '-o', 'ServerAliveInterval=3',
         '-o', 'ServerAliveCountMax=2',
     );
-    if (defined $o{key_user}) {
-        # Logging in as a given user (Relay apps: the Xvnc's owner): that
-        # user's key from the Keys dialog first, then an explicit
-        # --ssh-key.  ssh tries each -i in turn.
-        my $ukeys = $SETTINGS->{_user_keys};
-        my $ukey  = $ukeys ? $ukeys->{$o{key_user}} : undef;
-        my @keys;
-        push @keys, $ukey if defined $ukey && length $ukey;
-        push @keys, $ssh_key if defined $ssh_key && length $ssh_key
-                             && !grep { $_ eq $ssh_key } @keys;
-        push @opts, '-i', $_ for @keys;
-    } else {
-        my $key = $ssh_key;
-        if (!defined $key && defined $ssh_user) {
-            $key = $SETTINGS->{_user_keys}{$ssh_user};
-        }
-        push @opts, '-i', $key if defined $key && length $key;
-    }
+    push @opts, _key_opts(%o);
     if ($no_prompt && !$o{interactive}) {
         push @opts,
             '-o', 'BatchMode=yes',
@@ -628,7 +651,9 @@ usage: find-xpra [options]
                         in Add host)
   --user USER           ssh as USER and only show sessions owned by USER
   --ssh-user USER       override ssh user only (default: from ssh_config(5))
-  --ssh-key FILE        ssh -i FILE (private key to authenticate with)
+  --ssh-key FILE        ssh -i FILE (private key to authenticate with);
+                        the Keys button keeps a list of key files (on a
+                        USB drive, say) that every ssh is given as well
   --no-prompt, --keys-only
                         never prompt for an ssh password (BatchMode=yes,
                         publickey-only); default is to allow ssh-askpass
@@ -1365,6 +1390,9 @@ sub pick_host {
                 })->pack(-side => 'left', -padx => 6);
                 $bf->Button(-text => 'Cancel',
                             -command => sub { $top->destroy })
+                   ->pack(-side => 'left', -padx => 6);
+                $bf->Button(-text => 'Key files...',
+                            -command => sub { _show_key_files($top) })
                    ->pack(-side => 'left', -padx => 6);
                 $top->protocol('WM_DELETE_WINDOW' => sub { $top->destroy });
             });
@@ -2290,8 +2318,7 @@ if ($any) {
                     '-o', 'ServerAliveInterval=3',
                     '-o', 'ServerAliveCountMax=2',
                 );
-                my $ukey = $SETTINGS->{_user_keys}{$info->{user}};
-                push @sopts, '-i', $ukey if defined $ukey && length $ukey;
+                push @sopts, _key_opts(key_user => $info->{user});
                 if ($no_prompt) {
                     push @sopts, '-o', 'BatchMode=yes',
                         '-o', 'NumberOfPasswordPrompts=0',
@@ -3313,6 +3340,9 @@ $addhost_btn->pack(-side => 'left', -fill => 'x', -expand => 1);
 my $settings_btn = $header_f->Button(-text => 'Settings',
                   -command => sub { _show_app_settings($mw) });
 $settings_btn->pack(-side => 'left', -fill => 'x', -expand => 1);
+my $keys_btn = $header_f->Button(-text => 'Keys',
+                  -command => sub { _show_key_files($mw) });
+$keys_btn->pack(-side => 'left', -fill => 'x', -expand => 1);
 # Copy the whole session table to the clipboard as TSV — per-cell text
 # selection only lets the user grab one field at a time; this is the
 # "select the whole page" affordance.  Debug-only: it exists to share
@@ -3332,6 +3362,9 @@ $BALLOON->attach($addhost_btn,
 $BALLOON->attach($settings_btn,
     -balloonmsg => 'App settings: max display number, VNC viewer backend, '
                  . 'and the ssh-askpass program.');
+$BALLOON->attach($keys_btn,
+    -balloonmsg => 'SSH key files to use, kept anywhere (a USB drive, a '
+                 . 'secure folder): ssh -i for every connection.');
 $BALLOON->attach($copy_btn,
     -balloonmsg => 'Copy the whole session table (host, display, user, info) '
                  . 'to the clipboard as tab-separated text.') if $copy_btn;
@@ -4119,6 +4152,83 @@ sub _copy_sessions_to_clipboard {
     $mw->clipboardAppend($text);
 }
 
+# The Keys button: the key files ssh is to try (_key_files), each passed as
+# -i to every ssh find-xpra runs (probes, Attach, relays, terminals), from
+# wherever they are kept: a USB drive, a secure folder.  Paths only: the
+# keys stay where they are, and one not there when ssh runs is passed over.
+sub _show_key_files {
+    my ($parent) = @_;
+    my $top = _toplevel($parent, -title => 'find-xpra: ssh keys');
+    $top->transient($parent);
+    $top->Label(-text => 'SSH key files:', -font => 'sans-serif 11 bold')
+        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 2]);
+    $top->Label(-text => "Private keys for ssh to try (ssh -i), wherever they "
+                       . "are kept: a USB drive,\na secure folder.  Every ssh "
+                       . "find-xpra runs gets them, Attach's too; one that\n"
+                       . "is not there at the time (the drive is out) is "
+                       . 'passed over.',
+                -justify => 'left', -anchor => 'w')
+        ->pack(-anchor => 'w', -padx => 12);
+    my $l = $SETTINGS->{_key_files};
+    my @paths = ref $l eq 'ARRAY' ? grep { defined } @$l : ();
+    my $list_f = $top->Frame->pack(-fill => 'x', -padx => 12, -pady => [8, 0]);
+    my $browse = sub {
+        my ($cur) = @_;
+        my $u = getpwuid($<) // $ENV{USER} // '';
+        my ($dir) = grep { defined && length && -d }
+            ((defined $cur && length $cur ? dirname($cur) : undef),
+             $SETTINGS->{_key_dir}, "/media/$u", "/run/media/$u",
+             '/cygdrive', $ENV{HOME});
+        my $f = $top->getOpenFile(-title => 'An ssh private key file',
+                                  (defined $dir ? (-initialdir => $dir) : ()));
+        return undef unless defined $f && length $f;
+        $SETTINGS->{_key_dir} = dirname($f);
+        return $f;
+    };
+    my $rebuild;
+    $rebuild = sub {
+        $_->destroy for $list_f->children;
+        $list_f->Label(-text => '(none yet: Add key file)', -foreground => '#666666')
+            ->pack(-anchor => 'w') unless @paths;
+        for my $i (0 .. $#paths) {
+            my $row = $list_f->Frame->pack(-fill => 'x', -pady => 1);
+            $row->Entry(-textvariable => \$paths[$i], -width => 50)
+                ->pack(-side => 'left', -fill => 'x', -expand => 1);
+            (my $x = $paths[$i]) =~ s{\A~(?=/|\z)}{$ENV{HOME} // '~'}e;
+            $row->Label(-text => (-f $x ? '' : 'not there now'),
+                        -foreground => '#c00000', -width => 13)
+                ->pack(-side => 'left');
+            $row->Button(-text => 'Browse', -command => sub {
+                my $f = $browse->($paths[$i]);
+                if (defined $f) { $paths[$i] = $f; $rebuild->() }
+            })->pack(-side => 'left', -padx => 2);
+            $row->Button(-text => 'Remove', -command => sub {
+                splice @paths, $i, 1;
+                $rebuild->();
+            })->pack(-side => 'left', -padx => 2);
+        }
+    };
+    $rebuild->();
+    my $bf = $top->Frame->pack(-pady => 10);
+    $bf->Button(-text => 'Add key file...', -command => sub {
+        my $f = $browse->();
+        if (defined $f) { push @paths, $f; $rebuild->() }
+    })->pack(-side => 'left', -padx => 6);
+    $bf->Button(-text => 'Save', -command => sub {
+        my %seen;
+        my @keep = grep { length && !$seen{$_}++ }
+                   map { (my $p = $_ // '') =~ s/^\s+|\s+$//g; $p } @paths;
+        if (@keep) { $SETTINGS->{_key_files} = \@keep }
+        else       { delete $SETTINGS->{_key_files} }
+        _save_settings($SETTINGS);
+        $top->destroy;
+    })->pack(-side => 'left', -padx => 6);
+    $bf->Button(-text => 'Cancel', -command => sub { $top->destroy })
+        ->pack(-side => 'left', -padx => 6);
+    $top->bind('<Escape>', sub { $top->destroy });
+    $top->protocol('WM_DELETE_WINDOW' => sub { $top->destroy });
+}
+
 # Application-wide settings (header "Settings" button) — distinct from the
 # per-host dialog below.  Currently just the max-display ceiling; designed
 # to grow.  Saves to ~/.config/find-xpra/config.json.  Changing the ceiling
@@ -4887,15 +4997,20 @@ sub _attach_cmd {
     my $ip   = $s->{ip};
     my @opts;
     my $xssh = _xpra_ssh();
+    my @xs;                            # what --ssh= gives the ssh xpra runs
     if ($s->{_extra}) {
         $name = $ip // $name;
     } elsif (defined $name && defined $ip && $name ne $ip) {
-        push @opts, "--ssh=$xssh -o HostName=$ip";
+        push @xs, '-o', "HostName=$ip";
     } else {
         $name = $ip if defined $ip;
     }
-    push @opts, "--ssh=$xssh" if !@opts && $xssh ne 'ssh';
     my $login_user = $s->{_attach_as} // $ssh_user;
+    # (the keys: as ssh_opts gives them; the stock xpra splits --ssh= as a
+    # shell would, so a key's path may have blanks in it)
+    push @xs, _key_opts(defined $s->{_attach_as} ? (key_user => $login_user) : ());
+    push @opts, '--ssh=' . join ' ', map { _sh_word($_) } $xssh, @xs
+        if @xs || $xssh ne 'ssh';
     # (the host's ssh port, when not 22, in the URL: ssh://HOST:PORT/N)
     my $port = _host_ssh_port($s->{host}, $s->{ip});
     $name .= ":$port" if defined $port;

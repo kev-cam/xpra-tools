@@ -28,7 +28,8 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _drop_session_ui _ip4_int _parse_nets _on_local_net _pick_ssh_ip
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
-              _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text);
+              _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text
+              _key_files _key_opts);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -849,6 +850,43 @@ for my $c (
     $t = _export_text({ host => 'odd name', ip => '10.0.0.5', disp => 'x', xpra_user => 'bob;x' }, 'here');
     check('export: no odd name, user or display', $E->($t), 'name=odd-name mode=ssh host=10.0.0.5');
     ($SETTINGS, @FILE_HOSTS, %FILE_SSH_PORT) = ($save);
+}
+
+# --- the key files of the Keys button: -i for every ssh, Attach's too ---------
+{
+    my $save = $SETTINGS;
+    my $dir = File::Temp::tempdir(CLEANUP => 1);
+    my $usb = "$dir/USB DRIVE";
+    mkdir $usb or die "units.pl: $usb: $!\n";
+    for my $f ("$dir/id_a", "$usb/id_b") { open my $k, '>', $f or die; close $k }
+    local $ENV{HOME} = $dir;
+    $ssh_user = undef;
+    $ssh_key  = undef;
+    $SETTINGS = { _key_files => ['~/id_a', "$dir/gone/id_x", "$usb/id_b", '', '~/id_a'] };
+    check('keys: those there, ~ as HOME, the one not there passed over',
+          join('|', _key_files()), "$dir/id_a|$usb/id_b|$dir/id_a");
+    check('keys: ssh -i each once', join('|', _key_opts()),
+          "-i|$dir/id_a|-i|$usb/id_b");
+    $ssh_key = '/k/cli';
+    $SETTINGS->{_user_keys} = { wdkc => '/k/wdkc' };
+    check('keys: --ssh-key first', join('|', _key_opts()),
+          "-i|/k/cli|-i|$dir/id_a|-i|$usb/id_b");
+    check('keys: a login\'s own key, --ssh-key, then the list',
+          join('|', _key_opts(key_user => 'wdkc')),
+          "-i|/k/wdkc|-i|/k/cli|-i|$dir/id_a|-i|$usb/id_b");
+    $ssh_key = undef;
+    my $o = join('|', ssh_opts());
+    check('keys: in ssh_opts', ($o =~ /\Q-i|$dir\/id_a|-i|$usb\/id_b\E/) ? 1 : 0, 1);
+    my @a = _attach_cmd({ host => 'nas3', ip => '192.168.15.104', disp => ':2' });
+    my ($sa) = grep { /^--ssh=/ } @a;
+    check('keys: in Attach\'s --ssh=, a blank quoted', $sa,
+          "--ssh=ssh -o HostName=192.168.15.104 -i $dir/id_a -i '$usb/id_b'");
+    $SETTINGS = { _key_files => ["$dir/gone/id_x"] };
+    @a = _attach_cmd({ host => 'nas3', ip => 'nas3', disp => ':2', _extra => 1 });
+    check('keys: none there, no --ssh= at all', scalar(grep { /^--ssh=/ } @a), 0);
+    $SETTINGS = { _key_files => 'not a list' };
+    check('keys: a _key_files that is no list is none', scalar(my @n = _key_files()), 0);
+    $SETTINGS = $save;
 }
 
 # --- About's Check version ---------------------------------------------------
