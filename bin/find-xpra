@@ -4137,6 +4137,15 @@ sub _render_row {
     $r++;
 }
 
+# Whom to name to net-mira: the host, if its name leads to address $ip among
+# others, for net-mira to pick one over a cable; else $ip.
+sub _project_to {
+    my ($host, $ip) = @_;
+    my (undef, undef, undef, undef, @all) = gethostbyname($host // '');
+    @all = map { join '.', unpack 'C4', $_ } grep { length == 4 } @all;
+    return @all > 1 && grep({ $_ eq $ip } @all) ? $host : $ip;
+}
+
 # Fill a Project menu of row $sess with what can be projected now.  One
 # chosen starts at once; the row holds it, and Disconnect stops it.
 sub _fill_project_menu {
@@ -4161,7 +4170,7 @@ sub _fill_project_menu {
         $menu->add('command', -label => 'nothing here can be projected', -state => 'disabled');
         return;
     }
-    my $to = $sess->{mira_ip} // $sess->{ip} // '127.0.0.1';
+    my $to = _project_to($sess->{host}, $sess->{mira_ip} // $sess->{ip} // '127.0.0.1');
     for my $t (@things) {
         if (!$t) { $menu->add('separator'); next }
         my ($label, @args) = @$t;

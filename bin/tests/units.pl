@@ -12,6 +12,16 @@
 use strict;
 use warnings;
 
+# Names of _project_to's cases; any other name is looked up as always.
+my %NAMES = ('two.test' => [ '192.0.2.1', '192.0.2.2' ], 'one.test' => [ '192.0.2.1' ]);
+BEGIN {
+    *CORE::GLOBAL::gethostbyname = sub (_) {
+        my ($n) = @_;
+        my $a = $NAMES{$n} or return CORE::gethostbyname($n);
+        return ($n, '', 2, 4, map { pack 'C4', split /\./ } @$a);
+    };
+}
+
 my $src_path = shift or die "usage: units.pl FIND-XPRA\n";
 open my $fh, '<', $src_path or die "units.pl: $src_path: $!\n";
 my $src = do { local $/; <$fh> };
@@ -29,7 +39,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
               _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text
-              _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text
+              _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text _project_to
               _project_things);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
@@ -958,6 +968,9 @@ for my $c (
           . ' / -- / Session :20  gimp|screen|--display|:20');
     check('_project_things: Windows', $say->("screen\tThis PC's screen\n", '', []), "This PC's screen|screen");
     check('_project_things: nothing', $say->('', ':1', []), '');
+    check('_project_to: by name, to choose among addresses', _project_to('two.test', '192.0.2.2'), 'two.test');
+    check('_project_to: the name is of others', _project_to('two.test', '192.0.2.9'), '192.0.2.9');
+    check('_project_to: one address', _project_to('one.test', '192.0.2.1'), '192.0.2.1');
     check('_mira_text: showing', _mira_text($by{"tv\t:3"}), '(showing A pc, B pc)');
     check('_mira_text: idle', _mira_text($by{"den\t:0"}), '(nothing cast now)');
     check('_mira_text: another', _mira_text($by{"win\t:0"}), '(may not be net-mira)');
