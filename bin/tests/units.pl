@@ -29,7 +29,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
               _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text
-              _key_files _key_opts);
+              _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -66,6 +66,8 @@ sub spawn_attach {
     sub Exists { my ($w) = @_; return ($w && !$w->{destroyed}) ? 1 : 0 }
 }
 use IO::Select;
+use IO::Socket::INET;
+use Time::HiRes ();
 use POSIX ();
 use File::Temp qw(tempdir);
 
@@ -906,6 +908,47 @@ for my $c (
     check('version: GitHub not reached', $V->('871b6e6', undef, $main, '/s'),
           'unknown: Could not reach https://github.com/kev-cam/xpra-tools (git ls-remote): this is 871b6e6.');
     check('version: "unknown" is no commit', ($V->('unknown', $main, undef, '/s') =~ /^unknown: This version \(unknown\) is not a commit/) ? 1 : 0, 1);
+}
+
+# --- Miracast receivers ---------------------------------------------------
+for my $c (
+    ['/usr/bin/python3 /home/pvr/.local/bin/net-mira --size 1920x1080 --player vlc', 'receiver'],
+    ['python3 -B /usr/local/bin/net-mira',                       'receiver'],
+    ['/usr/local/bin/net-mira --name TV',                        'receiver'],
+    ['/usr/bin/python3 /usr/local/bin/net-mira advertise --host mediapc', ''],
+    ['sg netdev -c exec /h/.local/bin/net-mira advertise --host tv',     ''],
+    ['vi /usr/local/src/net-mgr/bin/net-mira',                   ''],
+    ['journalctl -u net-mira -f',                                ''],
+    ['avahi-publish -s tv _display._tcp 7250 container_id={x}',  ''],
+    ['python3 /usr/local/bin/net-mirage',                        ''],
+    ['/usr/bin/vlc --quiet --zoom=1 --meta-title net-mira: AMF-Laptop -', 'shows AMF-Laptop'],
+    ['mpv --cache=no --title=net-mira: Kevin Cameron -',         'shows Kevin Cameron'],
+    ['vlc /films/net-mira: the film.mkv',                        ''],
+) {
+    check("_mira_ps($c->[0])", join(' ', _mira_ps($c->[0])), $c->[1]);
+}
+{
+    my $rows = [ ['tv', ':0', 11, 'pvr', 'caja'], ['tv', ':3', 12, 'pvr', 'python3 net-mira'] ];
+    my %by = ("tv\t:3" => { host => 'tv', disp => ':3', kind => 'vnc', user => 'pvr' });
+    _add_mira(\%by, [ { host => 'tv', user => 'pvr', pid => 12 }, { host => 'tv', user => 'pvr', pid => 12 },
+                      { host => 'den', user => 'vpn', pid => 5 } ],
+              { tv => { 'B pc' => 1, 'A pc' => 1 } }, { tv => '10.0.0.1', win => '10.0.0.2' }, $rows);
+    check('_add_mira: the rows', join(' ', map { s/\t//r } sort keys %by), 'den:0 tv:3 win:0');
+    check('_add_mira: kinds', join(' ', map { _kind_label($by{$_}) } sort keys %by), 'X+mira vnc+mira miracast');
+    check('_add_mira: user', $by{"den\t:0"}{user}, 'vpn');
+    check('_mira_text: showing', _mira_text($by{"tv\t:3"}), '(showing A pc, B pc)');
+    check('_mira_text: idle', _mira_text($by{"den\t:0"}), '(nothing cast now)');
+    check('_mira_text: another', _mira_text($by{"win\t:0"}), '(may not be net-mira)');
+}
+{
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 5) or die "listen: $!";
+    my $port = $srv->sockport;
+    my $t0 = Time::HiRes::time();
+    # (127.0.0.2: refused; 192.0.2.1, a documentation address: no answer)
+    my @f = _miracast_open([ ['tv', '192.0.2.1', '127.0.0.1'], ['pc', '127.0.0.2'], ['gone', '192.0.2.1'], ['none', undef] ],
+                           1, $port);
+    check('_miracast_open: found', join(' ', map { @$_ } @f), 'tv 127.0.0.1');
+    check('_miracast_open: gives up in time', Time::HiRes::time() - $t0 < 2 ? 1 : 0, 1);
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;

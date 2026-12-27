@@ -28,7 +28,8 @@ attach"; "Relay apps...").
              alone are "vnc"; with a ps (stand-in) that cuts a long user
              name, the whole name (ps -o user:32), and with one that knows
              no width (busybox's, which cuts it to 8 characters with no
-             "+"), still the desktop
+             "+"), still the desktop; a desktop where net-mira receives is
+             "vnc+mira", one where it only advertises is not
     hosts    a net-mgr asked for (--listen) that does not answer stops
              find-xpra; so does a --host that does not answer (status 1,
              saying so), where a host added by hand earlier is left out
@@ -585,8 +586,19 @@ def test_probe(workdir, procs):
                 rows[f[1]] = (f[2], f[3])
         return rows
 
+    # A net-mira receiver (a stand-in that only sleeps, by its name) and one
+    # that only advertises: the first alone is listed, on its display.
+    mira = os.path.join(workdir, "net-mira")
+    with open(mira, "w") as f:
+        f.write("import time\ntime.sleep(300)\n")
+    for display, args in ((plain, ["--player", "vlc"]), (xpraport, ["advertise", "--host", "tv"])):
+        procs.popen([sys.executable, mira] + args, subprocess.DEVNULL, env=clean_env(DISPLAY=":%d" % display))
+    rows = listed("mira")
+    expect(rows.get(":%d" % plain, ("missing",))[0] == "vnc+mira", "net-mira's :%d is %r" % (plain, rows.get(":%d" % plain)))
+    expect(rows.get(":%d" % xpraport, ("missing",))[0] == "vnc", "net-mira advertise changed :%d to %r" % (xpraport, rows.get(":%d" % xpraport)))
+
     rows = listed("ps")
-    for n, want in ((xpra, "vnc+xpra"), (plain, "vnc"), (xprasock, "vnc"), (xpraport, "vnc")):
+    for n, want in ((xpra, "vnc+xpra"), (plain, "vnc+mira"), (xprasock, "vnc"), (xpraport, "vnc")):
         got = rows.get(":%d" % n, ("missing",))[0]
         expect(got == want, ":%d is %r, not %r" % (n, got, want))
     # The Xvnc's owner, who logs in for Relay apps and Xpra attach, by its
@@ -1242,7 +1254,7 @@ def test_dialog(workdir, procs):
     choose(0, 9)                             # Edit (detached)
     edit = scr.window("Edit host")
     scr.point(edit, 20, 20)
-    scr.key(*["Return"] * 5)                 # from field to field, then OK
+    scr.key(*["Return"] * 6)                 # from field to field, then OK
     expect(wait_for(lambda: not scr.search("Edit host"), 5), "Edit host stayed")
     wait_new("ssh", sshs, "the probe of the edited host")
     expect(wait_for(lambda: not scr.search(dialog_title), 5), "the menu of a row Edit host took away stayed")

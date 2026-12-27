@@ -16,6 +16,11 @@
 # relayed window is a window of its own here.  "Xpra attach" runs the stock
 # Xpra client instead (every window, no menu); "Relay apps..." on a row
 # that holds a relay changes what it relays.
+#
+# A screen that Windows PCs can cast to (Win+K) is listed too: "X+mira"
+# where net-mira (net-mgr's Miracast receiver) runs on the display, with
+# who is casting to it; "miracast" where something listens on the Miracast
+# port and find-xpra could not log in to see it is net-mira, or it is not.
 
 use strict;
 use warnings;
@@ -23,6 +28,7 @@ use Getopt::Long qw(:config no_ignore_case no_bundling);
 use IO::Select;
 use IO::Pipe;
 use IO::Socket::INET;
+use Time::HiRes ();
 use POSIX ();
 use JSON::PP qw(encode_json decode_json);
 use File::Path qw(make_path);
@@ -672,7 +678,10 @@ usage: find-xpra [options]
                         (KIND vnc+xpra: a TightVNC Xvnc started with -xpra;
                         Attach on its row asks which of its applications to
                         relay, or offers the whole desktop in the VNC
-                        viewer; Xpra attach relays every window)
+                        viewer; Xpra attach relays every window;
+                        KIND X+mira: a net-mira receiver, which Windows PCs
+                        can cast to; miracast: a Miracast receiver (TCP
+                        7250) that may or may not be net-mira)
   --no-local            skip local show-x11 probe; also skip our own IP
                         when scanning for net-mgr
   --any                 show sessions belonging to all users, not just
@@ -941,8 +950,16 @@ my %local_ip = %{ _local_ips_set() };
 my $local_nets = _local_nets();
 
 my @candidates;
+my @mira_try;        # [name, address, ...]: where to look for a Miracast
+                     # receiver by its port, ssh or not (_miracast_open)
 for my $m (@$machines) {
     next unless $m->{online};
+    {
+        my @ips = map { sort @{ $ip_for{$_} || [] } }
+                  grep { !$ap_mac{$_} } @{ $macs_of{$m->{id}} || [] };
+        push @mira_try, [ $m->{primary_name} // $ips[0], @ips ]
+            if @ips && !grep { $local_ip{$_} } @ips;
+    }
     my @ssh_ips;        # an entry per interface that answers on port 22
     my ($x_n, $vnc_n, $nm_n) = (0, 0, 0);
     for my $mac (@{ $macs_of{$m->{id}} || [] }) {
@@ -1590,7 +1607,93 @@ sub _apply_xpra_setting {
 sub _kind_label {
     my ($s) = @_;
     my $k = $s->{kind} // '';
-    return ($k eq 'vnc' && $s->{xpra_sock}) ? 'vnc+xpra' : $k;
+    $k = 'vnc+xpra' if $k eq 'vnc' && $s->{xpra_sock};
+    return $k unless $s->{mira};
+    return "$k+mira" if $s->{mira} eq 'net-mira';
+    return $k eq 'X' ? 'miracast' : "$k+miracast";
+}
+
+# --- Miracast receivers ---------------------------------------------------
+
+# What a `ps` command line has to do with net-mira: ('receiver') for one that
+# receives (not "net-mira advertise", which only announces another machine),
+# ('shows', SENDER) for the player it runs for a cast (its title says whose:
+# "net-mira: SENDER", then "-", its standard input), else ().
+sub _mira_ps {
+    my ($cmd) = @_;
+    if ($cmd =~ m{^(?:\S*/)?(?:mpv|vlc|mplayer)\s.*\bnet-mira: (.*\S)\s+-\s*$}) {
+        (my $who = $1) =~ tr/\t/ /;
+        return ('shows', $who);
+    }
+    return unless $cmd =~ m{^(?:(?:\S*/)?python[\d.]*\s+(?:-\S+\s+)*)?(?:\S*/)?net-mira(\s.*)?$};
+    return if ($1 // '') =~ /\s(?:advertise|-h|--help)(?:\s|$)/;
+    return ('receiver');
+}
+
+# Which of @$try ([name, address, ...]) listen on the Miracast port: a list
+# of [name, address].  All are asked at once, $wait seconds at most.  Nothing
+# is sent: a receiver sees a connection opened and closed.
+sub _miracast_open {
+    my ($try, $wait, $port) = @_;
+    my (%of, %found);
+    my $sel = IO::Select->new;
+    for my $t (@$try) {
+        my ($name, @ips) = @$t;
+        for my $ip (grep { defined && length } @ips) {
+            my $s = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $port // 7250,
+                                          Proto => 'tcp', Blocking => 0) or next;
+            $of{ fileno $s } = [ $name, $ip ];
+            $sel->add($s);
+        }
+    }
+    my $end = Time::HiRes::time() + $wait;
+    while ($sel->count) {
+        my $left = $end - Time::HiRes::time();
+        last if $left <= 0;
+        for my $s ($sel->can_write($left)) {
+            my $t = $of{ fileno $s };
+            $found{ $t->[0] } //= $t if $s->connected;
+            $sel->remove($s);
+            close $s;
+        }
+    }
+    return map { $found{$_} } sort keys %found;
+}
+
+# Put the receivers found into the sessions %$by ("HOST\t:N" => session):
+# net-mira on the display it runs on (known from show-x11's rows where that
+# could read its environment, else :0), and for a host with none, whatever
+# has the Miracast port as "miracast" on :0.
+#   $mira  [{ host, user, pid }, ...]      $rows  show-x11's rows
+#   $shows { host => { sender => 1 } }     $port  { host => address }
+sub _add_mira {
+    my ($by, $mira, $shows, $port, $rows) = @_;
+    my %disp = map { ("$_->[0]\t$_->[2]" => $_->[1]) } @$rows;
+    my %has;
+    my $add = sub {
+        my ($host, $disp, $user, $what) = @_;
+        my $s = $by->{"$host\t$disp"} //=
+            { host => $host, disp => $disp, user => $user, cmds => [],
+              procs => [], n => 0, kind => 'X' };
+        $s->{mira} = $what;
+        $has{$host} = 1;
+        return $s;
+    };
+    for my $m (@$mira) {
+        next if $has{ $m->{host} };
+        my $s = $add->($m->{host}, $disp{"$m->{host}\t$m->{pid}"} // ':0',
+                       $m->{user}, 'net-mira');
+        $s->{mira_shows} = [ sort keys %{ $shows->{ $m->{host} } // {} } ];
+    }
+    $add->($_, ':0', '', 'miracast') for grep { !$has{$_} } sort keys %$port;
+}
+
+# What a receiver's row says.
+sub _mira_text {
+    my ($s) = @_;
+    return '(may not be net-mira)' if $s->{mira} ne 'net-mira';
+    my @who = @{ $s->{mira_shows} // [] };
+    return @who ? '(showing ' . join(', ', @who) . ')' : '(nothing cast now)';
 }
 
 # --- parallel show-x11 probe ----------------------------------------------
@@ -1601,6 +1704,31 @@ _keys_ensure();
 
 my $sel = IO::Select->new;
 my %pid_for;
+# The Miracast ports, asked in a child of their own while the ssh probes run.
+{
+    my %have = map { ($_->[0] => 1) } @mira_try;
+    push @mira_try, map  { [ $_->{name}, $_->{ip} ] }
+                    grep { !$_->{local} && defined $_->{ip} && !$have{ $_->{name} } } @candidates;
+    if ($pick) {                    # (one host was picked: only that one)
+        my %c = map { ($_->{name} => 1) } @candidates;
+        @mira_try = grep { $c{ $_->[0] } } @mira_try;
+    }
+    my $pipe = IO::Pipe->new;
+    my $pid  = @mira_try ? fork : undef;
+    if (defined $pid && !$pid) {
+        $pipe->writer;
+        $pipe->autoflush(1);
+        $SIG{ALRM} = sub { POSIX::_exit(1) };
+        alarm($overall_to + 1);
+        print { $pipe } "__miraport__\t$_->[0]\t$_->[1]\n" for _miracast_open(\@mira_try, 2);
+        POSIX::_exit(0);
+    }
+    if ($pid) {
+        $pipe->reader;
+        $sel->add($pipe);
+        $pid_for{$pid} = $pipe;
+    }
+}
 for my $c (@candidates) {
     my $pipe = IO::Pipe->new;
     my $pid  = fork;
@@ -1693,6 +1821,11 @@ for my $c (@candidates) {
                 if ($in_psvnc) {
                     next unless $line =~ /^\s*(\S+)\s+(\d+)\s+(.*)/;
                     my ($ps_user, $ps_pid, $ps_cmd) = ($1, $2, $3);
+                    if (my ($what, $who) = _mira_ps($ps_cmd)) {
+                        print { $pipe } join("\t", "__mira__", $c->{name}, $what,
+                                             $who // "$ps_user $ps_pid"), "\n";
+                        next;
+                    }
                     # VNC server processes
                     if ($ps_cmd =~ /\b(?:Xvnc|x11vnc|Xtigervnc|Xtightvnc|tigervncserver|vino-server|krfb)\b/) {
                         my $disp_n;
@@ -1780,6 +1913,9 @@ my @psvnc;           # [{host, disp_n, port, user, xpra}, ...] (from ps VNC
                      # scan; xpra: an Xvnc started with -xpra)
 my @psxpra;          # [{host, disp_n, user}, ...] (from ps xpra scan)
 my %vnc_users;       # "$host\t$user" -> 1 (users running a VNC server)
+my @mira;            # [{host, user, pid}, ...] (net-mira receivers, from ps)
+my %mira_shows;      # $host -> { sender => 1 } (casts shown, from ps)
+my %mira_port;       # $host -> the address where TCP 7250 answered
 my %remote_id;       # candidate-name -> machine-id (from `show-x11 -id`)
 my %remote_host;     # candidate-name -> remote `hostname`
 my %answered;        # candidate-name -> 1: its probe printed something
@@ -1822,6 +1958,12 @@ while ($sel->count) {
                 $vnc_users{"$f[1]\t$f[4]"} = 1 if defined $f[4];
             } elsif ($line =~ /^__psxpra__\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
                 push @psxpra, { host => $1, disp_n => $2+0, user => $3 };
+            } elsif ($line =~ /^__mira__\t([^\t]*)\tshows\t(.*)$/) {
+                $mira_shows{$1}{$2} = 1;
+            } elsif ($line =~ /^__mira__\t([^\t]*)\treceiver\t(\S+) (\d+)$/) {
+                push @mira, { host => $1, user => $2, pid => $3 };
+            } elsif ($line =~ /^__miraport__\t([^\t]*)\t(.*)$/) {
+                $mira_port{$1} = $2;
             } else {
                 my @f = split /\t/, $line, 5;
                 push @rows, \@f if @f == 5;
@@ -1936,6 +2078,15 @@ for my $h (@extra_hosts) {
         }
         for my $v (@psxpra) {
             $v->{host} = $canonical{$v->{host}} // $v->{host};
+        }
+        $_->{host} = $canonical{$_->{host}} // $_->{host} for @mira;
+        for my $h (grep { exists $canonical{$_} && $canonical{$_} ne $_ } keys %mira_shows) {
+            my $w = delete $mira_shows{$h};
+            $mira_shows{ $canonical{$h} }{$_} = 1 for keys %$w;
+        }
+        for my $h (grep { exists $canonical{$_} && $canonical{$_} ne $_ } keys %mira_port) {
+            my $a = delete $mira_port{$h};
+            $mira_port{ $canonical{$h} } //= $a;
         }
         my %vu_relabelled;
         for my $key (keys %vnc_users) {
@@ -2149,6 +2300,7 @@ sub _fmt_cmd {
     return $out;
 }
 
+_add_mira(\%by_session, \@mira, \%mira_shows, \%mira_port, \@rows);
 my @sessions = values %by_session;
 
 # Stamp each session with an IP (looked up from candidates by name) and a
@@ -2156,7 +2308,7 @@ my @sessions = values %by_session;
 # they're presumed plain X (see kind heuristic above).
 for my $s (@sessions) {
     ($s->{disp_n})   = $s->{disp} =~ /^:(\d+)/;
-    $s->{ip}         = $ip_for_name{$s->{host}};
+    $s->{ip}         = $ip_for_name{$s->{host}} // $mira_port{$s->{host}};
     $s->{local}      = $local_for_name{$s->{host}} ? 1 : 0;
     $s->{_extra}     = 1 if $extra_for_name{$s->{host}};
     $s->{inner_disp} = $inner_disp_for_name{$s->{host}}
@@ -2201,7 +2353,7 @@ unless ($all || $any) {
     # down, after the .xpra-start pivot and --any merge have added their
     # sessions — otherwise those late additions leak past the limit.
     @sessions = grep {
-        $_->{kind} eq 'vnc' || $_->{_extra}
+        $_->{kind} eq 'vnc' || $_->{_extra} || $_->{mira}
         || (defined $_->{disp_n} && $_->{disp_n} >= 20)
     } @sessions;
 }
@@ -2275,7 +2427,7 @@ for my $host (keys %xs_for_host) {
     @sessions = grep {
         $_->{host} ne $host
         || (($_->{user} // '') ne $h_user)
-        || ($_->{kind} eq 'vnc' && !$new_disp{$_->{disp_n}})
+        || (($_->{kind} eq 'vnc' || $_->{mira}) && !$new_disp{$_->{disp_n}})
     } @sessions;
     push @sessions, @new;
 }
@@ -2463,7 +2615,8 @@ for my $s (@sessions) {
     if ($other_user) {
         $s->{_attach_as} = $s->{user};
     }
-    $s->{apps} = length $main           ? _fmt_cmd($main, 60)
+    $s->{apps} = $s->{mira}              ? _mira_text($s)
+               : length $main           ? _fmt_cmd($main, 60)
                : $s->{xpra_listed}      ? '(empty xpra)'
                : $s->{kind} eq 'vnc'    ? '(vnc)'
                : $other_user            ? '(login required)'
@@ -3052,6 +3205,11 @@ sub _add_host_probe {
                 if ($in_psvnc) {
                     if ($line =~ /^\s*(\S+)\s+(\d+)\s+(.*)/) {
                         my ($u, $pid, $cmd) = ($1, $2, $3);
+                        if (my ($what, $who) = _mira_ps($cmd)) {
+                            print { $wr } join("\t", "__mira__", $host, $what,
+                                               $who // "$u $pid"), "\n";
+                            next;
+                        }
                         if ($cmd =~ m{(?:Xtightvnc|Xvnc|x11vnc|Xtigervnc|krfb|vino-server|tigervncserver)\b}) {
                             my $dn;
                             $dn = $1 if $cmd =~ /\s:(\d+)\b/;
@@ -3084,6 +3242,8 @@ sub _add_host_probe {
             }
             close $oh;
         }
+        print { $wr } "__miraport__\t$_->[0]\t$_->[1]\n"
+            for _miracast_open([[ $host, $host_ip // $host ]], 2);
         POSIX::_exit(0);
     }
     close $wr;
@@ -3109,7 +3269,8 @@ sub _add_host_probe {
 }
 
 {
-    my (%ah_xpra, %ah_vnc, %ah_xs, %ah_disp, @ah_psvnc, @ah_psxpra, @ah_rows);
+    my (%ah_xpra, %ah_vnc, %ah_xs, %ah_disp, @ah_psvnc, @ah_psxpra, @ah_rows,
+        @ah_mira, %ah_shows, %ah_port);
 
     sub _parse_add_host_line {
         my ($host, $line) = @_;
@@ -3130,6 +3291,12 @@ sub _add_host_probe {
                 if length $f[2];
         } elsif ($line =~ /^__psxpra__\t([^\t]*)\t([^\t]*)\t([^\t]*)$/) {
             push @ah_psxpra, { host => $1, disp_n => $2+0, user => $3 };
+        } elsif ($line =~ /^__mira__\t([^\t]*)\tshows\t(.*)$/) {
+            $ah_shows{$1}{$2} = 1;
+        } elsif ($line =~ /^__mira__\t([^\t]*)\treceiver\t(\S+) (\d+)$/) {
+            push @ah_mira, { host => $1, user => $2, pid => $3 };
+        } elsif ($line =~ /^__miraport__\t([^\t]*)\t(.*)$/) {
+            $ah_port{$1} = $2;
         } elsif ($line =~ /^__id__\t/) {
             # ignore machine-id for add-host
         } else {
@@ -3226,6 +3393,7 @@ sub _add_host_probe {
             next if $cmd =~ m{^(?:\S*/)?(?:Xvnc|Xtightvnc|x11vnc|Xvfb|Xorg|Xtigervnc|krfb|vino-server|tigervncserver)\b};
             push @{ $s->{cmds} }, $cmd;
         }
+        _add_mira(\%by_sess, \@ah_mira, \%ah_shows, \%ah_port, \@ah_rows);
         my @new = values %by_sess;
         for my $s (@new) {
             ($s->{disp_n}) = $s->{disp} =~ /^:(\d+)/;
@@ -3266,7 +3434,8 @@ sub _add_host_probe {
                       ? $host_user : undef);
             if (defined $hu && length $hu) { $s->{_attach_as} = $hu }
             else                           { _owner_login($s) }
-            $s->{apps} = length $main        ? _fmt_cmd($main, 60)
+            $s->{apps} = $s->{mira}           ? _mira_text($s)
+                       : length $main        ? _fmt_cmd($main, 60)
                        : $s->{xpra_listed}   ? '(empty xpra)'
                        : $s->{kind} eq 'vnc' ? '(vnc)'
                        : $other              ? '(login required)'
@@ -3293,6 +3462,7 @@ sub _add_host_probe {
         # Reset accumulators
         %ah_xpra = (); %ah_vnc = (); %ah_xs = (); %ah_disp = ();
         @ah_psvnc = (); @ah_psxpra = (); @ah_rows = ();
+        @ah_mira = (); %ah_shows = (); %ah_port = ();
     }
 }
 
