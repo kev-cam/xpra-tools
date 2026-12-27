@@ -29,7 +29,8 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _machine_ip _host_xpra_forced _apply_xpra_setting
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
               _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text
-              _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text);
+              _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text
+              _project_things);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -936,6 +937,27 @@ for my $c (
     check('_add_mira: the rows', join(' ', map { s/\t//r } sort keys %by), 'den:0 tv:3 win:0');
     check('_add_mira: kinds', join(' ', map { _kind_label($by{$_}) } sort keys %by), 'X+mira vnc+mira miracast');
     check('_add_mira: user', $by{"den\t:0"}{user}, 'vpn');
+    check('_add_mira: where the port answered', $by{"tv\t:3"}{mira_ip}, '10.0.0.1');
+    my ($d, $a) = _row_actions($by{"win\t:0"});
+    check('Project: first on a receiver\'s row', $d->[0], 'Project');
+    check('Project: its default', _remembered_action($by{"win\t:0"}, $d), 'Project');
+    check('Project: while it holds something', join(',', @$a[0 .. 3]), 'Disconnect,Force kill,KILL,Project');
+    ($d) = _row_actions($by{"tv\t:3"});
+    check('Project: a VNC desktop\'s second', join(',', @$d[0, 1]), 'Attach,Project');
+    check('Project: its default stays Attach', _remembered_action($by{"tv\t:3"}, $d), 'Attach');
+    ($d) = _row_actions({ kind => 'X' });
+    check('Project: receivers only', (grep { $_ eq 'Project' } @$d) ? 1 : 0, 0);
+    local $ENV{USER} = 'me';
+    my @s = ({ local => 1, disp => ':1', disp_n => 1, user => 'me', apps => 'us' },
+             { local => 1, disp => ':20', disp_n => 20, user => 'me', apps => 'gimp' },
+             { local => 1, disp => ':21', disp_n => 21, user => 'you', apps => 'vi' },
+             { local => 0, disp => ':22', disp_n => 22, user => 'me', apps => 'xterm' });
+    my $say = sub { join(' / ', map { $_ ? join('|', @$_) : '--' } _project_things(@_)) };
+    check('_project_things', $say->("screen\tWhole screen (800x600)\nwindow:0x5\t" . 'x' x 70 . "\n", ':1.0', \@s),
+          'Whole screen (800x600)|screen|--display|:1.0 / -- / ' . 'x' x 57 . '...|window:0x5|--display|:1.0'
+          . ' / -- / Session :20  gimp|screen|--display|:20');
+    check('_project_things: Windows', $say->("screen\tThis PC's screen\n", '', []), "This PC's screen|screen");
+    check('_project_things: nothing', $say->('', ':1', []), '');
     check('_mira_text: showing', _mira_text($by{"tv\t:3"}), '(showing A pc, B pc)');
     check('_mira_text: idle', _mira_text($by{"den\t:0"}), '(nothing cast now)');
     check('_mira_text: another', _mira_text($by{"win\t:0"}), '(may not be net-mira)');

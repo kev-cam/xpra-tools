@@ -21,6 +21,8 @@
 # where net-mira (net-mgr's Miracast receiver) runs on the display, with
 # who is casting to it; "miracast" where something listens on the Miracast
 # port and find-xpra could not log in to see it is net-mira, or it is not.
+# "Project" in its menu lists what can be shown there from here: this
+# screen, a window of it, the other sessions here (net-mira project).
 
 use strict;
 use warnings;
@@ -708,6 +710,8 @@ usage: find-xpra [options]
   -h, --help            this message
 environment:
   XPRA, XPRA_VIEW       the xpra and xpra-view to run (default: on PATH)
+  NET_MIRA              the net-mira that Project runs (default: on PATH,
+                        else ~/.local/bin/net-mira)
 EOF
 
 sub probe_net_mgr {
@@ -1676,6 +1680,7 @@ sub _add_mira {
             { host => $host, disp => $disp, user => $user, cmds => [],
               procs => [], n => 0, kind => 'X' };
         $s->{mira} = $what;
+        $s->{mira_ip} = $port->{$host};      # (where its port answered)
         $has{$host} = 1;
         return $s;
     };
@@ -1686,6 +1691,40 @@ sub _add_mira {
         $s->{mira_shows} = [ sort keys %{ $shows->{ $m->{host} } // {} } ];
     }
     $add->($_, ':0', '', 'miracast') for grep { !$has{$_} } sort keys %$port;
+}
+
+# net-mira here, which projects: $NET_MIRA, on PATH, or ~/.local/bin's.
+sub _net_mira_bin {
+    return $ENV{NET_MIRA} if defined $ENV{NET_MIRA} && length $ENV{NET_MIRA};
+    my ($bin) = grep { -f $_ && -x _ } map { "$_/net-mira" }
+                split(/:/, $ENV{PATH} // ''), ($ENV{HOME} // '') . '/.local/bin';
+    return $bin;
+}
+
+# What can be projected from here: a list of [label, net-mira's arguments],
+# undef for a separator.  $list is what "net-mira sources" printed (ID, tab,
+# label), of $display; then the other displays of this user here.
+sub _project_things {
+    my ($list, $display, $sessions) = @_;
+    my @on = length($display // '') ? ('--display', $display) : ();
+    my (@whole, @windows, @others);
+    for (split /\n/, $list) {
+        my ($id, $label) = split /\t/, $_, 2;
+        next unless defined $label;
+        $label = substr($label, 0, 57) . '...' if length $label > 60;
+        push @{ $id =~ /^window:/ ? \@windows : \@whole }, [ $label, $id, @on ];
+    }
+    my ($here) = ($display // '') =~ /:(\d+)/;
+    for my $s (@$sessions) {
+        next unless $s->{local} && defined $s->{disp_n} && ($s->{user} // '') eq ($ENV{USER} // '');
+        next if defined $here ? $s->{disp_n} == $here : $s->{disp_n} == 0;
+        push @others, [ "Session $s->{disp}  $s->{apps}", 'screen', '--display', $s->{disp} ];
+    }
+    my @all = @whole;
+    for my $part (\@windows, \@others) {
+        push @all, (@all ? undef : ()), @$part if @$part;
+    }
+    return @all;
 }
 
 # What a receiver's row says.
@@ -3771,7 +3810,8 @@ sub _render_row {
     _apply_xpra_setting($s);       # (the host's Xpra setting may be new)
     return 0 unless _row_visible($s);
     my @info;
-    push @info, _kind_label($s) if defined $s->{kind} && $s->{kind} ne 'xpra';
+    push @info, _kind_label($s)
+        if $s->{mira} || (defined $s->{kind} && $s->{kind} ne 'xpra');
     if (defined $s->{apps} && $s->{apps} ne '(root display)'
         && $s->{apps} ne '(daemons only)') {
         push @info, $s->{apps};
@@ -3817,7 +3857,7 @@ sub _render_row {
     my $default_action = sub {
         return $sess->{pid} ? $attached_default : $detached_default;
     };
-    my ($action_mb, $action_menu);
+    my ($action_mb, $action_menu, $project_menu);
     # (Also called later through $sess->{_set_actions}: by the reap timer,
     # by _row_start when a dialog starts something, ...  If the row has
     # been drawn again since, or hidden, this drawing's menu is gone, and
@@ -3846,7 +3886,9 @@ sub _render_row {
                 next;
             }
             my $val = $o;
-            if (my $cb = $immediate{$val}) {
+            if ($o eq 'Project') {
+                $action_menu->add('cascade', -label => $o, -menu => $project_menu);
+            } elsif (my $cb = $immediate{$val}) {
                 $action_menu->add('command', -label => $o,
                     -command => $cb);
             } else {
@@ -3869,6 +3911,9 @@ sub _render_row {
         -width        => 21,
     );
     $action_menu = $action_mb->Menu(-tearoff => 0);
+    # (Its entries are looked up each time it opens.)
+    $project_menu = $action_menu->Menu(-tearoff => 0);
+    $project_menu->configure(-postcommand => sub { _fill_project_menu($sess, $project_menu) });
     $action_mb->configure(-menu => $action_menu);
     if ($sess->{pid}) {
         $set_actions->(\@ACTIONS_ATTACHED, $attached_default);
@@ -3880,6 +3925,14 @@ sub _render_row {
     my $go_btn = $rows_f->Button(-text => "\x{25B6}",
         -command => sub {
             my $picked = $action;
+            if ($picked eq 'Project') {        # the same menu, under the row
+                my $m = $sess->{_project_popup};
+                $m = $sess->{_project_popup} = $action_mb->Menu(-tearoff => 0)
+                    unless Tk::Exists($m);
+                _fill_project_menu($sess, $m);
+                $m->Post($action_mb->rootx, $action_mb->rooty + $action_mb->height);
+                return;
+            }
             if ($picked eq 'Secure VNC') {
                 _keys_ensure() unless $sess->{local};
                 _row_start($sess, $picked, 'Secure VNC', undef,
@@ -4084,6 +4137,40 @@ sub _render_row {
     $r++;
 }
 
+# Fill a Project menu of row $sess with what can be projected now.  One
+# chosen starts at once; the row holds it, and Disconnect stops it.
+sub _fill_project_menu {
+    my ($sess, $menu) = @_;
+    $menu->delete(0, 'end');
+    my $bin = _net_mira_bin();
+    unless (defined $bin) {
+        $menu->add('command', -label => 'net-mira is not installed here', -state => 'disabled');
+        return;
+    }
+    # (Cygwin's net-mira projects the Windows desktop: no X display then.)
+    my $display = $^O eq 'cygwin' ? '' : $ENV{DISPLAY};
+    my $list = '';
+    if (open my $h, '-|', $bin, 'sources', (length $display ? ('--display', $display) : ())) {
+        binmode $h, ':encoding(UTF-8)';
+        local $/;
+        $list = <$h> // '';
+        close $h;
+    }
+    my @things = _project_things($list, $display, \@sessions);
+    unless (@things) {
+        $menu->add('command', -label => 'nothing here can be projected', -state => 'disabled');
+        return;
+    }
+    my $to = $sess->{mira_ip} // $sess->{ip} // '127.0.0.1';
+    for my $t (@things) {
+        if (!$t) { $menu->add('separator'); next }
+        my ($label, @args) = @$t;
+        $menu->add('command', -label => $label, -command => sub {
+            _row_start($sess, 'Project', 'Project', undef, $bin, 'project', $to, @args);
+        });
+    }
+}
+
 # The actions of session row $s's menu: (\@detached, \@attached,
 # $attached_default), what it offers while it holds nothing and while it
 # holds a viewer.
@@ -4123,6 +4210,12 @@ sub _row_actions {
         splice @det, 1, 0, 'Xpra attach';
         my ($k) = grep { $att[$_] eq 'KILL' } 0 .. $#att;
         splice @att, (defined $k ? $k + 1 : 0), 0, 'Relay apps...';
+    }
+    # A Miracast receiver: Project, a menu of things to show there.
+    if ($s->{mira}) {
+        splice @det, ($kind eq 'X' ? 0 : 1), 0, 'Project';
+        my ($k) = grep { $att[$_] eq 'KILL' } 0 .. $#att;
+        splice @att, (defined $k ? $k + 1 : 0), 0, 'Project';
     }
     # remmina hosts every connection in ONE shared client process/window, so a
     # Disconnect (kill of the attach + its group) would tear down everyone's
@@ -6456,7 +6549,8 @@ sub _last_action_key {
 # it, else Attach (Secure VNC on a plain X display).
 sub _remembered_action {
     my ($s, $actions) = @_;
-    my $fallback = ($s->{kind} // '') eq 'X' ? 'Secure VNC' : 'Attach';
+    my $fallback = ($s->{kind} // '') ne 'X' ? 'Attach'
+                 : $s->{mira} ? 'Project' : 'Secure VNC';
     my $last = $SETTINGS->{_last_action}
              ? $SETTINGS->{_last_action}{ _last_action_key($s) } : undef;
     return (defined $last && grep { $_ eq $last } @$actions) ? $last : $fallback;
