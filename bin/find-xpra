@@ -2464,7 +2464,9 @@ for my $h (keys %xs_for_host) {
 # then mark _xs_running based on whether a process matching the
 # expected command is observed on that display.  Sessions detected on
 # the host but absent from .xpra-start are dropped — the start file is
-# the source of truth when present.
+# the source of truth when present — but for VNC desktops, Miracast and
+# the displays pinned by hand (Add/Edit host's Display): clevo-lx's :0, for
+# X11-VNC, beside the xpra sessions its file lists.
 for my $host (keys %xs_for_host) {
     my @entries = @{ $xs_for_host{$host} };
     next unless @entries;
@@ -2508,10 +2510,13 @@ for my $host (keys %xs_for_host) {
         push @new, $s;
     }
     my %new_disp = map { $_->{disp_n} => 1 } @new;
+    my %pinned = map { $_->{disp} => 1 } map { @{ $_->{_pins} || [] } }
+                 grep { _name_for($_) eq $host } @candidates;
     @sessions = grep {
         $_->{host} ne $host
         || (($_->{user} // '') ne $h_user)
-        || (($_->{kind} eq 'vnc' || $_->{mira}) && !$new_disp{$_->{disp_n}})
+        || (($_->{kind} eq 'vnc' || $_->{mira} || $pinned{$_->{disp_n}})
+            && !$new_disp{$_->{disp_n}})
     } @sessions;
     push @sessions, @new;
 }
