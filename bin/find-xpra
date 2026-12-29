@@ -839,6 +839,38 @@ sub _machine_ip {
     return (_pick_ssh_ip($ssh_ips, $nets), 0);
 }
 
+# net-mgr also lists addresses nobody has any more (vpn-host's cable, long
+# unplugged, on the same subnet as its WiFi), and _pick_ssh_ip may choose
+# one.  So each host that has several ({_ssh_ips}, best first) is asked for
+# at all of them, on its ssh port, all at once: the best that answers
+# becomes its {ip}.  Where none answers (or there is no NetMgr::Reach to
+# ask with), the choice made stands.  $probe is for the tests.
+sub _use_answering_ips {
+    my ($cands, $probe) = @_;
+    $probe //= sub {
+        require NetMgr::Reach;
+        return NetMgr::Reach::probe($_[0], all => 1, timeout_ms => 1500,
+                                    max_parallel => 64);
+    };
+    my (@targets, @of);
+    for my $c (@$cands) {
+        my $ips = delete $c->{_ssh_ips} or next;
+        next if $c->{local} || @$ips < 2;
+        my $port = _host_ssh_port($c->{name}, $c->{ip}) // 22;
+        my $rank = 0;
+        my @t = map { { ip => $_, port => $port, rank => ++$rank } } @$ips;
+        push @targets, @t;
+        push @of, [ $c, \@t ];
+    }
+    return unless @targets;
+    my $res = eval { $probe->(\@targets) } or return;
+    for (@of) {
+        my ($c, $t) = @$_;
+        my ($open) = grep { ($res->{"$_->{ip}:$_->{port}"}{state} // '') eq 'open' } @$t;
+        $c->{ip} = $open->{ip} if $open;
+    }
+}
+
 sub _default_src_ip {
     # The IP we'd use to reach the outside world.  On Linux, ask `ip
     # route get`.  Otherwise, fall back to the first non-loopback IPv4
@@ -965,6 +997,7 @@ for my $m (@$machines) {
             if @ips && !grep { $local_ip{$_} } @ips;
     }
     my @ssh_ips;        # an entry per interface that answers on port 22
+    my @other_ips;      # the other interfaces' addresses
     my ($x_n, $vnc_n, $nm_n) = (0, 0, 0);
     for my $mac (@{ $macs_of{$m->{id}} || [] }) {
         for my $p (@{ $svc_for{$mac} || [] }) {
@@ -973,15 +1006,27 @@ for my $m (@$machines) {
             $nm_n++  if $p == 7531;
         }
         next if $ap_mac{$mac};
-        next unless $ssh_mac{$mac};
+        unless ($ssh_mac{$mac}) {
+            push @other_ips, sort @{ $ip_for{$mac} || [] };
+            next;
+        }
         push @ssh_ips, [ sort @{ $ip_for{$mac} || [] } ];
     }
     my ($best_ip, $is_local) = _machine_ip(\@ssh_ips, \%local_ip, $local_nets);
     next unless defined $best_ip;
+    # (_ssh_ips, for _use_answering_ips: the choice, then the others on our
+    # networks, then the rest; those net-mgr has not seen answer on port 22
+    # too, after the ones it has: vpn-host's WiFi, seen only on its cable)
+    my %seen = ($best_ip => 1);
+    my @rest = grep { !$seen{$_}++ } (map { @$_ } @ssh_ips), @other_ips;
     push @candidates, { name => $m->{primary_name} // $best_ip, ip => $best_ip,
                         local => $is_local,
+                        _ssh_ips => [ $best_ip,
+                                      (grep {  _on_local_net($_, $local_nets) } @rest),
+                                      (grep { !_on_local_net($_, $local_nets) } @rest) ],
                         x => $x_n, vnc => $vnc_n, nm => $nm_n };
 }
+_use_answering_ips(\@candidates);
 # The net-mgr host itself isn't in its own inventory — add it explicitly,
 # unless it's loopback (covered by the localhost probe; adding 127.0.0.1
 # would either duplicate it or, with --no-local, ssh-probe ourselves
