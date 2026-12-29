@@ -5377,13 +5377,27 @@ sub _vnc_attach_cmd {
     my @tgt  = ssh_target(_sess_target($s));
     my @sopts = ssh_opts(interactive => 1);
     my $local_port = _free_port(15900 + $disp_n);
-    my $ssh_str = join(' ', map { /[\s'"]/ ? "'$_'" : $_ }
-                       ('ssh', @sopts, @tgt,
+    # The viewer starts once ssh says the tunnel is up: LocalCommand runs
+    # after login, with the forward already listening.  (Not found out by
+    # connecting to the port: that reaches the VNC server, and an x11vnc
+    # without -forever exits when its first client leaves.)  No time limit,
+    # as ssh may be asking for a password; if ssh ends first, so do we, with
+    # its status.  -S none: a shared connection's forward would outlive us.
+    my $ssh_str = 'ssh -S none -o ExitOnForwardFailure=yes'
+                . ' -o PermitLocalCommand=yes'
+                . ' -o "LocalCommand=touch $VNC_D/up" '
+                . join(' ', map { /[\s'"]/ ? "'$_'" : $_ }
+                       (@sopts, @tgt,
                         '-L', "$local_port:localhost:$port", '-N'));
     $env_sh //= '';
     $env_sh = "NET_VNC_VIEWER=$viewer $env_sh" if defined $viewer;
-    my $script = "trap 'kill 0' TERM; "
-               . "$ssh_str & VNC_SSH=\$!; sleep 1; "
+    my $script = 'VNC_D=$(mktemp -d /tmp/find-xpra-vnc-XXXXXX) || exit 1; '
+               . q{trap 'rm -rf "$VNC_D"' EXIT; }
+               . q{trap 'rm -rf "$VNC_D"; trap - TERM; kill 0' TERM; }
+               . "$ssh_str & VNC_SSH=\$!; "
+               . 'while [ ! -e "$VNC_D/up" ]; do '
+               . 'kill -0 $VNC_SSH 2>/dev/null || { wait $VNC_SSH; exit; }; '
+               . 'sleep 0.1; done; '
                . "${env_sh}net-vnc localhost::$local_port; "
                . "kill \$VNC_SSH 2>/dev/null";
     return ('bash', '-c', $script);
