@@ -2925,7 +2925,7 @@ sub _pack_host_form_fields {
     my @spec = (
         [ name       => 'Hostname:' ],
         [ ip         => 'IP (optional if hostname resolves):' ],
-        [ user       => 'User (optional):' ],
+        [ user       => 'SSH user (optional):' ],
         [ disp       => 'Display (optional, e.g. 0, 2):' ],
         [ inner_disp => 'Inner X display (DISPLAY inside the host, e.g. 0):' ],
         [ ssh_port   => 'SSH port (optional, default 22):' ],
@@ -2936,6 +2936,12 @@ sub _pack_host_form_fields {
         $parent->Label(-text => $label)->pack(-padx => 8, -pady => [6,2]);
         $entries{$key} = $parent->Entry(-textvariable => \$vals{$key}, -width => 30);
         $entries{$key}->pack(-padx => 8);
+        if ($key eq 'user') {
+            $parent->Label(-text => "(for the Display below only; with no Display,\n"
+                                  . 'for the whole host)',
+                           -foreground => '#666666')
+                ->pack(-padx => 8);
+        }
         if ($key eq 'inner_disp') {
             # Inner X display = the DISPLAY value that exists INSIDE this host's
             # OS, which can differ from the externally-discovered VNC slot.
@@ -2991,6 +2997,21 @@ sub _pack_host_form_fields {
     return { entries => \%entries, collect => $collect, fill => $fill };
 }
 
+# The Settings SSH user that would be used instead of the one typed into
+# the Add/Edit-host form ($v: its fields as collected), or undef: Settings
+# beats an entry's user unless the entry is for one display
+# (_host_login_user).
+sub _settings_user_over {
+    my ($v) = @_;
+    return undef if !defined $v->{user} || defined $v->{disp};
+    for my $k (grep { defined } $v->{name} // $v->{ip}, $v->{ip}) {
+        my $u = ref $SETTINGS->{$k} eq 'HASH' ? $SETTINGS->{$k}{ssh_user} : undef;
+        next unless defined $u && length $u;
+        return $u eq $v->{user} ? undef : $u;
+    }
+    return undef;
+}
+
 sub _ask_host {
     my ($parent, $defaults) = @_;
     $defaults //= {};
@@ -3026,6 +3047,21 @@ sub _ask_host {
     my $err_lbl = $dlg->Label(-textvariable => \$err_msg,
                               -foreground => '#c00000');
     $err_lbl->pack(-padx => 8, -pady => [4,0]);
+    # Said as it is typed, pasted or loaded, hence the timer (which goes
+    # with the dialog).  A warning only: OK still saves.
+    my $user_warn = '';
+    $dlg->Label(-textvariable => \$user_warn, -foreground => '#a05000',
+                -justify => 'left', -wraplength => 320)->pack(-padx => 8);
+    my $check_user = sub {
+        my $u = _settings_user_over($fields->{collect}->());
+        my $w = defined $u
+            ? "Settings has SSH user '$u' for this host, which will be used "
+            . 'instead. Fill in Display, or clear the user in Settings.'
+            : '';
+        $user_warn = $w if $w ne $user_warn;
+    };
+    $check_user->();
+    $dlg->repeat(300, $check_user);
     my ($ok, $result);
     my $validate = sub {
         my $v = $fields->{collect}->();
@@ -4783,9 +4819,14 @@ sub _show_settings {
         ->pack(-anchor => 'w', -padx => 30);
 
     # SSH user override — used as the login for attach / VNC / SSH actions.
-    $body->Label(-text => "SSH user for $host (blank = default):",
+    $body->Label(-text => "SSH user for all displays of $host:",
                  -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 6]);
+        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 2]);
+    $body->Label(-text => "A user given for one display in Edit wins over this.\n"
+                        . "Blank = the user in Edit, else ssh config's or the\n"
+                        . "desktop's owner.",
+                 -justify => 'left', -foreground => '#666666')
+        ->pack(-anchor => 'w', -padx => 12, -pady => [0, 6]);
     my $host_ssh_user = $SETTINGS->{$host}{ssh_user} // '';
     $body->Entry(-textvariable => \$host_ssh_user, -width => 20)
         ->pack(-anchor => 'w', -padx => 30);
