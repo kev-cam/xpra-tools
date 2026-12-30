@@ -81,7 +81,7 @@ my $max_disp = $SETTINGS->{_max_disp} // $MAX_DISP_DEFAULT;
 $max_disp = undef if defined $max_disp && $max_disp == 0;   # 0 => unlimited
 
 # "Show hidden" view toggle: when off (default) sessions whose host is
-# marked Hide (per-host Settings; local :0 hidden by default) are kept out
+# marked Hide (in Edit; local :0 hidden by default) are kept out
 # of the list to reduce clutter.  When on, those hidden sessions are
 # revealed too.  Toggled by a header button; not persisted (per-session).
 my $show_hidden = 0;
@@ -446,7 +446,7 @@ sub ssh_target {
     } else {
         $host = $ip // $name;
     }
-    # Per-host SSH port override (from Settings dialog → ~/.config/find-xpra)
+    # Per-host SSH port override (from Edit → ~/.config/find-xpra)
     # — needed to reach VMs behind a forwarded host port (Hyper-V, VirtualBox).
     my $port = $c->{ssh_port} // _host_ssh_port($name, $ip);
     push @args, '-p', $port if defined $port && $port =~ /^\d+$/ && $port != 22;
@@ -455,7 +455,7 @@ sub ssh_target {
     return (@args, $login);
 }
 
-# The ssh port of a host, when not 22: its Settings (by name, then IP), else
+# The ssh port of a host, when not 22: its own (by name, then IP), else
 # its host file's.  undef for 22.
 sub _host_ssh_port {
     my ($name, $ip) = @_;
@@ -506,7 +506,7 @@ sub _extra_entry_for {
 
 # Resolve an explicit SSH login user for display $dn of a host: a user
 # typed into the Add/Edit-host dialog for that very display first, then
-# the Settings-dialog override ($SETTINGS->{HOST}{ssh_user}), then a user
+# the one for all the host's displays ($SETTINGS->{HOST}{ssh_user}), then a user
 # typed in for the host as a whole (_extra_entry_for).  Returns undef
 # when none is set, so callers fall back to the display's owner,
 # ssh_config / $ssh_user.  This is the login used for attach / VNC / SSH
@@ -1122,7 +1122,7 @@ if (defined $user && $user ne ($ENV{USER} // '')) {
 unless (defined $ssh_user) {
     for my $c (@candidates) {
         next if $c->{local};
-        # A user set for the host by hand (Settings, or typed into Add/Edit
+        # A user set for the host by hand (typed into Add/Edit
         # host: the whole host's entry, else its first display's) is who
         # probes it; ssh_config's only when there is none.
         $c->{ssh_user} = _host_login_user($c->{name}, $c->{ip})
@@ -1606,7 +1606,7 @@ sub _fail {
     exit 1;
 }
 
-# Whether the user has said, in Add/Edit host or the host's Settings, that
+# Whether the user has said, in Add/Edit host, that
 # the VNC desktops of host $host (or $ip) serve Xpra clients too (TightVNC's
 # Xvnc -xpra): for when the probe cannot tell (it cannot log in, or the Xvnc
 # was started with -xprasocket, or by a wrapper ps does not show as such).
@@ -2711,8 +2711,8 @@ for my $s (@sessions) {
                : $other_user            ? '(login required)'
                :                          '(daemons only)';
 }
-# Apply per-host SSH user overrides (Settings dialog, or a user typed
-# into the Add/Edit-host dialog) so attach / VNC / SSH actions log in as
+# Apply per-host SSH user overrides (a user typed into the Add/Edit-host
+# dialog, for the display or the whole host) so attach / VNC / SSH actions log in as
 # that user, not just the discovery probe.
 for my $s (@sessions) {
     my $u = _host_login_user($s->{host}, $s->{ip}, $s->{disp_n});
@@ -2905,11 +2905,9 @@ my ($mw, $rows_f, $_update_scroll);
 # inner_disp coerced to integers; keys with empty values are omitted.
 # Optional %opts:
 #   skip => { name=>1, ip=>1, ... }   omit the row entirely (entries{$k} absent)
-# Both _ask_host (Add/Edit Host) and _show_settings (per-host Settings) embed
-# this so a new identity field lands in ONE place. ssh_user is intentionally
-# part of the identity subset (writes to _extra_hosts entry's `user`); the
-# operational override $SETTINGS->{$host}{ssh_user} stays in _show_settings as
-# a higher-priority field — _host_login_user's precedence is unaffected.
+# These are _extra_hosts fields, `user` included; the user for all the host's
+# displays ($SETTINGS->{$host}{ssh_user}) is in _pack_host_prefs, and which
+# of the two is used is up to _host_login_user.
 sub _pack_host_form_fields {
     my ($parent, $defaults, %opts) = @_;
     $defaults //= {};
@@ -3002,13 +3000,17 @@ sub _pack_host_form_fields {
     return { entries => \%entries, collect => $collect, fill => $fill };
 }
 
-# The Settings SSH user that would be used instead of the one typed into
-# the Add/Edit-host form ($v: its fields as collected), or undef: Settings
-# beats an entry's user unless the entry is for one display
-# (_host_login_user).
-sub _settings_user_over {
-    my ($v) = @_;
+# The host's SSH user for all displays that would be used instead of the one
+# typed into the Add/Edit-host form ($v: its fields as collected), or undef:
+# it beats an entry's user unless the entry is for one display
+# (_host_login_user).  $now: that user as typed in the same dialog (Edit).
+sub _host_user_over {
+    my ($v, $now) = @_;
     return undef if !defined $v->{user} || defined $v->{disp};
+    if (defined $now) {
+        $now =~ s/^\s+|\s+$//g;
+        return length $now && $now ne $v->{user} ? $now : undef;
+    }
     for my $k (grep { defined } $v->{name} // $v->{ip}, $v->{ip}) {
         my $u = ref $SETTINGS->{$k} eq 'HASH' ? $SETTINGS->{$k}{ssh_user} : undef;
         next unless defined $u && length $u;
@@ -3017,8 +3019,13 @@ sub _settings_user_over {
     return undef;
 }
 
+# Add host, or with $sess a row's Edit: that has two halves, how this
+# display is reached (what Add asks) and the host's own settings
+# (_pack_host_prefs).  Returns the fields (_pack_host_form_fields), and for
+# an Edit also _same (the first half was not touched) and _prefs (the
+# second half, for the caller to save); undef when cancelled.
 sub _ask_host {
-    my ($parent, $defaults) = @_;
+    my ($parent, $defaults, $sess) = @_;
     $defaults //= {};
     my $title = defined $defaults->{name} ? 'Edit host' : 'Add host';
     my $dlg = _toplevel($parent, -title => $title);
@@ -3046,8 +3053,21 @@ sub _ask_host {
     })->pack(-side => 'left');
     $lf->Label(-text => 'an Xpra session file, or KEY=VALUE lines',
                -foreground => '#666666')->pack(-side => 'left', -padx => 6);
-    $fields = _pack_host_form_fields($dlg, $defaults);
+    my ($form, $prefs) = ($dlg);
+    if ($sess) {
+        my $halves = $dlg->Frame->pack(-fill => 'x', -padx => 8, -pady => [8, 0]);
+        $form = $halves->Labelframe(-text => 'This display')
+                       ->pack(-side => 'left', -fill => 'y', -anchor => 'n');
+        my $right = $halves->Labelframe(-text => "All displays of $sess->{host}")
+                           ->pack(-side => 'left', -fill => 'y', -anchor => 'n',
+                                  -padx => [8, 0]);
+        $prefs = _pack_host_prefs($right, $sess);
+    }
+    $fields = _pack_host_form_fields($form, $defaults);
+    $prefs->{hide_box}->($form) if $prefs;
     my $e = $fields->{entries};
+    my $key = sub { my $v = $_[0]; join "\0", map { "$_=$v->{$_}" } sort keys %$v };
+    my $was = $key->($fields->{collect}->());
     $e->{name}->focus;
     my $err_lbl = $dlg->Label(-textvariable => \$err_msg,
                               -foreground => '#c00000');
@@ -3058,11 +3078,12 @@ sub _ask_host {
     $dlg->Label(-textvariable => \$user_warn, -foreground => '#a05000',
                 -justify => 'left', -wraplength => 320)->pack(-padx => 8);
     my $check_user = sub {
-        my $u = _settings_user_over($fields->{collect}->());
-        my $w = defined $u
-            ? "Settings has SSH user '$u' for this host, which will be used "
-            . 'instead. Fill in Display, or clear the user in Settings.'
-            : '';
+        my $u = _host_user_over($fields->{collect}->(),
+                                $prefs ? ${ $prefs->{ssh_user} } : undef);
+        my $w = !defined $u ? ''
+            : "This host has SSH user '$u' for all its displays, which will be "
+            . 'used instead. Fill in Display, or clear that user'
+            . ($prefs ? '.' : " in one of its rows' Edit.");
         $user_warn = $w if $w ne $user_warn;
     };
     $check_user->();
@@ -3070,6 +3091,11 @@ sub _ask_host {
     my ($ok, $result);
     my $validate = sub {
         my $v = $fields->{collect}->();
+        my $same = $key->($v) eq $was;
+        if ($prefs && defined(my $bad = $prefs->{error}->())) {
+            $err_msg = $bad;
+            return;
+        }
         if (defined $v->{ip}) {
             # (an IPv4 address, or a host name: what a host file gives)
             my $ok_ip = $v->{ip} =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/
@@ -3098,6 +3124,7 @@ sub _ask_host {
         # Either-or defaulting: if only one of name/ip is set, mirror it.
         $v->{name} //= $v->{ip};
         $v->{ip}   //= $v->{name};
+        @$v{qw(_same _prefs)} = ($same, $prefs) if $prefs;
         $result = $v;
         $ok = 1;
         $dlg->destroy;
@@ -3129,7 +3156,7 @@ sub _drop_session_ui {
 
 # Soft-hide a single session row (host+display) — the "Hide" action.
 # Reversible: the row is suppressed now and stays out of the normal list,
-# but the ↕ "show hidden" toggle reveals it and Settings → Hide un-ticks
+# but the ↕ "show hidden" toggle reveals it and Edit → Hide un-ticks
 # it.  This is the recoverable counterpart to the permanent Remove below.
 sub _hide_session {
     my ($sess) = @_;
@@ -3188,6 +3215,10 @@ sub _remove_session {
     _rerender_rows() if defined &_rerender_rows;
 }
 
+# The Edit action.  Changing how the display is reached saves an entry for
+# it (which keeps a discovered row in the list) and probes the host again,
+# and so does OK with nothing changed.  Changing only the host's settings
+# does neither.
 sub _edit_extra_host {
     my ($sess) = @_;
     my $old_host = $sess->{host};
@@ -3209,8 +3240,19 @@ sub _edit_extra_host {
             ? (inner_disp => $sess->{inner_disp}) : ()),
     };
     $cur->{ssh_port} //= _host_ssh_port($old_host, $old_ip);
-    my $h = _ask_host($mw, $cur);
+    my $h = _ask_host($mw, $cur, $sess);
     return unless defined $h;
+    my ($same, $prefs) = delete @$h{qw(_same _prefs)};
+    my @set = $prefs->{save}->($same ? $old_host : $h->{name},
+                               $same ? $sess->{disp_n} : $h->{disp} // $sess->{disp_n});
+    if (@set) {
+        _save_settings($SETTINGS);
+        _refresh_logins($old_host) if grep { $_ eq 'ssh_user' } @set;
+        if ($same) {
+            _rerender_rows() if defined &_rerender_rows;
+            return;
+        }
+    }
     $h->{_editing} = 1;     # (an SSH port cleared here is cleared)
     # Only this entry goes (the host's others, for its other displays, each
     # with its user, stay), and only this row: the probe puts back what it
@@ -3257,7 +3299,7 @@ sub _add_host_probe {
     $entry->{inner_disp} = $host_inner if defined $host_inner;
     $entry->{xpra}       = 1           if $h->{xpra};
     push @$extras, $entry;
-    # The SSH port: kept as Settings keeps it ($SETTINGS->{HOST}{ssh_port}).
+    # The SSH port: of the whole host ($SETTINGS->{HOST}{ssh_port}).
     if (defined $h->{ssh_port} && $h->{ssh_port} != 22) {
         $SETTINGS->{$host}{ssh_port} = $h->{ssh_port};
     } elsif ($h->{_editing} || defined $h->{ssh_port}) {
@@ -3550,7 +3592,7 @@ sub _add_host_probe {
             my $other = $any && defined $s->{user} && length $s->{user}
                       && $s->{user} ne $own_user;
             $s->{_attach_as} = $s->{user} if $other;
-            # An explicit per-host login (Settings, or the user just typed
+            # An explicit per-host login (typed
             # into the Add/Edit-host dialog) wins — apply it to attach/ssh.
             # (this display's own user, else the host's; the user typed into
             # the dialog is for its display, when it gave one)
@@ -3678,7 +3720,7 @@ $known_btn = $header_f->Button(
 $known_btn->pack(-side => 'left', -padx => 4);
 $BALLOON->attach($known_btn,
     -balloonmsg => 'Show hidden sessions (hosts marked Hide in their '
-                 . 'Settings, and the local :0 by default). '
+                 . 'Edit, and the local :0 by default). '
                  . 'Pressed = hidden shown.');
 # Debug toggle: re-exec with --debug added/removed.  --debug governs the
 # startup probe (already finished) and opens the trace log, so toggling it
@@ -3700,7 +3742,7 @@ $BALLOON->attach($debug_btn,
     -balloonmsg => 'Toggle --debug (re-execs). Writes a trace to '
                  . "$DEBUG_LOG_PATH. (Pressed = on.)");
 # Global default DPI — passed to `xpra attach --dpi=N` for every session
-# unless the host's Settings dialog overrides it.  "auto" (or blank) means
+# unless a row's Edit overrides it.  "auto" (or blank) means
 # "let xpra auto-detect" (the historical behaviour).  Saved on
 # FocusOut / Return.
 $header_f->Label(-text => 'DPI:')
@@ -3712,7 +3754,7 @@ my $dpi_entry = $header_f->Entry(-textvariable => \$default_dpi,
 $dpi_entry->pack(-side => 'left');
 $BALLOON->attach($dpi_entry,
     -balloonmsg => 'Default DPI for xpra attach (--dpi). "auto" or blank '
-                 . 'lets xpra decide. Per-host override in host Settings.');
+                 . 'lets xpra decide. Per-host override in a row\'s Edit.');
 my $save_default_dpi = sub {
     $default_dpi =~ s/^\s+|\s+$//g;
     if (length $default_dpi && $default_dpi =~ /^\d+$/ && $default_dpi > 0) {
@@ -3846,7 +3888,7 @@ for my $i (0 .. $#cols) {
 }
 my $r = 1;
 # Is this session hidden?  Per-SESSION opt-out (host+display), set in the
-# session's Settings dialog and stored under $SETTINGS->{_hidden}{"H\tD"}
+# row's Edit dialog and stored under $SETTINGS->{_hidden}{"H\tD"}
 # — keyed on host+disp so hiding one display doesn't hide the host's other
 # displays.  (Distinct from the --pick picker's whole-host {HOST}{hidden}.)
 # With no explicit choice, the local :0 (root X display) is hidden by
@@ -3873,7 +3915,7 @@ sub _row_visible {
         && $SETTINGS->{_removed}{ "$s->{host}\t$s->{disp_n}" }) {
         return 0;
     }
-    # Per-host "hidden" opt-out (host Settings → Hide; local :0 hidden by
+    # Per-host "hidden" opt-out (Edit → Hide; local :0 hidden by
     # default).  Suppressed unless the "show hidden" header toggle is on,
     # or --all was given on the command line.
     if (!$all && !$show_hidden && _session_hidden($s)) {
@@ -3953,12 +3995,11 @@ sub _render_row {
         return unless Tk::Exists($action_menu);
         $current_opts = $opts if defined $opts;
         my %immediate = (
-            Settings        => sub { _show_settings($sess) },
             Apps            => sub { _show_procs($sess) },
             Edit            => sub { _edit_extra_host($sess) },
             Export          => sub { _export_session($sess) },
             # Reversible: hide this row now; reveal via the ↕ toggle and
-            # un-hide in Settings.  (Remove, by contrast, is permanent and
+            # un-hide in Edit.  (Remove, by contrast, is permanent and
             # deferred behind ▶.)
             Hide            => sub { _hide_session($sess) },
             # Non-destructive: pop up the captured output of the last
@@ -4146,9 +4187,6 @@ sub _render_row {
             elsif ($picked eq 'Apps') {
                 _show_procs($sess);
             }
-            elsif ($picked eq 'Settings') {
-                _show_settings($sess);
-            }
             elsif ($picked eq 'Restart app'
                 || $picked eq 'Restart Xpra'
                 || $picked eq 'Restart Xpra+WWW') {
@@ -4203,7 +4241,7 @@ sub _render_row {
     $go_btn   ->grid(-row => $r, -column => 1, -padx => 6, -pady => 1, -sticky => 'ew');
     $BALLOON->attach($action_mb,
         -balloonmsg => 'Pick an action for this session, then press ▶ to '
-                     . 'run it. Settings/Apps/Edit/Export open immediately.');
+                     . 'run it. Apps/Edit/Export open immediately.');
     $BALLOON->attach($go_btn,
         -balloonmsg => 'Run the selected action on this session.');
     $sess->{_widgets} = \@widgets;
@@ -4274,27 +4312,27 @@ sub _row_actions {
     my $kind = $s->{kind} // '';
     my @det = $kind eq 'vnc'
         ? ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Kill x11vnc', '---', 'SSH', 'Apps', 'Settings')
+           'Kill x11vnc', '---', 'SSH', 'Apps')
         : $kind eq 'X'
         ? ('Secure VNC', 'Insecure VNC', 'X11-VNC',
-           'Kill x11vnc', '---', 'SSH', 'Settings')
+           'Kill x11vnc', '---', 'SSH')
         : ('Attach', 'Secure VNC', 'Insecure VNC', 'X11-VNC',
            'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
            'Kill session',
-           '---', 'SSH', 'Helper', 'Apps', 'Settings');
+           '---', 'SSH', 'Helper', 'Apps');
     my @att = $kind eq 'vnc'
         ? ('Disconnect', 'Force kill', 'KILL',
            'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
-           '---', 'SSH', 'Apps', 'Settings')
+           '---', 'SSH', 'Apps')
         : $kind eq 'X'
         ? ('Disconnect', 'Force kill', 'KILL',
            'Secure VNC', 'Insecure VNC', 'X11-VNC', 'Kill x11vnc',
-           '---', 'SSH', 'Settings')
+           '---', 'SSH')
         : ('Disconnect', 'Force kill', 'KILL', 'Terminal',
            'Secure VNC', 'Insecure VNC', 'X11-VNC',
            'Restart app', 'Restart Xpra', 'Restart Xpra+WWW',
            'Kill session',
-           '---', 'SSH', 'Helper', 'Apps', 'Settings');
+           '---', 'SSH', 'Helper', 'Apps');
     # A VNC desktop whose Xvnc serves Xpra clients too (-xpra): its Attach
     # asks which applications to relay (_relay_apps_dialog, which offers the
     # VNC viewer too); "Xpra attach" is the stock Xpra client on it (every
@@ -4737,215 +4775,115 @@ sub _show_app_settings {
     $top->protocol('WM_DELETE_WINDOW' => sub { $top->destroy });
 }
 
-# Pop up a per-host settings window — currently just terminal choice,
-# but designed to grow.  Saves to ~/.config/find-xpra/config.json on Save.
-sub _show_settings {
-    my ($s) = @_;
+# The "All displays of HOST" half of a row's Edit dialog, packed into
+# $parent: login user, terminal, DPI and VNC zoom of the whole host.
+# With the row's Hide, none of it takes a new probe of the host.  Returns
+#   { ssh_user => \$typed,      what the user field holds now
+#     hide_box => sub {...},    packs the row's Hide tick box into a frame
+#     error    => sub {...},    what is wrong with the fields, or undef
+#     save     => sub { my ($host, $dn) = @_; ... } }
+# save puts what was changed into $SETTINGS (the caller writes the file),
+# for the name and display the row has after the edit, and returns the
+# names of the changed ones.
+sub _pack_host_prefs {
+    my ($parent, $s) = @_;
     my $host = $s->{host};
-    my $top  = _toplevel($mw, -title => "find-xpra: settings for $host");
-
-    # Locate any existing _extra_hosts entry for this host once, so the
-    # display-overrides section can seed defaults and the Save handler can
-    # write back without re-scanning. Matches by name OR ip — same shape
-    # _edit_extra_host uses.
-    my $extras = $SETTINGS->{_extra_hosts} //= [];
-    my $extra_entry = _extra_entry_for($host, $s->{ip}, $s->{disp_n});
-    my $cur_inner = $extra_entry ? $extra_entry->{inner_disp} : $s->{inner_disp};
-    my $cur_disp  = $extra_entry && defined $extra_entry->{disp}
-                  ? $extra_entry->{disp}
-                  : $s->{disp_n};
-
-    # Layout: Save/Cancel buttons pinned to the bottom of $top so they stay
-    # visible regardless of scroll position; everything else lives in a
-    # Scrolled('Pane') filling the rest. The Pane (Tk::Pane) is a Frame that
-    # can grow taller than its container; the surrounding scrollbar appears
-    # on demand. -sticky=nw keeps the content left-aligned during resizes.
-    require Tk::Pane;
-    my $btns = $top->Frame->pack(-side => 'bottom', -pady => 10);
-    my $body = $top->Scrolled('Pane',
-        -scrollbars => 'oe',
-        -sticky     => 'nw',
-        -height     => 560,
-        -width      => 420,
-    )->pack(-side => 'top', -fill => 'both', -expand => 1);
-
-    # Host info section
-    my $info_f = $body->Frame(-relief => 'groove', -borderwidth => 2);
-    $info_f->pack(-fill => 'x', -padx => 12, -pady => [8, 4]);
-    my @info_rows;
-    push @info_rows, ['Host:', $host];
-    push @info_rows, ['IP:', $s->{ip}] if defined $s->{ip} && $s->{ip} ne $host;
-    # 'Display:' is intentionally NOT shown here — it lives in the editable
-    # Display overrides section below (read-only + editable would just be
-    # redundant noise).
-    if (my $cur_port = $SETTINGS->{$host}{ssh_port}) {
-        push @info_rows, ['SSH port:', $cur_port];
-    }
-    my $usage = $SETTINGS->{_usage}{$host} // 0;
-    push @info_rows, ['Connections:', $usage] if $usage;
-    my $last = $SETTINGS->{_last_action}{ _last_action_key($s) };
-    push @info_rows, ['Last action:', $last] if defined $last;
-    for my $i (0 .. $#info_rows) {
-        $info_f->Label(-text => $info_rows[$i][0], -font => 'sans-serif 10 bold',
-                       -anchor => 'e', -width => 14)
-            ->grid(-row => $i, -column => 0, -sticky => 'e', -padx => [6, 2]);
-        $info_f->Label(-text => $info_rows[$i][1], -anchor => 'w')
-            ->grid(-row => $i, -column => 1, -sticky => 'w', -padx => [2, 6]);
-    }
-
-    $body->Label(-text => "Terminal for $host:",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => 6);
-
-    # Dropdown instead of N radiobuttons — the radio stack was tall enough to
-    # push the rest of the form (DPI / ssh user / port / VNC zoom / display
-    # overrides / hide) off short screens. Same widget pattern as the viewer
-    # picker further up at line 3439.
+    my $own  = ref $SETTINGS->{$host} eq 'HASH' ? $SETTINGS->{$host} : {};
+    my %v = (
+        ssh_user => $own->{ssh_user} // '',
+        terminal => _terminal_for($host),
+        dpi      => $own->{dpi}      // '',
+        vnc_zoom => $own->{vnc_zoom} // '',
+        hide     => _session_hidden($s),
+    );
+    my %was = %v;
+    my $label = sub {
+        $parent->Label(-text => $_[0], -justify => 'left')
+               ->pack(-anchor => 'w', -padx => 8, -pady => [6, 2]);
+    };
+    my $note = sub {
+        $parent->Label(-text => $_[0], -justify => 'left', -foreground => '#666666')
+               ->pack(-anchor => 'w', -padx => 8);
+    };
+    my $entry = sub {
+        my ($k, $w) = @_;
+        $parent->Entry(-textvariable => \$v{$k}, -width => $w)
+               ->pack(-anchor => 'w', -padx => 8);
+    };
+    $label->('SSH user (optional):');
+    $entry->(ssh_user => 20);
+    $note->("(a user given for one display wins over\nthis; blank = ssh config's, or the\n"
+          . "desktop's owner)");
+    $label->('Terminal:');
     my @choices = qw(xterm mate-terminal gnome-terminal urxvt
                      alacritty kitty terminator lxterminal st);
-    my $sel = _terminal_for($host);
-    my $term_om = $body->Optionmenu(
-        -options  => [@choices],
-        -variable => \$sel,
-        -width    => 20,
-    );
-    $term_om->pack(-anchor => 'w', -padx => 30);
-    # Optionmenu auto-selects the first option on construction; force our
-    # actual default afterwards (same dance as the user picker at line 949).
-    $term_om->setOption($sel) if defined $sel && grep { $_ eq $sel } @choices;
+    push @choices, $v{terminal} unless grep { $_ eq $v{terminal} } @choices;
+    my $om = $parent->Optionmenu(-options => [@choices], -variable => \$v{terminal},
+                                 -width => 16);
+    $om->pack(-anchor => 'w', -padx => 8);
+    # (it selects its first option on construction)
+    $om->setOption($was{terminal});
+    $label->('DPI (blank = the default):');
+    $entry->(dpi => 8);
+    $label->('VNC zoom % (blank = 100):');
+    $entry->(vnc_zoom => 8);
+    my @info;
+    my $usage = $SETTINGS->{_usage}{$host};
+    push @info, "Connections: $usage" if $usage;
+    my $last = $SETTINGS->{_last_action}{ _last_action_key($s) };
+    push @info, "Last action: $last" if defined $last;
+    $note->(join "\n", @info) if @info;
 
-    # Per-host DPI override.  Blank = inherit the global default DPI
-    # (set beside the Rescan button).
-    $body->Label(-text => "DPI override for $host (blank = use default):",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 6]);
-    my $host_dpi = $SETTINGS->{$host}{dpi} // '';
-    $body->Entry(-textvariable => \$host_dpi, -width => 8, -justify => 'right')
-        ->pack(-anchor => 'w', -padx => 30);
-
-    # SSH user override — used as the login for attach / VNC / SSH actions.
-    $body->Label(-text => "SSH user for all displays of $host:",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 2]);
-    $body->Label(-text => "A user given for one display in Edit wins over this.\n"
-                        . "Blank = the user in Edit, else ssh config's or the\n"
-                        . "desktop's owner.",
-                 -justify => 'left', -foreground => '#666666')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [0, 6]);
-    my $host_ssh_user = $SETTINGS->{$host}{ssh_user} // '';
-    $body->Entry(-textvariable => \$host_ssh_user, -width => 20)
-        ->pack(-anchor => 'w', -padx => 30);
-
-    # SSH port override — e.g. a forwarded port reaching a VM behind
-    # Hyper-V / VirtualBox NAT.  Blank or 22 = default.
-    $body->Label(-text => "SSH port for $host (blank = 22):",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 6]);
-    my $host_ssh_port = $SETTINGS->{$host}{ssh_port} // '';
-    $body->Entry(-textvariable => \$host_ssh_port, -width => 8, -justify => 'right')
-        ->pack(-anchor => 'w', -padx => 30);
-
-    # VNC zoom factor — percentage applied via FLTK_SCALING_FACTOR /
-    # GDK_DPI_SCALE / QT_SCALE_FACTOR when launching vncviewer.
-    $body->Label(-text => "VNC zoom % for $host (blank = 100%):",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [10, 6]);
-    my $host_zoom = $SETTINGS->{$host}{vnc_zoom} // '';
-    $body->Entry(-textvariable => \$host_zoom, -width => 8, -justify => 'right')
-        ->pack(-anchor => 'w', -padx => 30);
-
-    # Display overrides for $host — Display + Inner X display, sharing the
-    # same form factor as the Add/Edit Host dialog so a new identity field
-    # lands in one place (_pack_host_form_fields). name/ip/user are skipped
-    # here: name+ip belong to discovery, and ssh_user has its own
-    # higher-priority override above. Values land in the same _extra_hosts
-    # entry _ask_host writes to, so _term_cmd / _x11vnc_cmd pick them up
-    # without any consumer-side change.
-    $body->Label(-text => "Display overrides for $host:",
-                 -font => 'sans-serif 11 bold')
-        ->pack(-anchor => 'w', -padx => 12, -pady => [12, 4]);
-    my $disp_box = $body->Frame->pack(-anchor => 'w', -padx => 30);
-    my $disp_fields = _pack_host_form_fields($disp_box,
-        { disp => $cur_disp, inner_disp => $cur_inner,
-          xpra => ($extra_entry && $extra_entry->{xpra}) },
-        skip => { name => 1, ip => 1, user => 1, ssh_port => 1 });
-
-    # Hide this session (host+display): hidden sessions show only via the
-    # ↕ "show hidden" toggle (or --all).  Defaults on for the local :0.
-    my $hide_key = ($s->{host} // '') . "\t" . ($s->{disp_n} // '');
-    my $hide_val = exists $SETTINGS->{_hidden}{$hide_key}
-        ? ($SETTINGS->{_hidden}{$hide_key} ? 1 : 0)
-        : (($s->{local} && defined $s->{disp_n} && $s->{disp_n} == 0) ? 1 : 0);
-    $body->Checkbutton(
-        -text     => 'Hide this session (show only via the ↕ toggle)',
-        -variable => \$hide_val,
-        -anchor   => 'w',
-    )->pack(-anchor => 'w', -padx => 12, -pady => [12, 0]);
-
-    # ($btns frame was created at the top of the sub, pinned to the bottom
-    # of $top so it stays visible regardless of the body's scroll position.)
-    $btns->Button(-text => 'Save', -command => sub {
-        $SETTINGS->{$host}{terminal} = $sel;
-        $host_ssh_user =~ s/^\s+|\s+$//g;
-        if (length $host_ssh_user) {
-            $SETTINGS->{$host}{ssh_user} = $host_ssh_user;
-            $s->{_attach_as} = $host_ssh_user;
-        } else {
-            delete $SETTINGS->{$host}{ssh_user};
-            delete $s->{_attach_as};
-        }
-        $host_dpi =~ s/^\s+|\s+$//g;
-        if (length $host_dpi && $host_dpi =~ /^\d+$/) {
-            $SETTINGS->{$host}{dpi} = $host_dpi + 0;
-        } else {
-            delete $SETTINGS->{$host}{dpi};
-        }
-        $host_ssh_port =~ s/^\s+|\s+$//g;
-        if (length $host_ssh_port && $host_ssh_port =~ /^\d+$/
-                && $host_ssh_port > 0 && $host_ssh_port < 65536
-                && $host_ssh_port != 22) {
-            $SETTINGS->{$host}{ssh_port} = $host_ssh_port + 0;
-        } else {
-            delete $SETTINGS->{$host}{ssh_port};
-        }
-        $host_zoom =~ s/^\s+|\s+$//g;
-        if (length $host_zoom && $host_zoom =~ /^\d+$/ && $host_zoom != 100) {
-            $SETTINGS->{$host}{vnc_zoom} = $host_zoom + 0;
-        } else {
-            delete $SETTINGS->{$host}{vnc_zoom};
-        }
-
-        # Display overrides → _extra_hosts entry. Promote a discovered host
-        # ONLY when the user actually set disp / inner_disp (or a previous
-        # entry already exists) — otherwise opening Settings on every
-        # discovered row would silently make every host sticky.
-        my $dvals = $disp_fields->{collect}->();
-        my $want_persist = $extra_entry
-                        || defined $dvals->{disp}
-                        || defined $dvals->{inner_disp}
-                        || $dvals->{xpra};
-        if ($want_persist) {
-            unless ($extra_entry) {
-                $extra_entry = { name => $host, ip => ($s->{ip} // $host) };
-                push @$extras, $extra_entry;
+    my $trim = sub { (my $t = $v{$_[0]} // '') =~ s/^\s+|\s+$//g; $t };
+    return {
+        ssh_user => \$v{ssh_user},
+        hide_box => sub {
+            $_[0]->Checkbutton(-text => 'Hide it (show only via the ' . "\x{2195} toggle)",
+                               -variable => \$v{hide}, -anchor => 'w')
+                  ->pack(-anchor => 'w', -padx => 8, -pady => [4, 6]);
+        },
+        error    => sub {
+            for ([ dpi => 'DPI' ], [ vnc_zoom => 'VNC zoom' ]) {
+                my $t = $trim->($_->[0]);
+                return "Invalid $_->[1]" if length $t && $t !~ /\A[1-9]\d*\z/;
             }
-            for my $k (qw(disp inner_disp)) {
-                if (defined $dvals->{$k}) { $extra_entry->{$k} = $dvals->{$k} }
-                else                      { delete $extra_entry->{$k} }
+            return undef;
+        },
+        save     => sub {
+            my ($h, $dn) = @_;
+            my @changed;
+            my $moved = $h ne $host;     # (renamed: the new name gets them all)
+            for my $k (qw(ssh_user terminal dpi vnc_zoom)) {
+                my $t = $trim->($k);
+                my $same = $t eq $was{$k};
+                next if $same && !($moved && defined $own->{$k});
+                push @changed, $k unless $same;
+                if (!length $t || ($k eq 'vnc_zoom' && $t == 100)) {
+                    delete $SETTINGS->{$h}{$k} if ref $SETTINGS->{$h} eq 'HASH';
+                } else {
+                    $SETTINGS->{$h}{$k} = $k =~ /^(?:dpi|vnc_zoom)$/ ? $t + 0 : $t;
+                }
             }
-            if ($dvals->{xpra}) { $extra_entry->{xpra} = 1 }
-            else                { delete $extra_entry->{xpra} }
-        }
+            # An explicit 0/1 (not delete-when-0) so un-hiding the local
+            # :0 sticks against its default-hidden behaviour in
+            # _session_hidden.
+            if (($v{hide} ? 1 : 0) != $was{hide}) {
+                $SETTINGS->{_hidden}{"$h\t" . ($dn // '')} = $v{hide} ? 1 : 0;
+                push @changed, 'hide';
+            }
+            return @changed;
+        },
+    };
+}
 
-        # Store an explicit 0/1 (not delete-when-0) so un-hiding the local
-        # :0 sticks against its default-hidden behaviour in _session_hidden.
-        $SETTINGS->{_hidden}{$hide_key} = $hide_val ? 1 : 0;
-        _save_settings($SETTINGS);
-        $top->destroy;
-        _rerender_rows() if defined &_rerender_rows;
-    })->pack(-side => 'left', -padx => 6);
-    $btns->Button(-text => 'Cancel', -command => sub { $top->destroy })
-         ->pack(-side => 'left', -padx => 6);
+# The rows of $host log in as its settings now say (_host_login_user).
+sub _refresh_logins {
+    my ($host) = @_;
+    for my $s (grep { $_->{host} eq $host } @sessions) {
+        my $u = _host_login_user($s->{host}, $s->{ip}, $s->{disp_n});
+        delete $s->{_attach_as};
+        if (defined $u) { $s->{_attach_as} = $u } else { _owner_login($s) }
+    }
 }
 
 # Pop up a window with every process on this (host, display).  Useful
@@ -5819,7 +5757,7 @@ sub _name_cut {
 # logs in: the owner of the display's socket (here as it is now, on
 # another machine as the probe found it: xpra_user), or the Xvnc's owner
 # as ps shows it, when that is a whole name; else an explicit per-host ssh
-# user (host Settings, or the Add/Edit host dialog), which wins anyway when
+# user (the Add/Edit host dialog), which wins anyway when
 # it is root; else the name ps shows.  A name that ps cut short
 # ("kevinca+") cannot log in: that is refused, pointing to the host's SSH
 # user setting.  The local
@@ -5854,7 +5792,7 @@ sub _relay_target {
         return { error => "ps " . ($s->{local} ? 'here' : "on $s->{host}")
                         . " shows the name of the user who started its Xvnc "
                         . "cut short (\"$login\"): set that user as the SSH "
-                        . "user in the host's Settings" }
+                        . "user in the row's Edit" }
             if _name_cut($login);
     }
     my $me = _local_user();
