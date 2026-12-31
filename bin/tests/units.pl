@@ -40,7 +40,7 @@ my @SUBS = qw(_xvnc_xpra_flag _mark_xpra_vnc _kind_label _viewer_of
               _extra_entries _extra_entry_for _owner_login _ver_cmp _xpra_ssh
               _version_verdict _read_host_file _host_ssh_port _attach_cmd _export_text
               _key_files _key_opts _mira_ps _miracast_open _add_mira _mira_text _project_to
-              _project_things);
+              _project_things _jump_opts _container_hosts);
 
 # The stand-ins for find-xpra's file-level variables these subs read.
 my ($SETTINGS, $ssh_to, $ssh_key, $ssh_user, $no_prompt) = ({}, 3);
@@ -48,11 +48,12 @@ my @sessions;                   # (the sessions listed)
 our %XPRA_VIEW_HELP;
 our $XPRA_BIN;
 our $XPRA_SSH;
-our (@FILE_HOSTS, %FILE_SSH_PORT);   # (hosts from host files)
+our (@FILE_HOSTS, %FILE_SSH_PORT, %HOST_JUMP);   # (hosts from host files, and net-mgr)
 our $REPO_URL = 'https://github.com/kev-cam/xpra-tools';
 $ENV{XPRA} = 'xpra';            # (what _xpra_bin runs: the stock client)
 sub _dbg { }
 sub _save_settings { }
+sub _ssh_config_user { }
 # Display :N's owner here, as its socket says (find-xpra's _display_owner,
 # tried alone further down as _display_owner_real).
 our %DISPLAY_OWNER;
@@ -984,6 +985,37 @@ for my $c (
                            1, $port);
     check('_miracast_open: found', join(' ', map { @$_ } @f), 'tv 127.0.0.1');
     check('_miracast_open: gives up in time', Time::HiRes::time() - $t0 < 2 ? 1 : 0, 1);
+}
+
+# The pod-mail desktops in net-mgr's containers table
+{
+    no warnings 'redefine';
+    local *main::_ssh_config_user = sub { return $_[0] eq 'zmc2' ? 'kc' : undef };
+    $SETTINGS = {}; @FILE_HOSTS = (); %FILE_SSH_PORT = (); %HOST_JUMP = ();
+    my $row = sub { return { host => 'here', hub => 'mailhub', name => 'mailhub-desktop', role => 'desktop', state => 'running',
+                             ssh_addr => '127.0.0.1', ssh_port => 2222, ssh_user => 'tb', display => 100, @_ } };
+    my @c = ({ name => 'here', ip => undef, local => 1 }, { name => 'zmc2', ip => '192.0.2.7' });
+    my $C = sub { my ($r, @have) = @_;
+                  join(' | ', map { my $h = $_; join ',', map { "$_=$h->{$_}" } grep { $_ ne '_file' } sort keys %$h }
+                       _container_hosts($r, \@c, 'here', \@have)) };
+    check('containers: the hub here', $C->([ $row->() ]), 'disp=100,ip=127.0.0.1,name=mailhub-here,ssh_port=2222,user=tb');
+    check('containers: one a host file is already',
+          $C->([ $row->() ], { name => 'mailhub', ip => '127.0.0.1', ssh_port => 2222 }), '');
+    check('containers: on the network, at every address of its machine', $C->([ $row->(host => 'zmc2', ssh_addr => '0.0.0.0') ]),
+          'disp=100,ip=192.0.2.7,name=mailhub-zmc2,ssh_port=2222,user=tb');
+    check('containers: on its machine\'s loopback, through the machine (not taken for the one here)',
+          $C->([ $row->(host => 'zmc2') ], { name => 'mailhub', ip => '127.0.0.1', ssh_port => 2222 }),
+          'disp=100,ip=127.0.0.1,jump=kc@192.0.2.7,name=mailhub-zmc2,ssh_port=2222,user=tb');
+    check('containers: a machine not found', $C->([ $row->(host => 'gone') ]), '');
+    check('containers: stopped, or not a desktop', $C->([ $row->(state => 'stopped'), $row->(role => 'store') ]), '');
+    check('containers: nothing odd reaches ssh', $C->([ $row->(hub => '-oProxyCommand=x'), $row->(ssh_user => '-l'),
+          $row->(ssh_addr => 'a;b'), $row->(ssh_port => '22x'), $row->(host => "a\nb") ]), '');
+    $HOST_JUMP{'mailhub-zmc2'} = 'kc@192.0.2.7'; $FILE_SSH_PORT{'mailhub-zmc2'} = 2222;
+    check('containers: ssh -J', join(' ', ssh_target({ name => 'mailhub-zmc2', ip => '127.0.0.1', _extra => 1, ssh_user => 'tb' })),
+          '-p 2222 -J kc@192.0.2.7 tb@127.0.0.1');
+    my @a = _attach_cmd({ host => 'mailhub-zmc2', ip => '127.0.0.1', disp => ':100', _extra => 1, _attach_as => 'tb' });
+    check('containers: Xpra attach with -J', join(' ', @a) =~ /--ssh=ssh\b.*-J kc\@192\.0\.2\.7.* ssh:\/\/tb\@127\.0\.0\.1:2222\/100\z/ ? 1 : 0, 1);
+    check('containers: other hosts have no -J', join(' ', _jump_opts('nas3')), '');
 }
 
 printf "%d passed, %d failed\n", $passed, $failed;

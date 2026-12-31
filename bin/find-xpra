@@ -21,6 +21,10 @@
 # where net-mira (net-mgr's Miracast receiver) runs on the display, with
 # who is casting to it; "miracast" where something listens on the Miracast
 # port and find-xpra could not log in to see it is net-mira, or it is not.
+#
+# The Thunderbird desktop of each pod-mail hub is listed too, as HUB-HOST:
+# net-mgr's containers table says where its ssh is published on that machine
+# (one published on the machine's loopback only is reached through it, ssh -J).
 # "Project" in its menu lists what can be shown there from here: this
 # screen, a window of it, the other sessions here (net-mira project).
 
@@ -69,6 +73,7 @@ my $CACHE       = _load_cache();
 my $HOSTS_DIR   = "$CONFIG_DIR/hosts.d";
 our @FILE_HOSTS;        # their entries, as _extra_hosts entries
 our %FILE_SSH_PORT;     # name => ssh port, from the files
+our %HOST_JUMP;         # name => the [user@]address its ssh goes through (ssh -J)
 
 # Soft ceiling on display numbers shown.  Xpra shadow/proxy servers use
 # very high synthetic display IDs (e.g. :1000200) the user rarely wants in
@@ -450,9 +455,18 @@ sub ssh_target {
     # — needed to reach VMs behind a forwarded host port (Hyper-V, VirtualBox).
     my $port = $c->{ssh_port} // _host_ssh_port($name, $ip);
     push @args, '-p', $port if defined $port && $port =~ /^\d+$/ && $port != 22;
+    push @args, _jump_opts($name);
     my $user = $c->{ssh_user} // $ssh_user;
     my $login = defined $user ? "$user\@$host" : $host;
     return (@args, $login);
+}
+
+# What ssh needs for a host that is reached through another (a pod-mail
+# desktop published on its machine's loopback).
+sub _jump_opts {
+    my ($name) = @_;
+    my $j = defined $name ? $HOST_JUMP{$name} : undef;
+    return defined $j ? ('-J', $j) : ();
 }
 
 # The ssh port of a host, when not 22: its own (by name, then IP), else
@@ -684,6 +698,9 @@ usage: find-xpra [options]
                         KIND X+mira: a net-mira receiver, which Windows PCs
                         can cast to; miracast: a Miracast receiver (TCP
                         7250) that may or may not be net-mira)
+                        (The Thunderbird desktop of each pod-mail hub that
+                        net-mgr tracks is listed as HUB-HOST: see
+                        net-show --containers)
   --no-local            skip local show-x11 probe; also skip our own IP
                         when scanning for net-mgr
   --any                 show sessions belonging to all users, not just
@@ -932,6 +949,7 @@ unless (defined $listen) {
 }
 
 my ($machines, $ifaces, $addrs, $ports22, $aps, $svc_ports) = ([], [], [], [], [], []);
+my $containers = [];
 if (defined $listen) {
     my $ok = eval {
         my $cli = NetMgr::Client->new(listen => $listen);
@@ -947,6 +965,8 @@ if (defined $listen) {
             where => "(port >= 6000 AND port <= 6063)"
                    . " OR (port >= 5900 AND port <= 5999)"
                    . " OR port = 7531");
+        # (a net-mgr from before it tracked containers says ERR)
+        $containers = eval { $cli->snapshot(7, 'containers', where => "role = 'desktop'") } // [];
         $cli->bye;
         1;
     };
@@ -1061,6 +1081,14 @@ for my $f (@hosts_d, @host_files) {
     }
     push @FILE_HOSTS, $h;
     $FILE_SSH_PORT{$h->{name}} = $h->{ssh_port} if defined $h->{ssh_port};
+}
+# The pod-mail desktops net-mgr knows of, as host files' entries; one that a
+# host file (or an entry added by hand) already is, is that one.
+for my $h (_container_hosts($containers, \@candidates, _short_hostname(),
+                            [ @FILE_HOSTS, @{ $SETTINGS->{_extra_hosts} // [] } ])) {
+    push @FILE_HOSTS, $h;
+    $FILE_SSH_PORT{$h->{name}} = $h->{ssh_port} if defined $h->{ssh_port};
+    $HOST_JUMP{$h->{name}}     = $h->{jump}     if defined $h->{jump};
 }
 # A host with several entries (one per display, each with its user) is
 # probed once: as the user of its entry with no display, else of its first
@@ -5310,6 +5338,7 @@ sub _attach_cmd {
     # (the keys: as ssh_opts gives them; the stock xpra splits --ssh= as a
     # shell would, so a key's path may have blanks in it)
     push @xs, _key_opts(defined $s->{_attach_as} ? (key_user => $login_user) : ());
+    push @xs, _jump_opts($s->{host});
     push @opts, '--ssh=' . join ' ', map { _sh_word($_) } $xssh, @xs
         if @xs || $xssh ne 'ssh';
     # (the host's ssh port, when not 22, in the URL: ssh://HOST:PORT/N)
@@ -5475,6 +5504,7 @@ sub _x11vnc_cmd {
     # opts so a per-host port override carries through to that ssh.
     my $port = _host_ssh_port($s->{host}, $s->{ip});
     push @sopts, '-p', $port if defined $port;
+    push @sopts, _jump_opts($s->{host});
     # net-vnc --x11vnc tunnels internally and runs the viewer in the
     # foreground, tearing the tunnel down on viewer exit — so it needs a
     # blocking viewer for the same reason as Secure VNC.
@@ -6633,6 +6663,50 @@ sub _launch_xpra_cmd {
 # Uses the `( cmd & )` subshell-background idiom so the launching shell
 # can exit immediately (and ssh with it).  Forces bash because the
 # remote login shell may be csh/tcsh.
+sub _short_hostname {
+    (my $h = (POSIX::uname())[1] // '') =~ s/\..*//;
+    return $h;
+}
+
+# Rows of net-mgr's containers table (the desktops) as host entries, given the
+# machines found ($cands), this machine's name and the entries there are.
+# The table is what other machines say of themselves, and what is taken from it
+# goes on ssh's command line: anything of another shape is left out.
+sub _container_hosts {
+    my ($rows, $cands, $me, $have) = @_;
+    my @out;
+    for my $r (sort { "$a->{host} $a->{name}" cmp "$b->{host} $b->{name}" } @$rows) {
+        next unless ($r->{role} // '') eq 'desktop' && ($r->{state} // '') eq 'running';
+        next if grep { ($r->{$_} // '') !~ /\A[A-Za-z0-9_][\w.-]*\z/a } qw(host hub ssh_user);
+        my ($addr, $port) = @$r{qw(ssh_addr ssh_port)};
+        next unless ($port // '') =~ /\A\d{1,5}\z/a && $port > 0 && $port < 65536;
+        next unless ($addr // '') =~ /\A[0-9A-Fa-f:.]+\z/;
+        my %h = (name => "$r->{hub}-$r->{host}", user => $r->{ssh_user}, _file => 'net-mgr',
+                 ($port != 22 ? (ssh_port => $port + 0) : ()),
+                 (($r->{display} // '') =~ /\A\d+\z/a ? (disp => $r->{display} + 0) : ()));
+        my ($m) = grep { lc($_->{name} // '') eq lc $r->{host} } @$cands;
+        my $loop = $addr =~ /\A(?:127\.|::1\z)/;
+        my $any  = $addr eq '0.0.0.0' || $addr eq '::';
+        if (lc $r->{host} eq lc $me || ($m && $m->{local})) {
+            $h{ip} = $any ? '127.0.0.1' : $addr;
+        } elsif ($loop) {
+            next unless $m && defined $m->{ip};
+            $h{ip}   = $addr;
+            my $u = _host_login_user($m->{name}, $m->{ip}) // _ssh_config_user($m->{name}, $m->{ip});
+            $h{jump} = (defined $u && $u =~ /\A[\w.-]+\z/ ? "$u\@" : '') . $m->{ip};
+        } else {
+            $h{ip} = $any ? ($m ? $m->{ip} : undef) : $addr;
+            next unless defined $h{ip};
+        }
+        next if !defined $h{jump}
+            && grep { ($_->{ip} // '') eq $h{ip}
+                      && ($_->{ssh_port} // _host_ssh_port($_->{name}, $_->{ip}) // 22) == $port } @$have;
+        next if grep { ($_->{name} // '') eq $h{name} } @$have, @out;
+        push @out, \%h;
+    }
+    return @out;
+}
+
 # Read a host file: one host, as KEY=VALUE lines ('#' or ';' starts a
 # comment; '-' and '_' are the same in a key).  Either Xpra's session-file
 # form, as Xpra-Launcher saves and loads it:
